@@ -247,6 +247,53 @@ def test_get_aircraft_end_to_end_log_linear_operator(tmp_path):
     assert not traj['mask_t'][1].any()
 
 
+def _exact_mode_traj(tmp_path, mode, **extra):
+    # model levels 1000/850/700/500/300; points 0.03, 3 and 50 hPa from 700
+    write_cycle(tmp_path, T0, [report(1, lon=10.), report(2, lon=10.), report(3, lon=20.)],
+                [level(1, p=700.03), level(2, p=697.), level(3, p=650.)])
+    exp = _aircraft_exp(tmp_path, aircraft_vertical_interpolation=mode, **extra)
+    return utils.get_aircraft(exp, _FakeModel(), utils.get_logger(), _NearestGrid([10., 20.]),
+                              {'step_lo': [0], 'alpha': [0.], 'n_steps': 1})
+
+
+@pytest.mark.parametrize('tolerance, kept', [(None, {700.03}), (5., {700.03, 697.})])
+def test_get_aircraft_exact_keeps_points_near_a_level_only(tmp_path, tolerance, kept):
+    extra = {} if tolerance is None else {'aircraft_pressure_match_tolerance_hpa': tolerance}
+    traj = _exact_mode_traj(tmp_path, 'exact', **extra)
+    pressure = traj['pressure'][0].numpy()
+    for base in ('t', 'u', 'v'):
+        mask = traj['mask_'+base][0].numpy()
+        flag = traj['meta']['qc_flag_'+base][0]
+        for i, p in enumerate(pressure):
+            p = round(float(p), 2)
+            assert bool(mask[i]) == (p in kept), (base, p)
+            # rejected points carry the pressure-match QC bit; kept ones don't
+            assert bool(flag[i] & ap.QC_PRESSURE_MATCH) == (p not in kept), (base, p)
+        # no vertical correction: alpha 0, compared with the nearest level (700 hPa, index 2)
+        assert traj['vert_alpha_'+base][0].abs().max().item() == 0.
+        assert traj['level_idx_'+base][0].tolist() == [2, 2, 2]
+        assert traj['meta']['available_'+base][0].all()
+
+
+def test_get_aircraft_nearest_keeps_every_point_without_vertical_correction(tmp_path):
+    traj = _exact_mode_traj(tmp_path, 'nearest')
+    assert traj['mask_t'][0].all()
+    assert traj['vert_alpha_t'][0].abs().max().item() == 0.
+    assert not (traj['meta']['qc_flag_t'][0] & ap.QC_PRESSURE_MATCH).any()
+    field = torch.arange(10., dtype=torch.float32).reshape(5, 2)  # level L, column c -> 2L + c
+    decoded = {b: field for b in ('t', 'u', 'v')}
+    hx = utils._compute_aircraft_observation_diagnostics_at_time(None, decoded, traj, None, 0)['t'][1]
+    columns = np.where(traj['lon'][0].numpy() == 10., 0., 1.)
+    np.testing.assert_allclose(hx.numpy(), 4. + columns)  # level 700 (index 2) at each point's own column
+
+
+def test_get_aircraft_log_linear_is_the_default(tmp_path):
+    traj = _exact_mode_traj(tmp_path, None)
+    assert traj['vertical_interpolation'] == 'log-linear'
+    assert traj['mask_t'][0].all()
+    assert traj['vert_alpha_t'][0].abs().max().item() > 0.
+
+
 def test_get_aircraft_rejects_humidity_for_total_water_checkpoint():
     class FakeModel:
         humidity_family = 'specific_total_water'

@@ -190,20 +190,31 @@ model's own pressure levels:
   edge level, never reject for being out of the model's vertical range).
   A direct port of JEDI's `vert_interp_weights` bracket-and-clamp logic.
 
-## Raobs Jo weighting
+## Raobs and aircraft Jo weighting
 
-Raobs's cost term (`_raobs_term`) is a straight sum of `(innovation /
-effective_error) ** 2` over every used (variable, level, station) cell --
-**no area or obs-density weighting**, unlike psobs's optional
-`obs_density_box_deg` (which rescales ps Jo so its weights sum to the
-number of used ps obs, countering a documented ps-obs clustering
-problem). This means the ps/raobs Jo balance depends on how many levels
-and variables each sounding happens to contribute, not just on how well
-either fits. Deliberately left this way rather than given a speculative
-weight: there's no evidence yet that raobs's lack of an equivalent
-mechanism causes a real imbalance in practice (raobs soundings are far
-sparser and more uniform in per-level/variable count than psobs reports).
-Revisit with a real weight only if a validation run shows it's needed.
+By default raobs's and aircraft's cost terms (`_raobs_term`,
+`_aircraft_term`) are a straight sum of `(innovation / effective_error) **
+2` over every used cell or point -- no area or obs-density weighting. So the
+ps/raobs/aircraft Jo balance depends on how many levels, variables and
+points each type contributes, not just on how well each fits.
+
+`observations.raobs.obs_density_box_deg` and
+`observations.aircraft.obs_density_box_deg` (default off) turn on the ps
+scheme (`obs_density_box_deg`, top level, ps only and unchanged) for that
+type, in `_level_density_weights`:
+- an ob in a box gets cos(box-centre latitude) / (number of used obs of
+  the same variable in that box **and model level**), then the weights are
+  rescaled to sum to the number of used obs;
+- the model level is raobs's row and aircraft's nearest model level
+  (`level_idx_<base>`), so a sounding's or an ascent's levels in one box
+  are not lumped together as one ob;
+- like ps, it is computed per obs slot and per variable, and follows the
+  live QC mask every epoch (no gradient through the weights).
+
+Because of the rescaling, each type keeps its total weight in each slot:
+the option redistributes weight from dense areas (NH land networks, busy
+air routes) to isolated obs, it does not change the ps/raobs/aircraft
+balance. With every ob on one level it reduces exactly to the ps weights.
 
 ## Other settings
 
@@ -284,6 +295,14 @@ nearest model level by raw hPa distance, and the log-linear bracket to the
 adjacent level (`_vertical_interp_weights`, shared with raobs's
 `_raobs_vertical_interp_weights`), clamped at the top/bottom level like
 JEDI. Same supported backends as raobs (`AIRCRAFT_SUPPORTED_BACKENDS`).
+That is `vertical_interpolation: log-linear`, the default; raobs's other two
+modes are also accepted: `'nearest'` (the nearest level's own value, no
+vertical correction) and `'exact'` (the same, keeping only points within
+`pressure_match_tolerance_hpa`, default 0.05, of that level -- the rest get
+the `pressure_match` bit, 32, in the diagnostics' `<base>_qc_flag`). Unlike
+radiosondes, aircraft do not report at the model's levels, so `'exact'`
+keeps few points: with ACE2's 13 derived levels, about 2% at 0.05 hPa
+(mostly FL340 = 250 hPa) and 17% at 5 hPa (2015-01-04T12 window).
 
 **Observation error** (UFO `ObsErrorModelStepwiseLinear`: linear in
 pressure, NOT ln(p), held at the end values; later rules overwrite earlier):
@@ -326,7 +345,9 @@ band, std(O-B)/error 0.9-1.2.
 
 **Not implemented yet:** thinning (none in aircraft_gfs_qc.yaml; at ~25k
 points per hourly slot, aircraft Jo can dominate ps/raobs Jo -- watch the
-per-slot `all_loss_aircraft` in the loss json), bias correction, GDASApp's
+per-slot `all_loss_aircraft` in the loss json; `obs_density_box_deg` only
+redistributes weight within aircraft, see "Raobs and aircraft Jo
+weighting"), bias correction, GDASApp's
 error inflations, `ObsErrorFactorConventional`, `ObsErrorFactorPressureCheck`,
 `SurfaceWindScalingPressure`, and an aircraft fixture in the mini-ACE2 test.
 
@@ -348,9 +369,14 @@ available, used, analysis_used and the read-time qc_flag.
 - `tests/unit/test_aircraft_parquet.py`: the aircraft reader (report-type
   mapping and the UFO error tables checked against the yaml's own numbers,
   QC bits, per-level flight-path points, the half-open cycle window) and
-  `get_aircraft` end to end on a toy field; `tests/unit/test_aircraft_operator.py`:
+  `get_aircraft` end to end on a toy field, including the `'exact'`/
+  `'nearest'` vertical modes; `tests/unit/test_aircraft_operator.py`:
   the background and wind-direction checks, frozen QC, the vertical blend
   and the Jo gradient.
+- `tests/unit/test_solver_helpers.py`: `_level_density_weights` (per-level
+  counting, reduction to the ps weights on one level);
+  `tests/math/test_cost_gradient.py`: gradient/Taylor/checkpointing gates
+  for the raobs and aircraft `obs_density_box_deg` variants.
 - `tests/ace2/test_ace2_mini.py` (`make check-ace2`): the real solver
   end to end against a synthetic parquet archive (`tests/make_fixtures.py`),
   both psobs and raobs (temperature/u/v) enabled.

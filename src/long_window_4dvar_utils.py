@@ -420,6 +420,7 @@ _RAOBS_CONFIG_KEYS = {
     'station_capacity': 'raobs_station_capacity',
     'physical_bounds': 'raobs_physical_bounds',
     'frozen_qc': 'raobs_frozen_qc',
+    'obs_density_box_deg': 'raobs_obs_density_box_deg',
 }
 
 _RAOBS_BASE_LONG_NAME = {v: k for k, v in RAOBS_VARIABLE_MODEL_BASE.items()}
@@ -445,6 +446,9 @@ AIRCRAFT_BG_CHECK = {
 # where both observed components are below `minimum_uv` m/s in magnitude.
 AIRCRAFT_WIND_DIRECTION_CHECK = {'max_angle_deg': 50.0, 'minimum_uv': 3.5}
 AIRCRAFT_DEFAULT_QUALITY_MARK_MAX = 3
+# observations.aircraft.pressure_match_tolerance_hpa default ('exact' mode
+# only) -- the same as raobs's own default.
+AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA = 0.05
 
 _AIRCRAFT_CONFIG_KEYS = {
     'path': 'aircraft_path',
@@ -460,6 +464,9 @@ _AIRCRAFT_CONFIG_KEYS = {
     'wind_direction_check': 'aircraft_wind_direction_check',
     'capacity': 'aircraft_capacity',
     'frozen_qc': 'aircraft_frozen_qc',
+    'vertical_interpolation': 'aircraft_vertical_interpolation',
+    'pressure_match_tolerance_hpa': 'aircraft_pressure_match_tolerance_hpa',
+    'obs_density_box_deg': 'aircraft_obs_density_box_deg',
 }
 
 
@@ -538,6 +545,18 @@ def _resolve_observations_config(exp):
             'aircraft_variables',
             ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
         )
+
+
+def _check_obs_density_box_deg(value, name):
+    """`observations.raobs.obs_density_box_deg`/`.aircraft.obs_density_box_deg`:
+    null or 0 (off) or a positive box size in degrees. Returns a float."""
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not (np.isfinite(value) and value >= 0):
+        raise ValueError(f"{name} must be >= 0 (degrees; 0 or null = off), got {value!r}")
+    if value > 180:
+        raise ValueError(f"{name} must be at most 180 degrees, got {value!r}")
+    return float(value)
 
 
 def _validate_aircraft_config(exp, backend):
@@ -638,6 +657,22 @@ def _validate_aircraft_config(exp, backend):
         if not (np.isfinite(wind_direction_check['minimum_uv']) and wind_direction_check['minimum_uv'] >= 0):
             raise ValueError("observations.aircraft.wind_direction_check.minimum_uv must be >= 0")
     exp['aircraft_wind_direction_check'] = wind_direction_check
+
+    vertical_interpolation = exp.get('aircraft_vertical_interpolation') or 'log-linear'
+    if vertical_interpolation not in ('exact', 'nearest', 'log-linear'):
+        raise ValueError(
+            "observations.aircraft.vertical_interpolation must be 'exact', 'nearest', or "
+            f"'log-linear', got {vertical_interpolation!r}")
+    exp['aircraft_vertical_interpolation'] = vertical_interpolation
+    tolerance = exp.get('aircraft_pressure_match_tolerance_hpa')
+    if tolerance is None:
+        tolerance = AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA
+    if isinstance(tolerance, bool) or not (np.isfinite(tolerance) and tolerance > 0):
+        raise ValueError(
+            f"observations.aircraft.pressure_match_tolerance_hpa must be positive and finite, got {tolerance!r}")
+    exp['aircraft_pressure_match_tolerance_hpa'] = float(tolerance)
+    exp['aircraft_obs_density_box_deg'] = _check_obs_density_box_deg(
+        exp.get('aircraft_obs_density_box_deg'), 'observations.aircraft.obs_density_box_deg')
 
 
 def load_config(config_path='config.yml'):
@@ -837,6 +872,8 @@ def load_config(config_path='config.yml'):
                 f"'log-linear', got {vertical_interpolation!r}"
             )
         exp['raobs_vertical_interpolation'] = vertical_interpolation
+        exp['raobs_obs_density_box_deg'] = _check_obs_density_box_deg(
+            exp.get('raobs_obs_density_box_deg'), 'observations.raobs.obs_density_box_deg')
 
         def _check_level_table(table, name):
             if not table:
@@ -983,7 +1020,19 @@ def log_window(exp, logger):
     logger.info('   obs_density_box_deg: ' + (str(exp['obs_density_box_deg']) + ' (area-weighted Jo)'
                                                if exp.get('obs_density_box_deg') else '(off)'))
     logger.info('   raobs_enabled: ' + (str(exp['raobs_variables']) if exp.get('raobs_enabled', False) else '(off, psobs only)'))
+    if exp.get('raobs_enabled', False):
+        logger.info('   raobs vertical_interpolation: ' + str(exp.get('raobs_vertical_interpolation', 'exact')))
+        logger.info('   raobs obs_density_box_deg: ' + (str(exp['raobs_obs_density_box_deg']) + ' (per box and level)'
+                                                         if exp.get('raobs_obs_density_box_deg') else '(off)'))
     logger.info('   aircraft_enabled: ' + (str(exp['aircraft_variables']) if exp.get('aircraft_enabled', False) else '(off)'))
+    if exp.get('aircraft_enabled', False):
+        vint = exp.get('aircraft_vertical_interpolation') or 'log-linear'
+        if vint == 'exact':
+            vint += (f" (pressure_match_tolerance_hpa "
+                     f"{exp.get('aircraft_pressure_match_tolerance_hpa') or AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA})")
+        logger.info('   aircraft vertical_interpolation: ' + vint)
+        logger.info('   aircraft obs_density_box_deg: ' + (str(exp['aircraft_obs_density_box_deg']) + ' (per box and level)'
+                                                            if exp.get('aircraft_obs_density_box_deg') else '(off)'))
     if exp['model_backend'] == 'aifs':
         pdry = _dry_mass_fixer_hpa(exp)
         logger.info('   dry_mass_fixer: ' + (f'{pdry} hPa (global-mean sp - g*tcw)' if pdry is not None else '(off)'))
@@ -1978,12 +2027,19 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
     adjacent level (`_vertical_interp_weights`, shared with raobs). Weights
     are computed once per window here, not per epoch.
 
+    `observations.aircraft.vertical_interpolation` (default 'log-linear',
+    the above) also takes raobs's other two modes: 'nearest' compares each
+    point with its nearest model level's own value (alpha 0, no vertical
+    correction); 'exact' does the same but keeps only points within
+    `pressure_match_tolerance_hpa` (default 0.05) of that level -- the
+    rest get the QC_PRESSURE_MATCH bit in `qc_flag_<base>` and mask False.
+
     Per-slot tensors are padded to a common `capacity` (the largest slot,
     or `observations.aircraft.capacity`); padding has mask False.
     """
     if not exp.get('aircraft_enabled', False):
         return None
-    from aircraft_parquet import load_aircraft_parquet, AIRCRAFT_PHYSICAL_BOUNDS
+    from aircraft_parquet import load_aircraft_parquet, AIRCRAFT_PHYSICAL_BOUNDS, QC_PRESSURE_MATCH
 
     variables = exp['aircraft_variables']
     bases = [RAOBS_VARIABLE_MODEL_BASE[v] for v in variables]
@@ -2060,17 +2116,39 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
     traj['interp_wts'] = torch.stack(wts_list, dim=0).to(torch.float32)
 
     bg_check = {**AIRCRAFT_BG_CHECK, **(exp.get('aircraft_bg_check') or {})}
+    vertical_interpolation = exp.get('aircraft_vertical_interpolation') or 'log-linear'
+    tolerance = exp.get('aircraft_pressure_match_tolerance_hpa') or AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA
+    traj['vertical_interpolation'] = vertical_interpolation
     for base in bases:
         level = _nearest_level_index(levels_hpa[base], pressure)
-        neighbor, alpha = _vertical_interp_weights(levels_hpa[base], level, pressure)
+        mask = padded('mask_'+base, bool, False)
+        qc_flag = padded('qc_flag_'+base, np.int16, 0)
+        if vertical_interpolation == 'log-linear':
+            neighbor, alpha = _vertical_interp_weights(levels_hpa[base], level, pressure)
+        else:
+            # 'nearest'/'exact' (raobs's modes of the same name): compare
+            # with the nearest level's own value, no vertical correction.
+            neighbor, alpha = level, np.zeros(level.shape, dtype=np.float32)
+        if vertical_interpolation == 'exact':
+            # keep only points within the tolerance of a model level
+            available = padded('available_'+base, bool, False)
+            with np.errstate(invalid='ignore'):
+                matched = np.abs(pressure - levels_hpa[base][level]) <= tolerance
+            qc_flag = qc_flag | np.where(available & ~matched, QC_PRESSURE_MATCH, 0).astype(np.int16)
+            n_read_ok = int(mask.sum())
+            mask = mask & matched
+            if logger is not None:
+                logger.info(f'aircraft {base}: vertical_interpolation exact, pressure_match_tolerance_hpa '
+                            f'{tolerance:g}: kept {int(mask.sum())} of {n_read_ok} points that passed '
+                            f'read-time QC')
         traj['level_idx_'+base] = torch.as_tensor(level, device=device)
         traj['vert_neighbor_idx_'+base] = torch.as_tensor(neighbor, device=device)
-        traj['vert_alpha_'+base] = torch.as_tensor(alpha, device=device)
+        traj['vert_alpha_'+base] = torch.as_tensor(np.asarray(alpha, dtype=np.float32), device=device)
         traj['values_'+base] = torch.as_tensor(padded('values_'+base, np.float32, 0.), device=device)
-        traj['mask_'+base] = torch.as_tensor(padded('mask_'+base, bool, False), device=device)
+        traj['mask_'+base] = torch.as_tensor(mask, device=device)
         traj['error_'+base] = torch.as_tensor(padded('error_'+base, np.float32, np.nan), device=device)
         traj['meta']['available_'+base] = padded('available_'+base, bool, False)
-        traj['meta']['qc_flag_'+base] = padded('qc_flag_'+base, np.int16, 0)
+        traj['meta']['qc_flag_'+base] = qc_flag
         if bg_check.get(base) is not None:
             traj['bg_check_threshold_'+base] = float(bg_check[base]['threshold'])
             if bg_check[base].get('absolute') is not None:
@@ -2818,6 +2896,40 @@ def _obs_density_weights(used, lat, lon, box_deg):
     return w * m.sum() / torch.clamp(w.sum(), min=1e-30)
 
 
+def _level_density_weights(used, lat, lon, level, n_levels, box_deg):
+    """`_obs_density_weights` for an upper-air observation type in one obs
+    slot (`observations.raobs.obs_density_box_deg` /
+    `observations.aircraft.obs_density_box_deg`): the same scheme --
+    cos(box-centre latitude) / (number of used obs sharing the box), then
+    rescaled so the weights sum to the number of used obs -- but obs are
+    counted per (box_deg x box_deg lat-lon box, MODEL LEVEL), not per box,
+    so the levels of one sounding or one aircraft ascent in a box are not
+    lumped together as if they were a single observation. Called once per
+    slot and per variable, so a box count never spans two obs slots and
+    each slot's (and variable's) Jo keeps its scale.
+
+    `used`, `lat`, `lon` (degrees) and `level` (the model-level index each
+    ob is compared at: raobs's row, aircraft's `level_idx_<base>`) share
+    one shape, any shape; `n_levels` bounds `level`. Unused/padding obs get
+    weight 0. No gradient flows through the weights; like the ps ones they
+    follow the live background check each epoch."""
+    shape = used.shape
+    m = used.reshape(-1).to(torch.float32)
+    lat = torch.nan_to_num(lat.reshape(-1).to(torch.float32))
+    lon = torch.nan_to_num(lon.reshape(-1).to(torch.float32))
+    level = torch.clamp(level.reshape(-1).to(torch.int64), 0, n_levels - 1)
+    nlat_b = int(math.ceil(180.0 / box_deg))
+    nlon_b = int(math.ceil(360.0 / box_deg))
+    ilat = torch.clamp(torch.floor((lat + 90.0) / box_deg), 0, nlat_b - 1).to(torch.int64)
+    ilon = torch.clamp(torch.floor(torch.remainder(lon, 360.0) / box_deg), 0, nlon_b - 1).to(torch.int64)
+    box = (ilat * nlon_b + ilon) * n_levels + level
+    counts = torch.zeros(nlat_b * nlon_b * n_levels, dtype=torch.float32, device=m.device).scatter_add_(0, box, m)
+    area = torch.cos(torch.deg2rad(-90.0 + (ilat.to(torch.float32) + 0.5) * box_deg))
+    w = m * area / torch.clamp(counts[box], min=1.0)
+    w = w * m.sum() / torch.clamp(w.sum(), min=1e-30)
+    return w.reshape(shape)
+
+
 def _check_first_step_penalty_window(exp, increment_at_start, n_steps):
     """`jc_ps_weight` and `jc_z_weight` penalize the change over the first
     step after injection -- steps 0 -> 1 with `increment_at_start`, else
@@ -2960,6 +3072,9 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     Jaircraft = [None] * n_obs if aircraft_traj is not None else None
     aircraft_frozen_qc = aircraft_traj is not None and aircraft_traj.get('bg_used') is not None
     obs_density_box_deg = float(exp.get('obs_density_box_deg', 0.0))
+    raobs_density_box_deg = float(exp.get('raobs_obs_density_box_deg') or 0.0) if raobs_traj is not None else 0.0
+    aircraft_density_box_deg = (
+        float(exp.get('aircraft_obs_density_box_deg') or 0.0) if aircraft_traj is not None else 0.0)
     # Derived from whether 'bg_used' is present, not read from exp directly:
     # compute_optimal resolves psobs_traj['bg_used']/raobs_traj['bg_used']
     # once before this loop, against the uncorrected background, but only
@@ -2998,51 +3113,71 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
         # used.sum().item() is a CUDA sync; only pay it when do_print will
         # actually read counts, same as _obs_term's own diagnostic prints.
         counts = {} if do_print else None
-        # Unlike _obs_term above, this has no obs_density_box_deg-style
-        # area weighting, and no normalization by level/variable count
-        #: a straight sum of (innov/err)^2 over every
-        # used (base, level, station) triple. This means the ps/raob Jo
-        # balance -- and so how much each pulls the analysis -- depends
-        # on how many levels and variables each sounding happens to
-        # contribute, not just on how many soundings or how well either
-        # fits; a dense region of deep, multi-variable soundings
-        # contributes disproportionately more total raobs Jo than the
-        # same number of soundings with fewer levels/variables, with no
-        # equivalent of obs_density_box_deg's rescaling to compensate.
-        # Deliberately left this way rather than adding a raobs-specific
-        # weight speculatively: unlike obs_density_box_deg (added and
-        # tuned against a specific documented ps-obs clustering problem),
-        # there is no evidence yet that raobs's imbalance actually causes
-        # one -- raobs soundings are far sparser and more uniform in
-        # per-level/variable count than psobs reports, so the ps problem
-        # this existing mechanism solves may not have a raobs analogue at
-        # all. Revisit with a real weight only if a validation run shows
-        # the balance actually needs it.
+        # By default a straight sum of (innov/err)^2 over every used
+        # (base, level, station) cell -- no area weighting, no
+        # normalization by level/variable count. observations.raobs.
+        # obs_density_box_deg > 0 turns on _level_density_weights (the ps
+        # obs_density_box_deg scheme, counted per box AND model level,
+        # per slot and variable; the weights sum to the used count, so
+        # raobs Jo keeps its total weight against ps/aircraft).
+        max_w = {} if do_print and raobs_density_box_deg > 0 else None
         for base, (innovation, model_equivalent, effective_error, used) in results.items():
             innov = torch.where(used, innovation, torch.zeros_like(innovation))
             err = torch.where(used, effective_error, torch.full_like(effective_error, 1.e10))
-            Jt = Jt + ((innov / err) ** 2).sum()
+            if raobs_density_box_deg > 0:
+                w = _raobs_density_weights(j, base, used)
+                Jt = Jt + (w * (innov / err) ** 2).sum()
+                if max_w is not None:
+                    max_w[base] = round(w.max().item(), 2)
+            else:
+                Jt = Jt + ((innov / err) ** 2).sum()
             if do_print:
                 counts[base] = int(used.sum().item())
         if do_print:
+            wtag = f", max ob weight {max_w}" if max_w is not None else ''
             print(f"epoch {epoch}, oind {j} (t+{j * dt_obs}h): raobs J "
-                  f"{Jt.item() if torch.is_tensor(Jt) else Jt}, obs used {counts}")
+                  f"{Jt.item() if torch.is_tensor(Jt) else Jt}, obs used {counts}{wtag}")
         return Jt
+
+    def _raobs_density_weights(j, base, used):
+        # positions as the forward operator uses them: each level's own
+        # drift-corrected position, or the station's launch position
+        if raobs_traj.get('use_drift_position') and ('lat_'+base) in raobs_traj:
+            lat, lon = raobs_traj['lat_'+base][j], raobs_traj['lon_'+base][j]
+        else:
+            lat = raobs_traj['lat'][j].expand_as(used)
+            lon = raobs_traj['lon'][j].expand_as(used)
+        n_levels = used.shape[0]
+        level = torch.arange(n_levels, device=used.device)[:, None].expand_as(used)
+        return _level_density_weights(used, lat, lon, level, n_levels, raobs_density_box_deg)
 
     def _aircraft_term(j, decoded_j):
         results = _compute_aircraft_observation_diagnostics_at_time(
             model, decoded_j, aircraft_traj, grid_interp, j, frozen_qc=aircraft_frozen_qc)
         Jt = 0.
         counts = {} if do_print else None
+        # observations.aircraft.obs_density_box_deg > 0: _level_density_
+        # weights per (box, nearest model level), per slot and variable
+        # (see _raobs_term).
+        max_w = {} if do_print and aircraft_density_box_deg > 0 else None
         for base, (innovation, model_equivalent, effective_error, used) in results.items():
             innov = torch.where(used, innovation, torch.zeros_like(innovation))
             err = torch.where(used, effective_error, torch.full_like(effective_error, 1.e10))
-            Jt = Jt + ((innov / err) ** 2).sum()
+            if aircraft_density_box_deg > 0:
+                w = _level_density_weights(
+                    used, aircraft_traj['lat'][j], aircraft_traj['lon'][j], aircraft_traj['level_idx_'+base][j],
+                    int(aircraft_traj['levels_hpa'][base].numel()), aircraft_density_box_deg)
+                Jt = Jt + (w * (innov / err) ** 2).sum()
+                if max_w is not None:
+                    max_w[base] = round(w.max().item(), 2)
+            else:
+                Jt = Jt + ((innov / err) ** 2).sum()
             if do_print:
                 counts[base] = int(used.sum().item())
         if do_print:
+            wtag = f", max ob weight {max_w}" if max_w is not None else ''
             print(f"epoch {epoch}, oind {j} (t+{j * dt_obs}h): aircraft J "
-                  f"{Jt.item() if torch.is_tensor(Jt) else Jt}, obs used {counts}")
+                  f"{Jt.item() if torch.is_tensor(Jt) else Jt}, obs used {counts}{wtag}")
         return Jt
 
     jc_sp = {}
@@ -3909,7 +4044,11 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
             'dt_obs_hours': int(exp['dt_obs']),
             'innovation_convention': 'observation_minus_model',
             'forward_operator': 'horizontal interpolation at the point position plus log-linear vertical '
-                                'interpolation to its pressure (JEDI/UFO VertInterp)',
+                                'interpolation to its pressure (JEDI/UFO VertInterp)'
+            if aircraft_traj.get('vertical_interpolation', 'log-linear') == 'log-linear' else
+            'horizontal interpolation at the point position, value at the nearest model level (vertical_'
+            'interpolation ' + str(aircraft_traj['vertical_interpolation']) + ')',
+            'obs_density_box_deg': float(exp.get('aircraft_obs_density_box_deg') or 0.0),
             'quality_control_reference': 'JEDI UFO aircraft_gfs_qc.yaml',
             'history': 'Created by long_window_4dvar.py',
         },

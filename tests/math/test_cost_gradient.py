@@ -54,6 +54,10 @@ VARIANTS = {
     'aircraft_bg_check': {'aircraft': True, 'aircraft_bg_check': 3.0},
     'aircraft_bg_check_live': {'aircraft': True, 'aircraft_bg_check': 3.0, 'install_aircraft_bg_used': False},
     'raobs_and_aircraft': {'raobs': True, 'aircraft': True, 'checkpoint_stride': 2},
+    # observations.raobs/.aircraft.obs_density_box_deg (per box and model
+    # level); 90-degree boxes so the toy's few obs actually share boxes
+    'raobs_density': {'raobs': True, 'raobs_obs_density_box_deg': 90.0},
+    'aircraft_density': {'aircraft': True, 'aircraft_obs_density_box_deg': 90.0},
 }
 
 

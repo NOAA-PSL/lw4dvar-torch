@@ -153,6 +153,7 @@ class Problem:
         idx, wts = zip(*(self.grid_interp.weights(lon[j], lat[j]) for j in range(n_slots)))
         traj = {
             'variables': list(bases),
+            'levels_hpa': {b: torch.as_tensor(np.asarray(m.pressure_levels(b), dtype=np.float64)) for b in bases},
             'interp_idx': torch.stack(idx),
             'interp_wts': torch.stack(wts).to(torch.float64),
             'n_steps': self.psobs_traj['n_steps'],
@@ -226,11 +227,15 @@ class Problem:
         n_slots = len(self.psobs_traj['step_lo'])
         step_lo = self.psobs_traj['step_lo']
         alpha = self.psobs_traj['alpha']
-        idx, wts = self.grid_interp.weights(
-            rng.uniform(0., 360., capacity), rng.uniform(-70., 70., capacity))
+        station_lon = rng.uniform(0., 360., capacity)
+        station_lat = rng.uniform(-70., 70., capacity)
+        idx, wts = self.grid_interp.weights(station_lon, station_lat)
         traj = {
             'variables': list(bases),
             'levels_hpa': {b: torch.as_tensor(levels_hpa[b]) for b in bases},
+            # station positions (read by observations.raobs.obs_density_box_deg)
+            'lat': torch.as_tensor(station_lat)[None].expand(n_slots, capacity),
+            'lon': torch.as_tensor(station_lon)[None].expand(n_slots, capacity),
             'interp_idx': torch.stack([idx] * n_slots),
             'interp_wts': torch.stack([wts] * n_slots).to(torch.float64),
             'n_steps': self.psobs_traj['n_steps'],

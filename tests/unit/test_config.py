@@ -462,6 +462,10 @@ def test_observations_aircraft_disabled_by_default(tmp_path):
     ({'wind_direction_check': {'max_angle_deg': 270.}}, 'aifs', r'\(0, 180\]'),
     ({'wind_min_pressure_hpa': -1.}, 'aifs', 'positive and finite'),
     ({'bogus': 1}, 'aifs', 'unknown keys'),
+    ({'vertical_interpolation': 'linear'}, 'aifs', "'exact', 'nearest', or 'log-linear'"),
+    ({'pressure_match_tolerance_hpa': 0.}, 'aifs', 'pressure_match_tolerance_hpa must be positive'),
+    ({'obs_density_box_deg': -5.}, 'aifs', r'aircraft.obs_density_box_deg must be >= 0'),
+    ({'obs_density_box_deg': 200.}, 'aifs', 'at most 180'),
 ])
 def test_observations_aircraft_invalid_rejected(tmp_path, aircraft, backend, match):
     if 'path' in aircraft and aircraft['path'] is None:
@@ -472,3 +476,33 @@ def test_observations_aircraft_invalid_rejected(tmp_path, aircraft, backend, mat
         return
     with pytest.raises(ValueError, match=match):
         utils.load_config(_aircraft_config(tmp_path, backend=backend, **aircraft))
+
+
+def test_observations_aircraft_vertical_and_density_defaults(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path))
+    assert exp['aircraft_vertical_interpolation'] == 'log-linear'
+    assert exp['aircraft_pressure_match_tolerance_hpa'] == utils.AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA
+    assert exp['aircraft_obs_density_box_deg'] == 0.0
+
+
+def test_observations_aircraft_vertical_and_density_resolved(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(
+        tmp_path, vertical_interpolation='exact', pressure_match_tolerance_hpa=5, obs_density_box_deg=5))
+    assert exp['aircraft_vertical_interpolation'] == 'exact'
+    assert exp['aircraft_pressure_match_tolerance_hpa'] == 5.0
+    assert exp['aircraft_obs_density_box_deg'] == 5.0
+    # the ps setting is a separate, top-level key and stays untouched
+    assert 'obs_density_box_deg' not in exp
+
+
+def test_observations_raobs_obs_density_box_deg(tmp_path):
+    raobs = {'enabled': True}
+    exp, _ = utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))
+    assert exp['raobs_obs_density_box_deg'] == 0.0
+    raobs['obs_density_box_deg'] = 5
+    exp, _ = utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))
+    assert exp['raobs_obs_density_box_deg'] == 5.0
+    assert 'obs_density_box_deg' not in exp
+    raobs['obs_density_box_deg'] = -1
+    with pytest.raises(ValueError, match=r'raobs.obs_density_box_deg must be >= 0'):
+        utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))

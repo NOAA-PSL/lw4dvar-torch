@@ -283,6 +283,14 @@ exp:
       # close it off for a given run (independently of
       # observations.psobs.frozen_qc).
       #frozen_qc: False
+      # obs_density_box_deg (degrees, default null/0 = off): the
+      # top-level ps obs_density_box_deg weighting (see exp.
+      # obs_density_box_deg below), applied to raobs Jo instead -- counted
+      # per (box, model level) in each obs slot and variable, and rescaled
+      # so the weights sum to the number of used raobs (raobs keeps its
+      # total weight; dense networks are down-weighted, isolated
+      # soundings up-weighted). Independent of the ps setting.
+      #obs_density_box_deg: 5.
 
     # aircraft (AIRCAR/AIRCFT temperature/wind/humidity) -- omit this block
     # or leave `enabled: False` to skip aircraft entirely. Same supported
@@ -333,6 +341,20 @@ exp:
       #wind_direction_check: {max_angle_deg: 50.0, minimum_uv: 3.5}
       #capacity: null # per-slot point padding; default the largest slot
       #frozen_qc: False # same meaning as observations.raobs.frozen_qc
+      # vertical_interpolation: 'log-linear' (default; JEDI VertInterp, as
+      # above), or raobs's other modes: 'nearest' (compare with the nearest
+      # model level's own value, no vertical correction) or 'exact' (the
+      # same, but keep only points within pressure_match_tolerance_hpa of
+      # that level; the rest get the pressure_match bit in the diagnostics'
+      # qc_flag). pressure_match_tolerance_hpa (default 0.05, as raobs) is
+      # read only by 'exact'.
+      #vertical_interpolation: log-linear
+      #pressure_match_tolerance_hpa: 0.05
+      # obs_density_box_deg (degrees, default null/0 = off): as
+      # observations.raobs.obs_density_box_deg -- counted per (box, the
+      # point's nearest model level) in each obs slot and variable, rescaled
+      # so the weights sum to the number of used aircraft obs.
+      #obs_density_box_deg: 5.
   ic_suffix: '96h_100it' # pkl file info for restart
   sdate: '2015-01-01T00' # experiment start date; if restart, use date in pkl filename
   n_init: 24 # number of DA cycles
@@ -533,6 +555,8 @@ exp:
   # ~9% -> ~30%, largest weight ~34). Weights follow the dynamic background
   # check; QC itself is unchanged. Ported from the JAX ensemble branch, where
   # 10 degrees cut 60-cycle z500 RMSE ~7% (SH ~10%). 0 / unset = off.
+  # Applies to the SURFACE-PRESSURE Jo only; raobs and aircraft have their
+  # own observations.raobs/.aircraft.obs_density_box_deg.
   #obs_density_box_deg: 10.
   # dry_mass_fixer (AIFS only, true/false, default false): after every
   # forecast step, shift sp uniformly so the area-weighted global mean of

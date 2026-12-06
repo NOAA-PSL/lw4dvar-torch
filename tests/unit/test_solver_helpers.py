@@ -38,6 +38,39 @@ def test_density_weights_wrap_longitude():
     torch.testing.assert_close(w, torch.tensor([1.0, 1.0]))
 
 
+def level_weights(lats, lons, levels, used, n_levels=3, box_deg=10.0):
+    f = lambda v: torch.tensor(v, dtype=torch.float32)  # noqa: E731
+    return utils._level_density_weights(torch.tensor(used), f(lats), f(lons), torch.tensor(levels),
+                                        n_levels, box_deg)
+
+
+def test_level_density_weights_reduce_to_ps_weights_on_one_level():
+    # every ob on the same level: identical to the ps (2D) scheme
+    lats, lons = [5.0, 6.0, 5.0, 5.0, 75.0], [10.0, 12.0, 100.0, 200.0, 0.0]
+    used = [True, True, True, False, True]
+    torch.testing.assert_close(level_weights(lats, lons, [1] * 5, used), density_weights(lats, lons, used))
+
+
+def test_level_density_weights_count_per_level():
+    # three obs in one 10-deg box: two on level 0 share a count, one on level 2 is alone
+    w = level_weights([5.0, 6.0, 7.0], [10.0, 11.0, 12.0], [0, 0, 2], [True, True, True])
+    assert float(w.sum()) == pytest.approx(3.0, rel=1e-6)
+    assert float(w[0]) == pytest.approx(float(w[1]))
+    assert float(w[2] / w[0]) == pytest.approx(2.0, rel=1e-6)
+
+
+def test_level_density_weights_keep_the_input_shape_and_ignore_padding():
+    # raobs layout (levels, stations); NaN positions (padding) and unused cells get 0
+    used = torch.tensor([[True, False], [True, True]])
+    lat = torch.tensor([[5.0, float('nan')], [5.0, 50.0]])
+    lon = torch.tensor([[10.0, float('nan')], [10.0, 10.0]])
+    level = torch.arange(2)[:, None].expand(2, 2)
+    w = utils._level_density_weights(used, lat, lon, level, 2, 10.0)
+    assert w.shape == (2, 2)
+    assert float(w[0, 1]) == 0.0
+    assert float(w.sum()) == pytest.approx(3.0, rel=1e-6)
+
+
 def test_control_mask_channels_first():
     state = torch.ones(1, 3, 2, 2)
     ref = torch.zeros(1, 3, 2, 2)

@@ -49,10 +49,16 @@ QC_PHYSICAL_BOUNDS = 2
 QC_WIND_PRESSURE = 4
 QC_WIND_SPEED = 8
 QC_NO_ERROR = 16
+# Set by get_aircraft, not this reader: with observations.aircraft.
+# vertical_interpolation 'exact', the point is farther than
+# pressure_match_tolerance_hpa from every model level.
+QC_PRESSURE_MATCH = 32
 QC_FLAG_MASKS = np.array(
-    [QC_QUALITY_MARK, QC_PHYSICAL_BOUNDS, QC_WIND_PRESSURE, QC_WIND_SPEED, QC_NO_ERROR], dtype=np.int16,
+    [QC_QUALITY_MARK, QC_PHYSICAL_BOUNDS, QC_WIND_PRESSURE, QC_WIND_SPEED, QC_NO_ERROR, QC_PRESSURE_MATCH],
+    dtype=np.int16,
 )
-QC_FLAG_MEANINGS = 'quality_mark physical_bounds wind_pressure wind_speed no_observation_error'
+QC_FLAG_MEANINGS = ('quality_mark physical_bounds wind_pressure wind_speed no_observation_error '
+                    'pressure_match')
 
 # UFO aircraft_gfs_qc.yaml Bounds Checks (model units: K, kg/kg, m/s).
 AIRCRAFT_PHYSICAL_BOUNDS = {
