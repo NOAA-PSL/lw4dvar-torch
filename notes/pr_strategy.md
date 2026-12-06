@@ -1,89 +1,128 @@
-# GitHub PR strategy: carving feature/lwatms into main
+# PR plan: landing feature/lwatms on main as sequential PRs
 
-Draft, 2026-11-01. Follows `notes/merge_plan.md` (one `make check` gate, PRs of about 400 lines, agents open and
-humans merge, provenance for result claims, `configs/candidate.yml` + `CAPABILITIES.md` decide what merges).
-Read that first; this note only turns it into an ordered PR list for this branch.
+Draft, 2026-12-06. Replaces the 2026-11-01 draft (in git history).
+- Rules: `notes/merge_plan.md`. One `make check` gate, PRs of about 400 lines, agents open PRs and humans merge,
+  result claims link their runs.
+- Merge work starts the week of 2026-12-07.
 
-## Where things stand (checked 2026-11-01)
+## Where things stand
 
-| Item | State |
-|---|---|
-| `feature/lwatms` | Local only (Ursa). 4 commits on top of main at `9d01fcf` (PR #3, sfno): `26e332c` add raobs, `067edac` AIFS sliding-window attention, `d0b9c7e` forecast-skill verification, `712fc88` ATMS/AMSU-A, weak constraint, ob-error tools. Committed diff: 56 files, +11,089 / −76. |
-| Uncommitted on top | 11 modified files, +337 / −67 (mostly `long_window_4dvar_utils.py` +149: IASI, `corr_r_masked`, `fg_cache`; ob-error tools; notes), plus untracked code that runs today's experiments: `backends/aifs/aifs37_model.py`, `backends/aifs/aifs_inference_aifs37.yaml`, `iasi_decoder_error.py`, about 70 `config_*.yml`, `a37tmp/`, `figures/`. |
-| `origin/main` | 47 commits ahead of our base: PR #6 AIFS v2 1° backend (Bo), #7 ALCF port, #8 `aifs3` backend (multi-dataset anemoi), #9 dry-mass fixer, #10 **our** sliding-window attention, #11 ACE2 training, #16 latent static-ensemble Jb (`jb_samples`, `latent_b.py`). Open: #13 diurnal_clim, #18 ACE2 CRTM vars. |
-| Already upstream | `067edac` is the same change as PR #10 (`d9a990d`): drop it when rebasing. |
-| Raobs / PREPBUFR parquet | `26e332c` lives on Bo's `origin/add-raobs-parquet` (+2,770 lines vs main), which already took our PRs #14 and #15 (sensible T, per-level q error, q background check). Not on main. |
-| Test merge with origin/main | `git merge-tree` gives 6 conflicts: `long_window_4dvar_utils.py`, `integrate_multiple_backends.md`, and add/add on `backends/aifs/aifs_inference_aifs2-1.0deg-v1.0.yaml`, `config_test_aifs2-1.0deg-v1.0.yml`, `run_aifs2-1.0deg-v1.0.sh`, `test_scripts/run_prefetch_aifs2-1.0deg-v1.0.sh` (the last four: our copies of what PR #6 merged). |
-| Solver size | `long_window_4dvar_utils.py` is 3,472 lines here vs 2,107 on main; our +1,584 lines touch raobs (≈180 lines), ATMS/MW (≈230 + scenes, emissivity, Huber, correlated R), weak constraint (jumps, carry-over of controls), diagnostics savers and `compute_optimal`. They are interleaved in the cost function, so the split is by feature flag, not by file. |
-| Overlaps to settle | (a) our `control_prior` vs main's `jb_samples` / `jb_weight` (both are a prior on the latent control); (b) our `aifs37_model.py` (A1/A2, 37-level anemoi) vs main's `aifs3` backend; (c) our copies of the AIFS v2 1° files vs PR #6's. |
+**Main has landed what the old plan's PRs 1 and 3 asked for:**
+- CI and `make check` (#21), the math gates on a toy model (#23), golden outputs (#28) and a mini-ACE2 smoke job.
+- The parquet ps reader (#26) and the radiosonde reader (#29).
+- Also on main: `jc_z_weight` (#27), latent `jb_samples` (#16), the `aifs3` backend, the JAX backend, the dry-mass
+  fixer, and the move of the solver into `src/`.
 
-## Principles for the carve
+**Our side:**
+- feature/lwatms is 13 commits on a base 144 commits behind main.
+- Compared with that base, the solver utils grew from 1,937 to 4,054 lines. About 1,300 lines are new functions;
+  the rest is growth in `compute_optimal` (267 → 602) and `compute_loss_4dvar` (144 → 282).
+- A trial merge gave 17 conflicting files, 57 hunks in utils alone. Merging whole is not an option. We rebuild each
+  feature on main, as before.
 
-1. **Rebuild, don't cherry-pick.** Each PR is a fresh branch off current `origin/main`, with the final version of
-   just the functions it needs, behind a config flag that defaults to off. Never merge `feature/lwatms` whole.
-2. **One equivalence check across the stack.** Before PR 3, freeze a golden run on `feature/lwatms`: one corrhum
-   window (A0, 5 days, 20 iterations, fixed seed) and one A2 PITA window, saving J per iteration and the window-end
-   state. After each PR that touches the solver, the main-based branch run with the same config reproduces what
-   that feature contributes (J trace to 1e-6 relative; at the end of the stack, bit-for-bit or a stated reason).
-   This is a layer-5 check (GPU, outside CI), recorded in the experiment note the PR links.
-3. **Math gates go in with the feature.** Every solver/operator PR adds its layer-2 tests (gradcheck, Taylor,
-   adjoint dot-product, FD of the cost) on the CPU toy backend from PR 1, with a planted-bug twin (merge-plan rule 5).
-4. **Results claims link runs.** PRs that change behaviour cite the experiment (commit, config, run dir) and the
-   baseline it was checked against (rule 6). Today these live in `notes/*.md`; they move to the experiments repo.
-5. **Only what the candidate or a named capability uses** (rule 8). Everything else stays on archive branches.
+**The system to land is the gold candidate, H2iRZ** (`config_a37_r2t1_h2irz`). It uses:
+- **Model:** the `aifs37` backend with the T1 checkpoint.
+- **Cycling:** daily, with restart, 96 h windows.
+- **Weak constraint:** 24-hourly jumps, `warm_start`, `warm_handoff`.
+- **Hand-off steps:** `z_rebuild` with `hydrostatic_z`, and `reset_skt_ocean` with `reset_ocean_vars`.
+- **Ps obs:** `use_source_error`.
+- **Radiosondes:** T, q, u, v with a static T bias table.
+- **ATMS:** scenes, per-obs emissivity, `scene_cloud` error, `extra_bc`, `scene_bc`, `corr_r`, Huber, `detach_q`,
+  `window_state_scenes`.
+- **IASI:** 77 channels with `corr_r_masked`.
+- **AMSU-A:** `monitor_only`, a held-out check.
 
-## Phase 0 — housekeeping (no PRs, needs a human for two items)
+## Decisions taken
 
-- [ ] Commit today's uncommitted work on `feature/lwatms` in topic-sized commits (IASI, `corr_r_masked`, `fg_cache`,
-      ob-error tools, notes), so nothing exists only in the working tree.
-- [ ] Push `feature/lwatms` to GitHub as a draft branch (merge-plan checklist item 1). It is a reference for the carve, never a PR.
-- [ ] Ask an NOAA-PSL admin to create the private `lw4dvar-experiments` repo; move `notes/*` result sections,
-      `figures/`, `a37tmp/` and the experiment configs there as `experiments/YYYY-MM-DD_owner_slug/README.md` folders.
-- [ ] Decide the three overlaps above (owners: Sergey + Jeff for (a) and (b), Bo for (c)).
-- [ ] Freeze the golden runs (principle 2).
+1. **Radiosondes:** use main's implementation and defaults (JEDI-consistent error and QC, RH×qsat q error,
+   UFO bg_check). Our static T bias correction becomes an option on top: `observations.raobs.t_bias_table`.
+   Our `q_error_g_kg` and `q_bg_check` are dropped. Consequence: the main-based candidate is not bit-identical to
+   today's H2iRZ, so it needs its own baseline run (step 4 below).
+2. **Production stays on feature/lwatms** until the candidate PR (PR 11) merges. The live checkout runs the chain,
+   so all PR work happens in separate worktrees off `origin/main`.
+
+## Decisions still needed
+
+- **(a) Ps defaults.** Main's ps time tolerance is 0.5 h; ours is dt_obs/2 = 3 h, which keeps about 6× more obs.
+  Main's `quality_mark_max` is 4; ours is 3. Recommended: keep main's defaults in code and set 3 h and 3 explicitly
+  in the candidate config.
+- **(b) The 37-level backend.** A separate `aifs37` backend (today's code, smallest diff), or a mode of main's
+  `aifs3`? Recommended: separate now, fold in later. The T1/A2 checkpoints load from the training zarr, not
+  anemoi-inference's IC path.
+- **(c) Where data tables live.**
+  - The candidate needs about 1.9 MB of JSON tables: the raob T bias, the z-rebuild correction, and the ATMS/IASI
+    error, correlation and bias tables.
+  - It also needs three decoder bundles of about 2.3 MB each.
+  - Recommended: tables under `data/obs_tables/` in git; bundles stay on Ursa, referenced by path, and tests use
+    synthetic bundles.
+- **(d) Reviewers per PR.** Bo for the raob PR; Jeff for the weak-constraint and hand-off PRs.
 
 ## The PR sequence
 
-Sizes are real-diff estimates. "Gate" = tests the PR adds to `make check`.
+Every PR:
+- branches from current `origin/main`;
+- puts the feature behind a config key that defaults to off, so existing configs don't change;
+- adds its tests to `make check`.
 
-| # | PR | Contents | Size | Gate | Depends on | Owner |
-|---|---|---|---|---|---|---|
-| 1 | Test foundation | CPU toy backend implementing `forecast_model.py`; pytest; first layer-1/2 tests on the existing solver (gradcheck of J, Taylor, adjoint dot-product); `make check`; CPU GitHub Actions workflow | ~400 | defines it | — | Sergey (agent) |
-| 2 | Rules | Merge-plan rules into `CLAUDE.md`; `notes/merge_plan.md`; `submit.sh` prediction wrapper if confirmed; `CAPABILITIES.md` skeleton | ~150 | — | 1 | Sergey |
-| 3 | PREPBUFR parquet obs + raobs | Land Bo's `add-raobs-parquet` (with our #14/#15) on main, rebased, split if over ~600 lines: (3a) parquet readers `prepbufr_parquet_common.py`, `psobs_parquet.py`; (3b) `raobs_parquet.py` + `get_raobs` + raob operator in the cost + `observations:` schema | 3a ~450, 3b ~650 | reader unit tests on a tiny fixture (`tests/data/`); raob operator TL/adjoint on the toy model | 1 | Bo (Sergey reviews) |
-| 4 | Verification tools | `diagnostics/forecast_skill.py`, `plot_forecast_skill.py`, `gsi_convinfo.py`, `convobs_parquet.py`, `sfcobs_parquet.py`, `analysis_error_ts.py` (fix the silent 14-run limit), `forecast_skill.md` | ~1,100, split 4a obs readers / 4b scoring / 4c plots | scoring unit tests (pooled RMS, QC screens) on synthetic data | 3a | Sergey |
-| 5 | Weak constraint | `exp.weak_constraint`: jumps every N h, `advance_with_jumps`, carry-over of jump controls between cycles, `save_window_end_state`; `notes/weak_constraint_4dvar.md` | ~450 | FD of the full weak-constraint J; zero jumps == strong constraint (golden); planted bug: jump applied one step late | 1 | Sergey |
-| 6 | Control prior / latent Jb | Reconcile `control_prior` with main's `jb_samples` (one prior API for window-start and jump controls). This is also the regularization the iteration study asks for. | ~250 | gradient of Jb; prior off == today | 5, decision (a) | Sergey + Jeff |
-| 7 | MW operator plumbing | `obs_atms_operator.py` (two-head bundle loader, any channel count), `export_mw_bundle.py`, `build_mw_obs.py`, `get_mwobs` reader | ~450 | a tiny synthetic bundle (fixed seed, generated at test time): operator == reference forward; Taylor/adjoint of H; planted bug | 1 | Sergey |
-| 8 | ATMS in the cost | `observations.atms`: scenes, background check, per-ob emissivity control z, window channels over ocean, `detach_q_above_hpa`, Huber; ATMS diagnostics saver | ~550 | FD of J with ATMS on the toy model; z gradient; single-ob analysis moves toward the ob (layer 3) | 7 | Sergey |
-| 9 | ATMS observation errors | `scene_cloud` error model, correlated R (`corr_r`, `corr_cond_max`, `corr_r_window`, `corr_r_masked`); ob-error tools `atms_decoder_error.py`, `atms_cloud_error.py`, `obs_error_diag.py`; the JSON tables the candidate uses (`decoder_era5_a2q70.json`, `oberr_table_w_a2q70.json`) under `data/obs_error/` | ~600, split 9a error model / 9b tools | whitened cost == rᵀC⁻¹r (exact); masked == full when every channel is used; conditioning bound | 8 | Sergey |
-| 10 | AIFS 37-level backend | A1/A2 support: either fold into main's `aifs3` backend or add `aifs37_model.py` + inference yaml (decision (b)); ICs and truth from the training zarr | ~400 | layer-5 smoke (GPU): zero increment inert, one window J falls | 1, decision (b) | Sergey |
-| 11 | Candidate config | `configs/candidate.yml` = today's best full system, `CAPABILITIES.md` entries. Today that is corrhum obs on A2, run as independent 5-day windows from a 24 h ERA5 forecast (PITA), 200 iterations; links the PITA experiment and deck | ~150 | candidate parses and its smoke passes on the toy backend | 3–10 | Sergey |
-| 12 | IASI | `MW_SENSORS 'iasi'`, IASI channel config, `iasi_decoder_error.py` | ~200 | masked-R exactness for >30 channels | 9 | Sergey, **only if** the IASI PITA test helps (then via 11) or IASI is named a capability |
-| 13 | First-guess cache | `fg_cache` (first guess from another GRIB dir, for HealDA) | ~40 | config test | 11 | HealDA work, when it is used |
+"Gate" below means those tests. Sizes are estimates of real diff (code + tests).
 
-PRs 3, 5 and 7 are independent once PR 1 is in, so three can be open at once. The solver PRs (5, 6, 8, 9) touch
-the same cost function, so they merge in order and each rebases on the last.
+| # | PR | Contents | Size | Gate | Depends on |
+|---|---|---|---|---|---|
+| 1 | Raob T bias option | `raob_tbias.py` (station × level × solar-class table, ln p interpolation); hook in `src/raobs_parquet.py` and `get_raobs`; config key `t_bias_table`; `tools/raob_tbias/fit_raob_tbias.py` | ~300 | known table on a hand-made archive → exact corrected T; off → identical to main; solar-class edges | — |
+| 2 | 37-level AIFS backend | `backends/aifs/aifs37_model.py`, `aifs_inference_aifs37.yaml`, `exp.aifs37`, `model_weights`; ICs/truth from the training zarr | ~350 | CPU: config loads, packing round-trip on a fake zarr; GPU (layer 5): zero increment inert, one window J falls | decision (b) |
+| 3 | Weak constraint | `exp.weak_constraint` (jumps every N h, `learn_rate_factor`, `weight_decay`), `advance_with_jumps`, `_wc_*` helpers, `save_window_end_state` | ~450 | toy model: zero jumps == strong constraint; FD of the full WC cost gradient; planted bug: jump applied one step late | — |
+| 4 | Cycling hand-off | `warm_start`, `warm_handoff` (carry and shift jump controls between cycles), `load_handoff_wc_state`, restart; `reset_skt_ocean` + `reset_ocean_vars`; `tools/cycling/` (chain_job, chain_next) | ~350 | toy: two cycles with restart == two cycles without; shifted controls land on the right steps; reset touches only ocean points | 3 |
+| 5 | Hydrostatic hand-off | `hydrostatic_rebuild.py`, `exp.z_rebuild`, `exp.hydrostatic_z`, `fit_zrebuild_correction.py` | ~300 | isothermal column: exact z; rebuild of a hydrostatic state == identity; `sp_from_z` inverts logpinterp; below-ground levels untouched | 4 |
+| 6 | MW operator | `obs_atms_operator.py` (two-head bundle loader, any channel count), `export_mw_bundle.py`, `build_mw_obs.py`, `MW_SENSORS` config schema, the `get_mwobs` reader | ~450 | synthetic bundle (seeded, built at test time): forward == reference; Taylor and adjoint dot-product of H; planted bug | — |
+| 7 | MW in the cost | scenes, background check, per-obs emissivity control, Huber, `detach_q_above_hpa` / `detach_q_channels`, `window_state_scenes`, `monitor_only`; MW diagnostics saver | ~500 | toy model with a synthetic MW sensor: FD of J; single-ob analysis moves toward the ob; monitor_only leaves J unchanged | 6 (rebase after 3) |
+| 8 | MW errors and bias | `scene_cloud` error model, `extra_bc`, `scene_bc.py`, correlated R (`corr_r`, `corr_cond_max`, `corr_r_masked`) | ~450 | whitened cost == rᵀC⁻¹r exactly; masked == full when all channels are used; conditioning bound | 7 |
+| 9 | Sensors: ATMS, AMSU-A, IASI | sensor entries, default channel sets, `sat_alias`; IASI with masked correlated R | ~150 | config tests; IASI > 30-channel masked R exactness | 8 |
+| 10 | Verification | `diagnostics/forecast_skill.py` (ERA5, raob, conv and aircraft O-F, below-ground masks, `npz:` external source), `convobs_parquet.py`, `sfcobs_parquet.py`, `gsi_convinfo.py` | ~900, split 10a readers / 10b scoring | pooled-rms and below-ground mask unit tests on synthetic data; readers on hand-made parquet | — |
+| 11 | Candidate config | `configs/candidate.yml` (H2iRZ on main: main raobs + T bias, pinned ps settings), the data tables (decision c), `CAPABILITIES.md` | ~150 + tables | candidate parses; its smoke passes on the toy backend with synthetic obs | 1–9 |
 
-## What does not go to main
+**Order.** The hydrostatic hand-off (PR 5) comes straight after cycling (PR 4), because it is what makes cycled runs
+behave: without it, z and sp drift (H2iR: sp error reaching 12 hPa north of 65°N; H2iRZ holds about 0.6 hPa).
+After PRs 1–5, main can run well-behaved cycling with ps and radiosondes. The MW stack (6–9) then adds radiances to
+a system that already cycles.
 
-Kept on archive branches (`archive/<slug>`) and recorded in the experiments repo:
+**Parallel tracks.** PRs 1, 2, 3, 6 and 10 are independent and can be open at once. The core of PR 5
+(`hydrostatic_rebuild.py` and its tests) is pure numpy and can be opened alongside 3; its hook into the hand-off
+rebases on 4. The solver PRs touch the same cost function and `compute_optimal`, so they merge in order
+3 → 4 → 5 → 7 → 8, each rebased on the last.
 
-- **PIT / multiple shooting** (`a37tmp/pit_dev/`): no gain without adjoint coupling; held.
-- **AMSU-A** (in `712fc88`): a side project per the ATMS decision; merges only if named a capability.
-- **One-off analysis scripts**: `atms_figures*.py`, `atms_omb_maps.py`, `atms_vs_replay_oma.py`,
-  `atms_weighting_functions.py`, `compare_obs_10cyc.py`, `e0_atms_check.py`, `e1_summary.py`, `fcst_skill_plot.py`,
-  `bench_attention.py`, `estimate_latent_errors.py`, and all `a37tmp/` drivers.
-- **Experiment configs** (`config_lwatms_*`, `config_a37_*`, `config_pita_*`): one goes to main as the candidate;
-  the rest become experiment folders.
-- **Results prose** in `notes/integrate_atms_obs.md`, `notes/obs_error_tuning.md`,
-  `notes/integrate_aifs37_models.md`: the method parts stay as task docs; the results move to the experiments repo.
+Suggested first week: 1 (small, sets the pattern), 3, 5 (core), and 6.
+
+## Checks across the stack (GPU, outside CI)
+
+1. **Freeze a reference now**, on feature/lwatms: one H2iRZ cycle (2015-01-10), with the J trace per iteration, the
+   window-end state and the obs diagnostics. Run three variants: as configured, with radiosondes off, and ps only.
+2. **After PR 5**, a ps-only H2iRZ cycle (radiances and radiosondes off) on main must reproduce the same cycle on
+   feature/lwatms. Target: J to 1e-6 relative, or a stated reason. So the reference set needs a ps-only variant too.
+   - Then a 2-week ps + raobs cycling run on main, to confirm the cycling is well behaved: sp and z500 vs ERA5 stay
+     flat, as in H2iRZ.
+3. **After PR 9**, the main-based branch with radiosondes off must reproduce the radiosondes-off reference (all
+   radiances on). Then one cycle with main's raobs + T bias. The J and raob O-B differences should be explained by
+   the raob change only.
+4. **Before PR 11 merges**, a 31-day cycled baseline of the candidate (2015-01-01 to 01-31, about 31 GH200
+   jobs). Merge-plan rule 7 applies, so the prediction goes in the experiment note first. Prediction: z500 vs ERA5
+   within ±0.2 m of H2iRZ's 4.8 m; aircraft T/wind O-F within 2%.
+   - A clear gain or loss is a finding to explain, not a blocker. The candidate is still the best we have.
+
+## What stays off main
+
+Kept on archive branches and recorded in the experiments repo:
+- **Model experiments:** the `aifsml` layer backend (parked), `strat_relax`, the static tendency correction
+  (`model_correction`), PIT / multiple shooting.
+- **Training-side tools:** the adjoint-quality battery and the A2 fine-tuning tools.
+- **Our old raob options:** `q_error_g_kg` and `q_bg_check` (superseded by main), `control_prior` (the candidate
+  uses `weight_decay`; main has `jb_samples`), and `fg_cache`.
+- **One-off scripts and data:** one-off analysis scripts, all of `a37tmp/`, experiment configs other than the
+  candidate, and `figures/`.
+- Unused MW options (`si_screen`, `channel_scenes`, layer decoders) stay out unless someone names them a capability.
 
 ## Open questions
 
-1. Will Bo open the `add-raobs-parquet` → main PR (3), or should we carve it from our branch?
-2. `control_prior` vs `jb_samples`: one API, or two priors that can coexist?
-3. A1/A2 through `aifs3` or a separate `aifs37` backend?
-4. Candidate: independent windows (PITA, better on every score we have) or cycled corrhum (what the deck series used)?
-   PITA is the measured best; cycling needs a fix before it can come back.
-5. Second AI reviewer, and the `submit.sh` wrapper (merge-plan checklist).
+1. Decisions (a) to (d) above.
+2. Does anyone want `jb_samples` and our jump `weight_decay` unified now, or later?
+3. How long do we keep feature/lwatms alive after PR 11? Suggested: frozen once the candidate baseline (check 4)
+   reproduces, then tagged `archive/feature-lwatms`.
