@@ -238,6 +238,9 @@ for k in range(exp_config['n_init']):
         # strat_relax: nudge the cycled background's upper stratosphere toward ERA5 (or a climatology); not an ERA5 IC
         if is_new_analysis_time and from_forecast and (exp_config.get('strat_relax') or {}).get('enabled'):
             input_encoded = utils.relax_to_climatology(model, input_encoded, exp_config, logger=logger, verif_ic=verif_ic)
+        # z_rebuild: background z := hydrostatic from T, q (lowest level above orography kept), sp := logpinterp of z
+        if is_new_analysis_time and exp_config.get('z_rebuild'):
+            input_encoded = utils.rebuild_hydrostatic_state(model, input_encoded, exp_config['z_rebuild'], logger=logger)
         # get real ps observations
         logger.info('reading observations...')
         psobs_traj = utils.get_psobs(exp_config, model, logger, grid_interp)

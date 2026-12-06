@@ -83,7 +83,7 @@ ERA_FIELDS = ('z500', 't850', 'q850', 'ws250', 'vw250', 'msl', 'ws10', 'vw10', '
 LAPSE = 0.0065  # K/m
 SFC_ERR = {'t': 2.5, 'q': 0.2, 'uv': 2.5}
 SCAT_ERR_UV = 3.5
-SKILL_VERSION = 2  # 2: conv_* profiles
+SKILL_VERSION = 3  # 2: conv_* profiles; 3: nothing scored below ground (ERA5 sp), for grid and raob scores
 CONV_GROUPS = ('raob', 'aircraft', 'profiler')  # satellite winds left out
 CONV_ERR = {'t': 1.5, 'q': 0.2, 'uv': 2.5}  # where the archive has no obs error
 PBIN_EDGES = np.array([1050., 950., 850., 750., 650., 550., 450., 350., 275., 225., 175., 125., 75., 30.])
@@ -131,9 +131,13 @@ def fields(d):
             'q2m': qsat(to_np(d['2d']), sp) * 1e3, 'sp': sp}
 
 
+LEVEL_HPA = {'z500': 500., 't850': 850., 'q850': 850., 'ws250': 250., 'vw250': 250.}
+
+
 def era5_scores(f, e):
     out = {}
     for name in ERA_FIELDS:
+        above = e['sp'] > LEVEL_HPA[name] + 10. if name in LEVEL_HPA else np.ones_like(e['sp'], bool)  # e['sp'] in hPa
         if name in ('ws250', 'ws10'):
             lv = name[2:]
             diff = np.hypot(f['u' + lv], f['v' + lv]) - np.hypot(e['u' + lv], e['v' + lv])
@@ -143,7 +147,7 @@ def era5_scores(f, e):
         else:
             diff = f[name] - e[name]
         for i, m in enumerate(GRID_REGIONS):
-            w = area * m
+            w = area * m * above
             if diff is None:
                 out[name, i] = (np.sqrt((w * sq).sum() / w.sum()), np.nan)
             else:
@@ -209,6 +213,7 @@ def score_raobs(acc, k, d_f, d_e, raobs, table):
     res_e = utils._compute_raobs_observation_diagnostics_at_time(model, d_e, raobs, grid_interp, k)
     lat = raobs['lat'][k].cpu().numpy()
     plev = {b: raobs['levels_hpa'][b].cpu().numpy()[:, None] for b in raobs['variables']}
+    sp_stn = to_np(grid_interp.interp(raobs['interp_idx'][k], raobs['interp_wts'][k], d_e['sp'])) / 100.  # ERA5, hPa
     used = {}
     for b, (inn_f, _, err, use) in res_f.items():
         inn_f, inn_e, err, use = to_np(inn_f), to_np(res_e[b][0]), to_np(err), use.cpu().numpy()
@@ -227,6 +232,7 @@ def score_raobs(acc, k, d_f, d_e, raobs, table):
                 ok = use & gsi_convinfo.gross_check(dv, err, row)
             else:
                 ok = use & gsi_convinfo.gross_check(inn_e, err, row)
+        ok = ok & (plev[b] <= sp_stn[None, :])  # nothing below the (ERA5) surface
         used[b] = ok
         acc.add('raob_' + b, k, lat, np.where(ok, inn_f, np.nan), rejected=(use & ~ok).sum())
     if 'u' in res_f and 'v' in res_f:
@@ -361,9 +367,46 @@ def done(ofile):
 
 
 WINDOW = args.source.split(':', 1)[0] in ('window', 'windowbg')
+# 'npz:<prefix>': an external analysis / forecast already on our O96 points (a37tmp/reanl_compare/fetch_month.py),
+# <prefix>_<YYYYmmddHH>.npz with 'levels' (hPa) and z t u v q (nlev, npts), optional sp msl. Lead 0 only; profiles go
+# onto our model levels linearly in ln p (NaN outside the source's levels, so those obs drop out); fields the file lacks
+# (2 m / 10 m, and msl / sp when absent) are not scored (NaN), and surface stations are skipped. (2026-12-05)
+NPZ = args.source.startswith('npz:')
+if NPZ and LEADS != 0:
+    raise SystemExit('npz: sources are single states: use --leads 0')
+NPZ_SKIP = ('t2m', 'q2m', 'ws10', 'vw10')
+
+
+def npz_state(vt, d_e):
+    f = np.load(f"{args.source[4:]}_{vt.replace('-', '').replace('T', '')}.npz")
+    src = np.log(f['levels'].astype(np.float64)); o = np.argsort(src); src = src[o]
+    d = {k: v.clone() for k, v in d_e.items()}
+    for b in ('z', 't', 'u', 'v', 'q'):
+        a = f[b].astype(np.float64)[o]
+        tgt = np.log(np.asarray(lev[b]))
+        j = np.clip(np.searchsorted(src, tgt) - 1, 0, len(src) - 2)
+        w = ((tgt - src[j]) / (src[j + 1] - src[j]))[:, None]
+        x = (1 - w) * a[j] + w * a[j + 1]
+        x[(tgt < src[0]) | (tgt > src[-1])] = np.nan
+        d[b] = torch.as_tensor(x, dtype=d_e[b].dtype, device=d_e[b].device)
+    missing = set(NPZ_SKIP)
+    for k in ('sp', 'msl'):
+        if k in f.files:
+            d[k] = torch.as_tensor(f[k].astype(np.float64), dtype=d_e[k].dtype, device=d_e[k].device)
+        else:
+            missing.add(k)
+    # the decoded dict also carries long-name aliases of the same tensors ('geopotential', 'temperature', ...):
+    # point every alias at the replacement
+    for b in ('z', 't', 'u', 'v', 'q', 'sp', 'msl'):
+        for key, val in d_e.items():
+            if key != b and val is d_e[b]:
+                d[key] = d[b]
+    return d, missing
 
 
 def initial_state(T):
+    if NPZ:
+        return None
     if WINDOW:
         kind, run = args.source.split(':', 1)
         t0 = utils.add_hours(T, -6)  # the cycle's window start; T = t0 + 6 h = the analysis time (window step 1)
@@ -419,6 +462,10 @@ while T <= args.end:
     if done(ofile):
         T = utils.add_hours(T, args.every)
         continue
+    if NPZ and not os.path.exists(f"{args.source[4:]}_{T.replace('-', '').replace('T', '')}.npz"):
+        logger.warning(f'npz source: no file for {T}, skipped')
+        T = utils.add_hours(T, args.every)
+        continue
     e = dict(exp, date=T)
     table = gsi_convinfo.read_convinfo(gsi_convinfo.find_convinfo(args.gsinfo, T))
     verif0 = utils.get_verif(e, model, logger)
@@ -450,14 +497,21 @@ while T <= args.end:
                          else model.advance(state, steps=1, use_checkpoint=False))
             vt = utils.add_hours(T, 6 * k)
             d_e = utils.get_verif(e, model, logger, date_override=vt)
-            d_f = d_e if args.source == 'era5self' else model.decode_state(state)
+            missing = set()
+            if NPZ:
+                d_f, missing = npz_state(vt, d_e)
+            else:
+                d_f = d_e if args.source == 'era5self' else model.decode_state(state)
             for key, val in era5_scores(fields(d_f), fields(d_e)).items():
                 era[key + (k,)] = val
+                if key[0] in missing:
+                    era[key + (k,)] = tuple(np.nan for _ in val)
             score_ps(acc, k, d_f, d_e, verif0, psobs, e, table)
             score_raobs(acc, k, d_f, d_e, raobs, table)
-            sfc, idx, wts = sfcobs_at(vt)
-            orog = to_np(grid_interp.interp(idx, wts, orog_grid))
-            score_sfc(acc, k, d_f, d_e, sfc, idx, wts, orog, table)
+            if not NPZ:
+                sfc, idx, wts = sfcobs_at(vt)
+                orog = to_np(grid_interp.interp(idx, wts, orog_grid))
+                score_sfc(acc, k, d_f, d_e, sfc, idx, wts, orog, table)
             score_conv(pacc, k, d_f, d_e, table, vt)
     ds = xr.Dataset(coords={'lead_hours': 6 * np.arange(LEADS + 1), 'region': list(REGIONS)},
                     attrs={'init_time': T, 'source': args.source, 'label': args.label, 'config': args.config,

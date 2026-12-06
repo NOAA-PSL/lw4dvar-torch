@@ -2549,6 +2549,56 @@ def load_handoff_wc_state(exp, model, date, state, logger):
     return wc_state
 
 
+def rebuild_hydrostatic_state(model, model_state, cfg, logger=None):
+    """exp.z_rebuild (2026-12-04): at a new analysis time, make the background's pressure-level geopotential a
+    hydrostatic diagnostic of its T, q, and (cfg.sp, default True) its surface pressure the logpinterp sp of that z,
+    on every input time level. See hydrostatic_rebuild.py for the method and why (T1's z decouples from T and its sp
+    drifts to ~30 hPa rms in long cycling; neither is observed directly).
+    cfg: {correction: json from fit_zrebuild_correction.py or None, top_hpa: 100 (keep the model's thicknesses
+    above), sp: True}. AIFS family (channels_last) only."""
+    import hydrostatic_rebuild as hr
+    if model.state_layout != 'channels_last':
+        raise NotImplementedError('z_rebuild: only channels_last packed states (AIFS family) are supported')
+    V = model.var_to_idx
+    if 'z' not in V or 'sp' not in V:
+        raise ValueError('z_rebuild needs the orography input column "z" and "sp" in the packed state')
+    levs = sorted({int(k.split('_')[1]) for k in V if k.startswith('z_') and k.split('_')[1].isdigit()
+                   and f"t_{k.split('_')[1]}" in V}, reverse=True)
+    corr = None
+    if cfg.get('correction'):
+        corr = getattr(model, '_zrebuild_corr', None)
+        if corr is None or getattr(corr, '_path', None) != cfg['correction']:
+            corr = hr.ZCorrection(cfg['correction']); corr._path = cfg['correction']; model._zrebuild_corr = corr
+    top = cfg.get('top_hpa', 100)
+    do_sp = cfg.get('sp', True)
+    lat = np.asarray(model._lats)
+    state = model_state.state.clone()
+    iz = [V[f'z_{p}'] for p in levs]; it = [V[f't_{p}'] for p in levs]
+    aw = np.asarray(model.area_weights, dtype=np.float64)
+    msg = []
+    for tl in range(state.shape[1]):
+        x = state[0, tl].double().cpu().numpy()                       # (n_points, n_vars)
+        T = x[:, it].T; PHI = x[:, iz].T
+        Q = np.stack([x[:, V[f'q_{p}']] if f'q_{p}' in V else np.zeros(x.shape[0]) for p in levs])
+        orog = x[:, V['z']]
+        zr = hr.rebuild_z(T, Q, PHI, orog, levs, correction=corr, lat=lat, top_hpa=top)
+        new = x.copy(); new[:, iz] = zr.T
+        if do_sp:
+            new[:, V['sp']] = hr.sp_from_z(zr, orog, levs)
+        state[0, tl] = torch.as_tensor(new, dtype=state.dtype, device=state.device)
+        if tl == state.shape[1] - 1:
+            rms = lambda d: float(np.sqrt((aw * d * d).sum() / aw.sum()))  # noqa: E731
+            for p in (850, 500, 250, 100):
+                if p in levs:
+                    k = levs.index(p); msg.append(f'z{p} {rms((zr[k] - PHI[k]) / GRAV):.1f} m')
+            if do_sp:
+                msg.append(f'sp {rms((new[:, V["sp"]] - x[:, V["sp"]]) / 100.):.2f} hPa')
+    if logger is not None:
+        logger.info(f'z_rebuild (top {top} hPa, correction {"on" if corr else "off"}, sp {"from z" if do_sp else "kept"}): '
+                    f'rms change at window start ' + ', '.join(msg))
+    return model.wrap_state(state, model_state.date)
+
+
 def _hz_spec(model):
     """Cached index spec for `_hydrostatic_z`: pressure levels carrying t, q and z, highest pressure first."""
     spec = getattr(model, '_hz_spec_cache', None)
