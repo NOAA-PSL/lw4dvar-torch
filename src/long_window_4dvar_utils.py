@@ -425,6 +425,43 @@ _RAOBS_CONFIG_KEYS = {
 _RAOBS_BASE_LONG_NAME = {v: k for k, v in RAOBS_VARIABLE_MODEL_BASE.items()}
 _RAOBS_BASE_UNITS = {'t': 'K', 'u': 'm s-1', 'v': 'm s-1', 'q': 'kg kg-1'}
 
+# aircraft (AIRCAR/AIRCFT, the separate `acft_profiles` parquet archive --
+# see src/aircraft_parquet.py). Same variable names, model base names and
+# supported backends as raobs. QC and observation errors follow JEDI UFO's
+# aircraft_gfs_qc.yaml (read-time parts in aircraft_parquet.py; the
+# background-dependent parts below, in the forward operator).
+AIRCRAFT_SUPPORTED_BACKENDS = RAOBS_SUPPORTED_BACKENDS
+# aircraft_gfs_qc.yaml's Background Checks: reject |O-B| > min(absolute,
+# threshold * error) (UFO BackgroundCheck.cc), each variable independently.
+AIRCRAFT_BG_CHECK = {
+    't': {'threshold': 7.0},
+    'u': {'threshold': 6.0, 'absolute': 19.0},
+    'v': {'threshold': 6.0, 'absolute': 19.0},
+    'q': {'threshold': 8.0},
+}
+# aircraft_gfs_qc.yaml's Bounds Check on ObsFunction/WindDirAngleDiff:
+# reject both wind components where the observed and model wind directions
+# differ by more than `max_angle_deg`; the difference is 0 (never rejected)
+# where both observed components are below `minimum_uv` m/s in magnitude.
+AIRCRAFT_WIND_DIRECTION_CHECK = {'max_angle_deg': 50.0, 'minimum_uv': 3.5}
+AIRCRAFT_DEFAULT_QUALITY_MARK_MAX = 3
+
+_AIRCRAFT_CONFIG_KEYS = {
+    'path': 'aircraft_path',
+    'variables': 'aircraft_variables',
+    'prepbufr_classes': 'aircraft_prepbufr_classes',
+    'report_types': 'aircraft_report_types',
+    'time_tolerance_hours': 'aircraft_time_tolerance_hours',
+    'quality_mark_max': 'aircraft_quality_mark_max',
+    'physical_bounds': 'aircraft_physical_bounds',
+    'wind_min_pressure_hpa': 'aircraft_wind_min_pressure_hpa',
+    'wind_speed_max': 'aircraft_wind_speed_max',
+    'bg_check': 'aircraft_bg_check',
+    'wind_direction_check': 'aircraft_wind_direction_check',
+    'capacity': 'aircraft_capacity',
+    'frozen_qc': 'aircraft_frozen_qc',
+}
+
 
 def _resolve_observations_config(exp):
     """Parse `exp['observations']` (the `psobs:`/`raobs:` blocks) into the
@@ -448,10 +485,11 @@ def _resolve_observations_config(exp):
     flat `exp[...]` keys that type's own reader function expects.
     """
     observations = exp.get('observations', {}) or {}
-    unknown = set(observations) - {'psobs', 'raobs'}
+    unknown = set(observations) - {'psobs', 'raobs', 'aircraft'}
     if unknown:
         raise ValueError(
-            f"exp.observations has unknown keys {sorted(unknown)} (expected 'psobs' and/or 'raobs')"
+            f"exp.observations has unknown keys {sorted(unknown)} "
+            "(expected 'psobs', 'raobs' and/or 'aircraft')"
         )
 
     psobs = observations.get('psobs', {}) or {}
@@ -478,6 +516,128 @@ def _resolve_observations_config(exp):
             ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
         )
         exp.setdefault('raobs_path', exp['obspath'])
+
+    # aircraft: optional like raobs, but `path` has NO fallback to psobs's
+    # archive -- aircraft reads the separate acft_profiles archive, and the
+    # main archive's own AIRCAR/AIRCFT classes hold the same observations
+    # in a different (mass/wind split) layout.
+    aircraft = observations.get('aircraft', {}) or {}
+    unknown_aircraft = set(aircraft) - set(_AIRCRAFT_CONFIG_KEYS) - {'enabled'}
+    if unknown_aircraft:
+        raise ValueError(f"exp.observations.aircraft has unknown keys {sorted(unknown_aircraft)}")
+    exp['aircraft_enabled'] = bool(aircraft.get('enabled', False))
+    if exp['aircraft_enabled']:
+        if 'path' not in aircraft:
+            raise ValueError(
+                "exp.observations.aircraft.path is required (the acft_profiles parquet archive root -- "
+                "not the psobs/raobs archive)")
+        for src_key, dst_key in _AIRCRAFT_CONFIG_KEYS.items():
+            if src_key in aircraft:
+                exp[dst_key] = aircraft[src_key]
+        exp.setdefault(
+            'aircraft_variables',
+            ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
+        )
+
+
+def _validate_aircraft_config(exp, backend):
+    """load_config's checks for `observations.aircraft` (only called when it
+    is enabled). Normalizes `aircraft_quality_mark_max` to a per-base dict."""
+    if backend not in AIRCRAFT_SUPPORTED_BACKENDS:
+        raise ValueError(
+            f"observations.aircraft.enabled is only supported for model_backend in "
+            f"{AIRCRAFT_SUPPORTED_BACKENDS}, got {backend!r} (the same backends as raobs)")
+    if os.path.realpath(os.path.expanduser(str(exp['aircraft_path']))) == \
+            os.path.realpath(os.path.expanduser(str(exp['obspath']))):
+        raise ValueError(
+            "observations.aircraft.path must be the acft_profiles parquet archive, not the psobs "
+            "archive: that archive's own AIRCAR/AIRCFT classes split each observation into mass and "
+            "wind rows, and hold the same observations (see src/aircraft_parquet.py)")
+    variables = exp['aircraft_variables']
+    unsupported = set(variables) - set(RAOBS_VARIABLE_MODEL_BASE)
+    if unsupported:
+        raise ValueError(
+            f"observations.aircraft.variables entries must be a subset of "
+            f"{sorted(RAOBS_VARIABLE_MODEL_BASE)}, got unsupported entries {sorted(unsupported)}")
+    if not variables:
+        raise ValueError("observations.aircraft.variables must be non-empty when observations.aircraft.enabled is True")
+    if len(set(variables)) != len(variables):
+        raise ValueError(f"observations.aircraft.variables must not contain duplicates, got {list(variables)}")
+    exp['aircraft_variables'] = list(variables)
+    bases = ('t', 'u', 'v', 'q')
+
+    def _check_qm(value, name):
+        if value is not None and not (isinstance(value, (int, np.integer)) and not isinstance(value, bool) and value >= 0):
+            raise ValueError(f"observations.aircraft.{name} must be a non-negative integer or null, got {value!r}")
+
+    qm = exp.get('aircraft_quality_mark_max', AIRCRAFT_DEFAULT_QUALITY_MARK_MAX)
+    if isinstance(qm, dict):
+        bad_keys = set(qm) - set(bases)
+        if bad_keys:
+            raise ValueError(
+                f"observations.aircraft.quality_mark_max keys must be a subset of {bases}, got {sorted(bad_keys)}")
+        for k, v in qm.items():
+            _check_qm(v, f'quality_mark_max[{k!r}]')
+        qm = {b: qm.get(b, AIRCRAFT_DEFAULT_QUALITY_MARK_MAX) for b in bases}
+    else:
+        _check_qm(qm, 'quality_mark_max')
+        qm = {b: qm for b in bases}
+    exp['aircraft_quality_mark_max'] = qm
+
+    bg_check = exp.get('aircraft_bg_check')
+    if bg_check is not None:
+        bad_keys = set(bg_check) - set(bases)
+        if bad_keys:
+            raise ValueError(f"observations.aircraft.bg_check keys must be a subset of {bases}, got {sorted(bad_keys)}")
+        for k, cfg in bg_check.items():
+            if cfg is None:
+                continue
+            if not isinstance(cfg, dict) or 'threshold' not in cfg:
+                raise ValueError(
+                    f"observations.aircraft.bg_check[{k!r}] must be null or a dict with a 'threshold' key, got {cfg!r}")
+            extra = set(cfg) - {'threshold', 'absolute'}
+            if extra:
+                raise ValueError(f"observations.aircraft.bg_check[{k!r}] has unknown keys {sorted(extra)}")
+            for field in ('threshold', 'absolute'):
+                value = cfg.get(field)
+                if (field == 'threshold' or value is not None) and not (np.isfinite(value) and value > 0):
+                    raise ValueError(
+                        f"observations.aircraft.bg_check[{k!r}].{field} must be positive and finite, got {value!r}")
+
+    physical_bounds = exp.get('aircraft_physical_bounds')
+    if physical_bounds is not None:
+        bad_keys = set(physical_bounds) - set(bases)
+        if bad_keys:
+            raise ValueError(
+                f"observations.aircraft.physical_bounds keys must be a subset of {bases}, got {sorted(bad_keys)}")
+        for k, bounds in physical_bounds.items():
+            if not (isinstance(bounds, (list, tuple)) and len(bounds) == 2):
+                raise ValueError(
+                    f"observations.aircraft.physical_bounds[{k!r}] must be a 2-element [min, max], got {bounds!r}")
+            lo, hi = bounds
+            if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
+                raise ValueError(
+                    f"observations.aircraft.physical_bounds[{k!r}] must be finite with min < max, got {bounds!r}")
+
+    for name in ('wind_min_pressure_hpa', 'wind_speed_max', 'time_tolerance_hours'):
+        value = exp.get('aircraft_'+name)
+        if value is not None and not (np.isfinite(value) and value > 0):
+            raise ValueError(f"observations.aircraft.{name} must be positive and finite (or null), got {value!r}")
+
+    wind_direction_check = exp.get('aircraft_wind_direction_check', AIRCRAFT_WIND_DIRECTION_CHECK)
+    if wind_direction_check is not None:
+        if not isinstance(wind_direction_check, dict):
+            raise ValueError(
+                f"observations.aircraft.wind_direction_check must be null or a dict, got {wind_direction_check!r}")
+        extra = set(wind_direction_check) - set(AIRCRAFT_WIND_DIRECTION_CHECK)
+        if extra:
+            raise ValueError(f"observations.aircraft.wind_direction_check has unknown keys {sorted(extra)}")
+        wind_direction_check = {**AIRCRAFT_WIND_DIRECTION_CHECK, **wind_direction_check}
+        if not (0 < wind_direction_check['max_angle_deg'] <= 180):
+            raise ValueError("observations.aircraft.wind_direction_check.max_angle_deg must be in (0, 180]")
+        if not (np.isfinite(wind_direction_check['minimum_uv']) and wind_direction_check['minimum_uv'] >= 0):
+            raise ValueError("observations.aircraft.wind_direction_check.minimum_uv must be >= 0")
+    exp['aircraft_wind_direction_check'] = wind_direction_check
 
 
 def load_config(config_path='config.yml'):
@@ -763,6 +923,8 @@ def load_config(config_path='config.yml'):
                 if not (np.isfinite(lo) and np.isfinite(hi) and lo < hi):
                     raise ValueError(
                         f"observations.raobs.physical_bounds[{k!r}] must be finite with min < max, got {bounds!r}")
+    if exp.get('aircraft_enabled', False):
+        _validate_aircraft_config(exp, backend)
     return exp, windows
 
 
@@ -821,6 +983,7 @@ def log_window(exp, logger):
     logger.info('   obs_density_box_deg: ' + (str(exp['obs_density_box_deg']) + ' (area-weighted Jo)'
                                                if exp.get('obs_density_box_deg') else '(off)'))
     logger.info('   raobs_enabled: ' + (str(exp['raobs_variables']) if exp.get('raobs_enabled', False) else '(off, psobs only)'))
+    logger.info('   aircraft_enabled: ' + (str(exp['aircraft_variables']) if exp.get('aircraft_enabled', False) else '(off)'))
     if exp['model_backend'] == 'aifs':
         pdry = _dry_mass_fixer_hpa(exp)
         logger.info('   dry_mass_fixer: ' + (f'{pdry} hPa (global-mean sp - g*tcw)' if pdry is not None else '(off)'))
@@ -1441,11 +1604,33 @@ def _raobs_vertical_interp_weights(levels_hpa_base, pressure):
     JEDI's own boundary rule. See docs/integrate_multiple_parquetobs.md.
     """
     levels_hpa_base = np.asarray(levels_hpa_base, dtype=np.float64)
+    return _vertical_interp_weights(levels_hpa_base, np.arange(levels_hpa_base.size)[:, None], pressure)
+
+
+def _nearest_level_index(levels_hpa_base, pressure):
+    """Index of the model level nearest each pressure, by raw hPa distance
+    (first on a tie) -- the same snapping raobs_parquet.py's 'nearest'/
+    'log-linear' modes use. NaN pressure gives 0."""
+    levels_hpa_base = np.asarray(levels_hpa_base, dtype=np.float64)
+    pressure = np.asarray(pressure, dtype=np.float64)
+    safe = np.where(np.isfinite(pressure), pressure, levels_hpa_base[0])
+    return np.argmin(np.abs(safe[..., None] - levels_hpa_base), axis=-1).astype(np.int64)
+
+
+def _vertical_interp_weights(levels_hpa_base, level_idx, pressure):
+    """`_raobs_vertical_interp_weights`'s log-linear bracket for an
+    observation at real pressure `pressure` that was snapped to model level
+    `level_idx` (both broadcast to one shape): returns `(neighbor_idx,
+    alpha)` so that H(x) = (1 - alpha) * x[level_idx] + alpha *
+    x[neighbor_idx]. Shared by raobs (level_idx = every model level) and
+    aircraft (level_idx = each point's own nearest level)."""
+    levels_hpa_base = np.asarray(levels_hpa_base, dtype=np.float64)
+    pressure = np.asarray(pressure, dtype=np.float64)
     n_levels = levels_hpa_base.size
-    level_idx = np.arange(n_levels)[:, None]
-    own_lnp = np.log(levels_hpa_base)[:, None]
+    level_idx = np.broadcast_to(np.asarray(level_idx, dtype=np.int64), np.broadcast(level_idx, pressure).shape)
+    own_lnp = np.log(levels_hpa_base)[level_idx]
     finite = np.isfinite(pressure)
-    safe_pressure = np.where(finite, pressure, levels_hpa_base[:, None])
+    safe_pressure = np.where(finite, pressure, levels_hpa_base[level_idx])
     ob_lnp = np.log(safe_pressure)
     cmp = ob_lnp - own_lnp
     increasing = levels_hpa_base[-1] > levels_hpa_base[0]
@@ -1772,6 +1957,128 @@ def get_raobs(exp, model, logger, grid_interp, psobs_traj):
     raobs_traj['step_lo'] = psobs_traj['step_lo']
     raobs_traj['alpha'] = psobs_traj['alpha']
     return raobs_traj
+
+
+def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
+    """Read aircraft (AIRCAR/AIRCFT) observations for the SAME obs-slot grid
+    `get_psobs` built (`step_lo`/`alpha`), as flat per-slot point sets
+    (`src/aircraft_parquet.py`). Returns None unless
+    `exp['aircraft_enabled']`.
+
+    Every archive level is its own point observation at its own flight-path
+    position, time and pressure -- as in JEDI, whose VertInterp evaluates
+    each location in its own model column with no merging of levels (there
+    is no balloon-style drift for aircraft; the archive's `drift_*` columns
+    just hold each level's own position/time along the flight path -- see
+    src/aircraft_parquet.py). The forward operator is the raobs
+    'log-linear' operator with per-level positions (what raobs calls
+    `use_drift_position`) applied per point: k-NN/bilinear horizontal
+    weights at the point's position (`grid_interp.weights`), the point's nearest model level by raw hPa
+    distance (`_nearest_level_index`) and the log-linear bracket toward the
+    adjacent level (`_vertical_interp_weights`, shared with raobs). Weights
+    are computed once per window here, not per epoch.
+
+    Per-slot tensors are padded to a common `capacity` (the largest slot,
+    or `observations.aircraft.capacity`); padding has mask False.
+    """
+    if not exp.get('aircraft_enabled', False):
+        return None
+    from aircraft_parquet import load_aircraft_parquet, AIRCRAFT_PHYSICAL_BOUNDS
+
+    variables = exp['aircraft_variables']
+    bases = [RAOBS_VARIABLE_MODEL_BASE[v] for v in variables]
+    if 'q' in bases and getattr(model, 'humidity_family', None) == 'specific_total_water':
+        raise ValueError(
+            "observations.aircraft.variables includes specific_humidity, but this ACE2 "
+            "checkpoint's humidity is specific_total_water (vapor + condensate), not a "
+            "comparable water-vapor specific humidity -- drop specific_humidity from "
+            "aircraft.variables for this checkpoint (see docs/integrate_multiple_parquetobs.md)"
+        )
+    levels_hpa = {base: np.asarray(model.pressure_levels(base), dtype=np.float64) for base in bases}
+
+    dt_obs = exp['dt_obs']
+    vdate = copy.copy(exp['date'])
+    verification_times = []
+    for _ in range(len(psobs_traj['step_lo'])):
+        verification_times.append(vdate)
+        vdate = add_hours(vdate, dt_obs)
+
+    quality_mark_max = exp.get('aircraft_quality_mark_max') or {}
+    data = load_aircraft_parquet(
+        exp['aircraft_path'],
+        verification_times,
+        exp.get('aircraft_time_tolerance_hours') or dt_obs / 2.,
+        bases,
+        prepbufr_classes=exp.get('aircraft_prepbufr_classes', ('AIRCAR', 'AIRCFT')),
+        report_types=exp.get('aircraft_report_types'),
+        quality_mark_max={b: quality_mark_max.get(b, AIRCRAFT_DEFAULT_QUALITY_MARK_MAX) for b in bases},
+        physical_bounds={**AIRCRAFT_PHYSICAL_BOUNDS, **(exp.get('aircraft_physical_bounds') or {})},
+        wind_min_pressure_hpa=exp.get('aircraft_wind_min_pressure_hpa', 126.),
+        wind_speed_max=exp.get('aircraft_wind_speed_max', 130.),
+        logger=logger,
+    )
+
+    device = model.device
+    n_obs = len(verification_times)
+    counts = [arr.size for arr in data['lat']]
+    capacity = int(exp.get('aircraft_capacity') or max(max(counts), 1))
+    if max(counts) > capacity:
+        raise ValueError(f"aircraft point count {max(counts)} exceeds configured aircraft_capacity {capacity}")
+
+    def padded(name, dtype, fill):
+        out = np.full((n_obs, capacity), fill, dtype=dtype)
+        for j in range(n_obs):
+            out[j, :counts[j]] = data[name][j]
+        return out
+
+    traj = {
+        'variables': bases,
+        'n_valid': torch.as_tensor(counts, dtype=torch.int32, device=device),
+        'levels_hpa': {b: torch.as_tensor(levels_hpa[b], dtype=torch.float32, device=device) for b in bases},
+        'n_steps': psobs_traj['n_steps'],
+        'step_lo': psobs_traj['step_lo'],
+        'alpha': psobs_traj['alpha'],
+        # Diagnostics-only metadata stays on the CPU.
+        'meta': {
+            'station_id': padded('station_id', object, ''),
+            'report_type': padded('report_type', np.int32, -1),
+            'time_offset_hours': padded('time_offset_hours', np.float32, np.nan),
+        },
+    }
+    lat = padded('lat', np.float32, 0.)
+    lon = padded('lon', np.float32, 0.)
+    pressure = padded('pressure', np.float32, np.nan)
+    for name, array in (('lat', lat), ('lon', lon), ('pressure', pressure)):
+        traj[name] = torch.as_tensor(array, device=device)
+
+    idx_list, wts_list = [], []
+    for j in range(n_obs):
+        idx, wts = grid_interp.weights(lon[j], lat[j], k=4, device=device)
+        idx_list.append(idx)
+        wts_list.append(wts)
+    traj['interp_idx'] = torch.stack(idx_list, dim=0)
+    traj['interp_wts'] = torch.stack(wts_list, dim=0).to(torch.float32)
+
+    bg_check = {**AIRCRAFT_BG_CHECK, **(exp.get('aircraft_bg_check') or {})}
+    for base in bases:
+        level = _nearest_level_index(levels_hpa[base], pressure)
+        neighbor, alpha = _vertical_interp_weights(levels_hpa[base], level, pressure)
+        traj['level_idx_'+base] = torch.as_tensor(level, device=device)
+        traj['vert_neighbor_idx_'+base] = torch.as_tensor(neighbor, device=device)
+        traj['vert_alpha_'+base] = torch.as_tensor(alpha, device=device)
+        traj['values_'+base] = torch.as_tensor(padded('values_'+base, np.float32, 0.), device=device)
+        traj['mask_'+base] = torch.as_tensor(padded('mask_'+base, bool, False), device=device)
+        traj['error_'+base] = torch.as_tensor(padded('error_'+base, np.float32, np.nan), device=device)
+        traj['meta']['available_'+base] = padded('available_'+base, bool, False)
+        traj['meta']['qc_flag_'+base] = padded('qc_flag_'+base, np.int16, 0)
+        if bg_check.get(base) is not None:
+            traj['bg_check_threshold_'+base] = float(bg_check[base]['threshold'])
+            if bg_check[base].get('absolute') is not None:
+                traj['bg_check_absolute_'+base] = float(bg_check[base]['absolute'])
+    wind_direction_check = exp.get('aircraft_wind_direction_check', AIRCRAFT_WIND_DIRECTION_CHECK)
+    if wind_direction_check is not None and 'u' in bases and 'v' in bases:
+        traj['wind_direction_check'] = {**AIRCRAFT_WIND_DIRECTION_CHECK, **wind_direction_check}
+    return traj
 
 
 # ---------------------------------------------------------------------------
@@ -2111,6 +2418,94 @@ def _compute_raobs_observation_diagnostics_at_time(model, decoded, raobs_traj, g
     return results
 
 
+def _wind_direction_difference_deg(u_obs, v_obs, u_model, v_model, minimum_uv):
+    """UFO ObsFunction/WindDirAngleDiff: the angle (degrees, [0, 180])
+    between the observed and model wind directions, each from atan2(-u, -v);
+    0 where BOTH observed components are below `minimum_uv` in magnitude
+    (UFO floors `minimum_uv` at 1e-4)."""
+    deg = 180. / math.pi
+    wdir_obs = torch.atan2(-u_obs, -v_obs) * deg
+    wdir_model = torch.atan2(-u_model, -v_model) * deg
+    diff = (wdir_obs - wdir_model).abs()
+    diff = torch.minimum(diff, (360. - diff).abs())
+    min_uv = max(1.e-4, float(minimum_uv))
+    calm = (u_obs.abs() < min_uv) & (v_obs.abs() < min_uv)
+    return torch.where(calm, torch.zeros_like(diff), diff)
+
+
+def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_traj, grid_interp, oind, frozen_qc=False):
+    """Aircraft H(x) and QC for every configured variable at slot `oind`.
+
+    H(x): the raobs 'log-linear' forward operator with per-level positions
+    (raobs's `use_drift_position`) applied per point -- `decoded[base]`
+    horizontally interpolated at the point's own position (`interp_idx`/`interp_wts`) on its nearest model level and
+    on the adjacent level, blended in ln(p) to the point's own pressure
+    (`level_idx_<base>`, `vert_neighbor_idx_<base>`, `vert_alpha_<base>`,
+    all from `get_aircraft`). JEDI UFO VertInterp's log-linear method,
+    including its clamp to the edge level outside the model's range.
+
+    QC (UFO aircraft_gfs_qc.yaml): the read-time checks already folded into
+    `mask_<base>`, then, evaluated at the current state --
+      - Background Check per variable: reject |O-B| > min(absolute,
+        threshold * error) (AIRCRAFT_BG_CHECK / observations.aircraft.
+        bg_check; t 7, u/v 6 with absolute 19 m/s, q 8);
+      - WindDirAngleDiff (if u and v are both assimilated): reject BOTH
+        components where observed and model wind directions differ by
+        more than `max_angle_deg` (50), unless both observed components
+        are below `minimum_uv` (3.5 m/s).
+    `frozen_qc`: use `aircraft_traj['bg_used'][base][oind]` (both checks
+    resolved once against the background in `compute_optimal`) instead of
+    recomputing them. `used` always also requires a finite H(x) and a
+    finite, positive error.
+
+    Returns `{base: (innovation, model_equivalent, effective_error, used)}`.
+    """
+    idx = aircraft_traj['interp_idx'][oind][None]   # (1, capacity, k)
+    wts = aircraft_traj['interp_wts'][oind][None]
+    results = {}
+    for base in aircraft_traj['variables']:
+        field = decoded[base]
+        level = aircraft_traj['level_idx_'+base][oind][None]
+        neighbor = aircraft_traj['vert_neighbor_idx_'+base][oind][None]
+        alpha = aircraft_traj['vert_alpha_'+base][oind]
+        own = _raobs_gather_per_level(field, idx, wts, field_level_idx=level)[0]
+        other = _raobs_gather_per_level(field, idx, wts, field_level_idx=neighbor)[0]
+        model_obspace = (1. - alpha) * own + alpha * other
+        observation = aircraft_traj['values_'+base][oind]
+        interpolation_failed = ~torch.isfinite(model_obspace)
+        used = aircraft_traj['mask_'+base][oind] & ~interpolation_failed
+        safe_model_obspace = torch.where(interpolation_failed, torch.zeros_like(model_obspace), model_obspace)
+        innovation = observation - safe_model_obspace
+        effective_error = aircraft_traj['error_'+base][oind]
+        if frozen_qc:
+            used = used & aircraft_traj['bg_used'][base][oind]
+        else:
+            threshold = aircraft_traj.get('bg_check_threshold_'+base)
+            if threshold:
+                limit = float(threshold) * effective_error
+                absolute = aircraft_traj.get('bg_check_absolute_'+base)
+                if absolute is not None:
+                    limit = torch.clamp(limit, max=float(absolute))
+                used = used & (innovation.abs() <= limit).detach()
+        results[base] = [innovation, safe_model_obspace, effective_error, used]
+
+    check = aircraft_traj.get('wind_direction_check')
+    if check is not None and not frozen_qc:
+        diff = _wind_direction_difference_deg(
+            aircraft_traj['values_u'][oind], aircraft_traj['values_v'][oind],
+            results['u'][1].detach(), results['v'][1].detach(), check['minimum_uv'],
+        )
+        passes = diff <= float(check['max_angle_deg'])
+        for base in ('u', 'v'):
+            results[base][3] = results[base][3] & passes
+
+    for base, entry in results.items():
+        effective_error = entry[2]
+        entry[3] = entry[3] & torch.isfinite(effective_error) & (effective_error > 0)
+        results[base] = tuple(entry)
+    return results
+
+
 def _resolve_loss_interp_specs(model, exp):
     """Which decoded fields must be linearly time-interpolated between the two
     bracketing 6h model states for a sub-6h obs slot.
@@ -2145,6 +2540,9 @@ def _resolve_loss_interp_specs(model, exp):
     # raobs observations share psobs's obs-slot grid (see get_raobs).
     if exp.get('raobs_enabled', False):
         names |= {RAOBS_VARIABLE_MODEL_BASE[v] for v in exp['raobs_variables']}
+    # aircraft shares the same obs-slot grid (see get_aircraft).
+    if exp.get('aircraft_enabled', False):
+        names |= {RAOBS_VARIABLE_MODEL_BASE[v] for v in exp['aircraft_variables']}
     specs = []
     for base in sorted(names):
         if not model.is_known_variable(base):
@@ -2220,11 +2618,13 @@ def _resolve_control_mask(model, exp, n_vars, device):
 
 @torch.no_grad()
 def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, grid_interp,
-                              interp_specs, step_start=0, raobs_traj=None):
+                              interp_specs, step_start=0, raobs_traj=None, aircraft_traj=None):
     """Evaluate a trajectory at every surface-pressure observation slot.
     Post-optimization diagnostics only -- no gradients anywhere here.
 
-    Returns two output grids, or three when `raobs_traj` is not None.
+    Returns four values: `obs_trajectory`, `model_trajectory`,
+    `raobs_trajectory` and `aircraft_trajectory` (the last two `None` when
+    the matching traj is None).
       - `model_trajectory`: the decoded model state at every 6h step, from
         `step_start` to `n_steps` inclusive (native rollout cadence).
       - `obs_trajectory`: H(x)/QC at every obs slot `j` with
@@ -2235,6 +2635,9 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
         shape of thing as `obs_trajectory` but per raobs variable base
         (`{base: {name: array}}`) -- raobs shares psobs's obs-slot grid
         (`step_lo`/`alpha`), so the same per-step loop records both.
+      - `aircraft_trajectory`: the same for `aircraft_traj` (`{base: {name:
+        (slot, capacity) array}}`), from
+        `_compute_aircraft_observation_diagnostics_at_time`.
 
     `step_start`: the 6h-step index `model_state` sits at. 0 for the
     background; `dt_verif // 6` for a latent analysis (valid at
@@ -2260,6 +2663,7 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     diagnostics = {}
     model_outputs = {}
     raobs_diagnostics = {base: {} for base in raobs_traj['variables']} if raobs_traj is not None else None
+    aircraft_diagnostics = {base: {} for base in aircraft_traj['variables']} if aircraft_traj is not None else None
 
     def _record_obs(j, decoded_j):
         innovation, model_equivalent, effective_error, available, used, qc_flag = \
@@ -2283,6 +2687,12 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             }.items():
                 raobs_diagnostics[base].setdefault(name, []).append(value.detach().cpu().numpy())
 
+    def _record_aircraft(j, decoded_j):
+        results = _compute_aircraft_observation_diagnostics_at_time(model, decoded_j, aircraft_traj, grid_interp, j)
+        for base, (innovation, model_equivalent, effective_error, used) in results.items():
+            for name, value in {'model_equivalent': model_equivalent, 'used': used}.items():
+                aircraft_diagnostics[base].setdefault(name, []).append(value.detach().cpu().numpy())
+
     f_state = model_state
     decoded_prev = model.decode_state(f_state)
     for name, value in decoded_prev.items():
@@ -2304,6 +2714,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             _record_obs(j, decoded_j)
             if raobs_traj is not None:
                 _record_raobs(j, decoded_j)
+            if aircraft_traj is not None:
+                _record_aircraft(j, decoded_j)
         decoded_prev = decoded_cur
 
     model_trajectory = {name: np.stack(v, axis=0) for name, v in model_outputs.items()}
@@ -2339,7 +2751,18 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             }
             for base, fields in raobs_diagnostics.items()
         }
-    return obs_trajectory, model_trajectory, raobs_trajectory
+    aircraft_trajectory = None
+    if aircraft_traj is not None:
+        capacity = aircraft_traj['values_' + aircraft_traj['variables'][0]].shape[-1]
+        aircraft_trajectory = {
+            base: {
+                name: (np.stack(fields[name], axis=0) if fields.get(name) else np.empty(
+                    (0, capacity), dtype=(bool if name == 'used' else np.float32)))
+                for name in ('model_equivalent', 'used')
+            }
+            for base, fields in aircraft_diagnostics.items()
+        }
+    return obs_trajectory, model_trajectory, raobs_trajectory, aircraft_trajectory
 
 
 # ---------------------------------------------------------------------------
@@ -2421,8 +2844,15 @@ def _jc_z_penalty(z0, z1, w, factor):
 
 def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif_ic,
                        psobs_traj, epoch, exp, grid_interp, print_every, interp_specs,
-                       keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None):
+                       keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None,
+                       aircraft_traj=None):
     """Latent-space 4D-Var cost function, with sub-6h observations.
+
+    Returns `(J, Jol_np, Jraobs_np, Jaircraft_np)`: the scalar total, and
+    the per-obs-slot ps, raobs and aircraft Jo (the last two None when that
+    observation type is off). Aircraft Jo (`_aircraft_term`) is, like
+    raobs's, a straight sum of (innovation / error)^2 over every used
+    (variable, point) -- no density weighting.
 
     `latent_increment` lives in the model's latent space -- AIFS's hidden-
     mesh encoder-output space, or FCN3's processed-latent space (see
@@ -2527,6 +2957,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     do_print = print_every > 0 and (epoch % print_every == 0 or epoch == 1)
     Jol = [None] * n_obs
     Jraobs = [None] * n_obs if raobs_traj is not None else None
+    Jaircraft = [None] * n_obs if aircraft_traj is not None else None
+    aircraft_frozen_qc = aircraft_traj is not None and aircraft_traj.get('bg_used') is not None
     obs_density_box_deg = float(exp.get('obs_density_box_deg', 0.0))
     # Derived from whether 'bg_used' is present, not read from exp directly:
     # compute_optimal resolves psobs_traj['bg_used']/raobs_traj['bg_used']
@@ -2597,6 +3029,22 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
                   f"{Jt.item() if torch.is_tensor(Jt) else Jt}, obs used {counts}")
         return Jt
 
+    def _aircraft_term(j, decoded_j):
+        results = _compute_aircraft_observation_diagnostics_at_time(
+            model, decoded_j, aircraft_traj, grid_interp, j, frozen_qc=aircraft_frozen_qc)
+        Jt = 0.
+        counts = {} if do_print else None
+        for base, (innovation, model_equivalent, effective_error, used) in results.items():
+            innov = torch.where(used, innovation, torch.zeros_like(innovation))
+            err = torch.where(used, effective_error, torch.full_like(effective_error, 1.e10))
+            Jt = Jt + ((innov / err) ** 2).sum()
+            if do_print:
+                counts[base] = int(used.sum().item())
+        if do_print:
+            print(f"epoch {epoch}, oind {j} (t+{j * dt_obs}h): aircraft J "
+                  f"{Jt.item() if torch.is_tensor(Jt) else Jt}, obs used {counts}")
+        return Jt
+
     jc_sp = {}
     jcz = {}
     # increment_at_start (JAX backends: the latent is the state): the
@@ -2655,11 +3103,15 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
             Jol[j] = _obs_term(j, decoded_j)
             if raobs_traj is not None:
                 Jraobs[j] = _raobs_term(j, decoded_j)
+            if aircraft_traj is not None:
+                Jaircraft[j] = _aircraft_term(j, decoded_j)
         decoded_prev = decoded_cur
 
     J = sum(Jol)
     if raobs_traj is not None:
         J = J + sum(Jraobs)
+    if aircraft_traj is not None:
+        J = J + sum(Jaircraft)
     if jc_ref is not None:
         jc_field, bg1, bg2, jc_w, jc_factor = jc_ref   # background at jc_steps
         delta = ((jc_sp[jc_steps[1]] - bg2) - (jc_sp[jc_steps[0]] - bg1)) / 100.0   # hPa
@@ -2687,7 +3139,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     # None when raobs is disabled, so existing psobs-only callers/golden
     # values are unaffected.
     Jraobs_np = np.array([j.item() for j in Jraobs]) if raobs_traj is not None else None
-    return J, Jol_np, Jraobs_np
+    Jaircraft_np = np.array([float(j) for j in Jaircraft]) if aircraft_traj is not None else None
+    return J, Jol_np, Jraobs_np, Jaircraft_np
 
 
 _JB_CACHE = {}
@@ -2744,7 +3197,8 @@ def get_jb_operator(exp, model, logger):
     return _JB_CACHE[key]
 
 
-def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj=None):
+def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj=None,
+                    aircraft_traj=None):
     """Optimize a latent-space increment against the ps obs.
 
     No backend's encoder/decoder is used to produce a corrected t=0
@@ -2836,10 +3290,11 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     # Set observations.psobs.frozen_qc / observations.raobs.frozen_qc:
     # True (independently) to close it off for a given run.
     model._prime_noise()  # no-op for AIFS
-    background_hx, background_model_trajectory, raobs_background_hx = compute_ps_observation_hx(
-        model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-        raobs_traj=raobs_traj,
-    )
+    background_hx, background_model_trajectory, raobs_background_hx, aircraft_background_hx = \
+        compute_ps_observation_hx(
+            model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
+            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj,
+        )
     psobs_traj['background_hx'] = background_hx
     psobs_traj['background_model_trajectory'] = background_model_trajectory
     if exp.get('psobs_frozen_qc', False):
@@ -2856,6 +3311,15 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             raobs_traj['bg_used'] = {
                 base: torch.as_tensor(raobs_background_hx[base]['used'], device=device)
                 for base in raobs_traj['variables']
+            }
+    if aircraft_traj is not None:
+        aircraft_traj['background_hx'] = aircraft_background_hx
+        if exp.get('aircraft_frozen_qc', False):
+            # Background Check + WindDirAngleDiff, resolved once against
+            # the uncorrected background (same convention as raobs above).
+            aircraft_traj['bg_used'] = {
+                base: torch.as_tensor(aircraft_background_hx[base]['used'], device=device)
+                for base in aircraft_traj['variables']
             }
 
     jb_op = get_jb_operator(exp, model, logger) if exp.get('jb_samples') else None
@@ -3012,7 +3476,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # B works on grid-point samples; latent_from_grid is the identity
         # for grid latents (ACE2) and the model's SHT for spectral states.
         increment = control if jb_op is None else model.latent_from_grid(jb_op(control))
-        loss, all_loss, all_loss_raobs = compute_loss_4dvar(model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp, print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj)
+        loss, all_loss, all_loss_raobs, all_loss_aircraft = compute_loss_4dvar(
+            model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp,
+            print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, aircraft_traj)
         if jb_op is not None:
             Jb = jb_weight * control.pow(2).sum()
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
@@ -3064,6 +3530,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             'loss': float(loss.item()),
             'all_loss': all_loss.tolist(),
             'all_loss_raobs': all_loss_raobs.tolist() if all_loss_raobs is not None else None,
+            'all_loss_aircraft': all_loss_aircraft.tolist() if all_loss_aircraft is not None else None,
         })
         with open(json_file, 'w') as f:
             json.dump(history, f, indent=4)
@@ -3159,7 +3626,8 @@ def _pad_leading(arr, n_lead, fill):
     return np.concatenate([pad, arr], axis=0)
 
 
-def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif_ic, psobs_traj, save_levs, grid_interp, logger, raobs_traj=None):
+def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif_ic, psobs_traj, save_levs, grid_interp, logger, raobs_traj=None,
+                                aircraft_traj=None):
     interp_specs = _resolve_loss_interp_specs(model, exp)
     timestep_h = int(round(model.timestep.total_seconds() / 3600))
     dt_obs = exp['dt_obs']
@@ -3178,10 +3646,11 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         background = cached_background_hx
         initial_traj = psobs_traj['background_model_trajectory']
         raobs_background = raobs_traj.get('background_hx') if raobs_traj is not None else None
+        aircraft_background = aircraft_traj.get('background_hx') if aircraft_traj is not None else None
     else:
-        background, initial_traj, raobs_background = compute_ps_observation_hx(
+        background, initial_traj, raobs_background, aircraft_background = compute_ps_observation_hx(
             model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-            raobs_traj=raobs_traj,
+            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj,
         )
 
     # The latent analysis_state is valid at input_encoded.date + dt_verif
@@ -3192,9 +3661,9 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
     shift_hours = (analysis_state.date - input_encoded.date).total_seconds() / 3600.0
     step_start = int(round(shift_hours / timestep_h))
     j_start = sum(1 for s in step_lo if s < step_start)
-    analysis, final_traj, raobs_analysis = compute_ps_observation_hx(
+    analysis, final_traj, raobs_analysis, aircraft_analysis = compute_ps_observation_hx(
         model, analysis_state, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=step_start,
-        raobs_traj=raobs_traj,
+        raobs_traj=raobs_traj, aircraft_traj=aircraft_traj,
     )
     analysis['model_equivalent'] = _pad_leading(analysis['model_equivalent'], j_start, np.nan)
     analysis['used'] = _pad_leading(analysis['used'], j_start, False)
@@ -3203,6 +3672,10 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         for base in raobs_traj['variables']:
             raobs_analysis[base]['model_equivalent'] = _pad_leading(raobs_analysis[base]['model_equivalent'], j_start, np.nan)
             raobs_analysis[base]['used'] = _pad_leading(raobs_analysis[base]['used'], j_start, False)
+    if aircraft_traj is not None:
+        for base in aircraft_traj['variables']:
+            aircraft_analysis[base]['model_equivalent'] = _pad_leading(aircraft_analysis[base]['model_equivalent'], j_start, np.nan)
+            aircraft_analysis[base]['used'] = _pad_leading(aircraft_analysis[base]['used'], j_start, False)
 
     available = background['available'].astype(bool)
     used = background['used'].astype(bool)
@@ -3288,6 +3761,14 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         )
         save_raobs_diagnostics(
             exp, raobs_traj, raobs_background, raobs_analysis, valid_times, lead_hours, ofile_raobs, logger,
+        )
+    if aircraft_traj is not None:
+        ofile_aircraft = (
+            exp['path_output'] + exp['date'] + '_aircraft_diagnostics_' + exp['window_name'] + 'h'
+            + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
+        )
+        save_aircraft_diagnostics(
+            exp, aircraft_traj, aircraft_background, aircraft_analysis, valid_times, lead_hours, ofile_aircraft, logger,
         )
 
     ofile2 = exp['path_output'] + exp['date'] + '_control_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
@@ -3400,6 +3881,92 @@ def save_raobs_diagnostics(exp, raobs_traj, background, analysis, valid_times, l
     encoding = {name: {'zlib': True, 'complevel': 2} for name in ds.data_vars}
     ds.to_netcdf(ofile, encoding=encoding)
     logger.info('saved raobs diagnostics: ' + ofile)
+    return ofile
+
+
+def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_times, lead_hours, ofile, logger):
+    """Save aircraft O-B/O-A diagnostics: one netCDF with dims (time,
+    obs_slot), `obs_slot` a plain per-time index (padding beyond a time's
+    point count is NaN / 0). Per point: position, pressure, report type,
+    time offset from the slot time and the aircraft identifier; per
+    variable: observation, H(x_b), H(x_a), O-B, O-A, observation error,
+    availability, read-time QC flag and use in the background / analysis
+    loss."""
+    from aircraft_parquet import QC_FLAG_MASKS as AIRCRAFT_QC_FLAG_MASKS, QC_FLAG_MEANINGS as AIRCRAFT_QC_FLAG_MEANINGS
+    meta = aircraft_traj['meta']
+    n_obs, capacity = aircraft_traj['lat'].shape
+    dims = ('time', 'obs_slot')
+    ds = xarray.Dataset(
+        coords={
+            'time': ('time', valid_times),
+            'obs_slot': ('obs_slot', np.arange(capacity, dtype=np.int32)),
+            'lead_time_hours': ('time', lead_hours),
+        },
+        attrs={
+            'title': f'4D-Var aircraft observation diagnostics ({", ".join(aircraft_traj["variables"])})',
+            'window_start': str(exp['date']),
+            'window_length_hours': int(exp['n_verif'] * exp['dt_verif']),
+            'dt_obs_hours': int(exp['dt_obs']),
+            'innovation_convention': 'observation_minus_model',
+            'forward_operator': 'horizontal interpolation at the point position plus log-linear vertical '
+                                'interpolation to its pressure (JEDI/UFO VertInterp)',
+            'quality_control_reference': 'JEDI UFO aircraft_gfs_qc.yaml',
+            'history': 'Created by long_window_4dvar.py',
+        },
+    )
+    n_valid = aircraft_traj['n_valid'].detach().cpu().numpy()
+    valid = np.arange(capacity)[None, :] < n_valid[:, None]
+    for name, long_name, units in (
+        ('lat', 'observation latitude', 'degrees_north'),
+        ('lon', 'observation longitude', 'degrees_east'),
+        ('pressure', 'observation pressure', 'hPa'),
+    ):
+        values = aircraft_traj[name].detach().cpu().numpy().astype(np.float32)
+        ds[name] = (dims, np.where(valid, values, np.nan))
+        ds[name].attrs.update({'long_name': long_name, 'units': units})
+    ds['time_offset_hours'] = (dims, np.where(valid, meta['time_offset_hours'], np.nan).astype(np.float32))
+    ds['time_offset_hours'].attrs.update({'long_name': 'observation time minus slot time', 'units': 'h'})
+    ds['report_type'] = (dims, np.where(valid, meta['report_type'], -1).astype(np.int32))
+    ds['report_type'].attrs.update({'long_name': 'acft_profiles PREPBUFR report type (3xx single-level, '
+                                                 '4xx ascending, 5xx descending)'})
+    ds['station_id'] = (dims, np.where(valid, meta['station_id'], '').astype(str))
+    ds['station_id'].attrs.update({'long_name': 'aircraft identifier (aircraft_id, or station_id where empty)'})
+
+    flag = {'flag_values': np.array([0, 1], dtype=np.int8), 'flag_meanings': 'not_used used'}
+    for base in aircraft_traj['variables']:
+        long_name = _RAOBS_BASE_LONG_NAME[base]
+        units = _RAOBS_BASE_UNITS[base]
+        available = meta['available_'+base]
+        observation = aircraft_traj['values_'+base].detach().cpu().numpy().astype(np.float32)
+        background_hx = background[base]['model_equivalent'].astype(np.float32)
+        analysis_hx = analysis[base]['model_equivalent'].astype(np.float32)
+        error = aircraft_traj['error_'+base].detach().cpu().numpy().astype(np.float32)
+        for suffix, values, desc in (
+            ('observation', observation, 'observation'),
+            ('background', background_hx, 'background model equivalent H(x_b)'),
+            ('analysis', analysis_hx, 'analysis model equivalent H(x_a)'),
+            ('omb', observation - background_hx, 'observation minus background'),
+            ('oma', observation - analysis_hx, 'observation minus analysis'),
+            ('error_std', error, 'observation-error standard deviation'),
+        ):
+            ds[base+'_'+suffix] = (dims, np.where(available, values, np.nan))
+            ds[base+'_'+suffix].attrs.update({'long_name': long_name+' '+desc, 'units': units})
+        for suffix, values, desc in (
+            ('available', available, 'valid source observation'),
+            ('used', background[base]['used'].astype(bool), 'observation used in the background loss'),
+            ('analysis_used', analysis[base]['used'].astype(bool), 'observation used when reevaluated at the analysis'),
+        ):
+            ds[base+'_'+suffix] = (dims, values.astype(np.int8))
+            ds[base+'_'+suffix].attrs.update({'long_name': long_name+' '+desc, **flag})
+        ds[base+'_qc_flag'] = (dims, meta['qc_flag_'+base].astype(np.int16))
+        ds[base+'_qc_flag'].attrs.update({
+            'long_name': long_name+' read-time quality-control bit mask',
+            'flag_masks': AIRCRAFT_QC_FLAG_MASKS, 'flag_meanings': AIRCRAFT_QC_FLAG_MEANINGS,
+        })
+
+    encoding = {name: {'zlib': True, 'complevel': 2} for name in ds.data_vars if ds[name].dtype != object and name != 'station_id'}
+    ds.to_netcdf(ofile, encoding=encoding)
+    logger.info('saved aircraft diagnostics: ' + ofile)
     return ofile
 
 

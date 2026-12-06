@@ -413,3 +413,62 @@ def test_get_window_rejects_bad_dt_obs(tmp_path, dt_obs):
     exp, windows = utils.load_config(write_config(tmp_path, windows={'1': {**WINDOW, 'dt_obs': dt_obs}}))
     with pytest.raises(ValueError, match='dt_obs'):
         utils.get_window(exp, '1', windows)
+
+
+def _aircraft_config(tmp_path, backend='aifs', **aircraft):
+    return write_config(tmp_path, model_backend=backend, observations={
+        'psobs': {'path': './psobs'},
+        'aircraft': {'enabled': True, 'path': './acft_profiles', **aircraft},
+    })
+
+
+def test_observations_aircraft_resolved_to_flat_keys(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(
+        tmp_path, quality_mark_max={'q': 9}, report_types=[333], frozen_qc=True))
+    assert exp['aircraft_enabled'] is True
+    assert exp['aircraft_path'] == './acft_profiles'
+    assert exp['aircraft_variables'] == [
+        'temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity']
+    assert exp['aircraft_quality_mark_max'] == {'t': 3, 'u': 3, 'v': 3, 'q': 9}
+    assert exp['aircraft_report_types'] == [333]
+    assert exp['aircraft_frozen_qc'] is True
+    assert exp['aircraft_wind_direction_check'] == utils.AIRCRAFT_WIND_DIRECTION_CHECK
+
+
+def test_observations_aircraft_scalar_and_null_quality_mark(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, quality_mark_max=None))
+    assert exp['aircraft_quality_mark_max'] == {'t': None, 'u': None, 'v': None, 'q': None}
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, quality_mark_max=5, wind_direction_check=None))
+    assert exp['aircraft_quality_mark_max'] == {'t': 5, 'u': 5, 'v': 5, 'q': 5}
+    assert exp['aircraft_wind_direction_check'] is None
+
+
+def test_observations_aircraft_disabled_by_default(tmp_path):
+    exp, _ = utils.load_config(write_config(tmp_path))
+    assert exp['aircraft_enabled'] is False
+
+
+@pytest.mark.parametrize('aircraft, backend, match', [
+    ({'path': None}, 'aifs', None),
+    ({}, 'fcn3', 'only supported for model_backend'),
+    ({'path': './psobs'}, 'aifs', 'acft_profiles parquet archive, not the psobs'),
+    ({'variables': ['pressure']}, 'aifs', 'subset of'),
+    ({'variables': []}, 'aifs', 'non-empty'),
+    ({'quality_mark_max': {'w': 3}}, 'aifs', 'quality_mark_max keys'),
+    ({'quality_mark_max': -1}, 'aifs', 'non-negative integer'),
+    ({'bg_check': {'t': {'absolute': 5.}}}, 'aifs', "'threshold' key"),
+    ({'bg_check': {'u': {'threshold': 6., 'limit': 1.}}}, 'aifs', 'unknown keys'),
+    ({'physical_bounds': {'t': [300., 200.]}}, 'aifs', 'min < max'),
+    ({'wind_direction_check': {'max_angle_deg': 270.}}, 'aifs', r'\(0, 180\]'),
+    ({'wind_min_pressure_hpa': -1.}, 'aifs', 'positive and finite'),
+    ({'bogus': 1}, 'aifs', 'unknown keys'),
+])
+def test_observations_aircraft_invalid_rejected(tmp_path, aircraft, backend, match):
+    if 'path' in aircraft and aircraft['path'] is None:
+        path = write_config(tmp_path, observations={
+            'psobs': {'path': './psobs'}, 'aircraft': {'enabled': True}})
+        with pytest.raises(ValueError, match='aircraft.path is required'):
+            utils.load_config(path)
+        return
+    with pytest.raises(ValueError, match=match):
+        utils.load_config(_aircraft_config(tmp_path, backend=backend, **aircraft))

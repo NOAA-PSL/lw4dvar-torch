@@ -1,0 +1,260 @@
+"""load_aircraft_parquet (src/aircraft_parquet.py) and get_aircraft: the
+acft_profiles aircraft reader. Each test builds a tiny hand-crafted archive
+whose expected result is known by construction -- the observation errors are
+checked against numbers read directly off JEDI UFO's aircraft_gfs_qc.yaml,
+not against the module's own tables."""
+
+from datetime import datetime
+
+import numpy as np
+import pytest
+import torch
+
+pa = pytest.importorskip('pyarrow')
+pq = pytest.importorskip('pyarrow.parquet')
+
+import aircraft_parquet as ap  # noqa: E402
+import long_window_4dvar_utils as utils  # noqa: E402
+
+T0 = datetime(2015, 1, 1, 0)
+
+REPORT_TYPES = {
+    'report_id': pa.int64(), 'station_id': pa.string(), 'aircraft_id': pa.string(),
+    'latitude': pa.float64(), 'longitude': pa.float64(), 'time_offset_hours': pa.float64(),
+    'report_type': pa.int64(),
+}
+LEVEL_TYPES = {
+    'report_id': pa.int64(), 'level_index': pa.int64(), 'pressure_mb': pa.float64(),
+    'drift_longitude': pa.float64(), 'drift_latitude': pa.float64(), 'drift_time_hours': pa.float64(),
+    'temperature_c': pa.float64(), 'temperature_quality': pa.float64(),
+    'u_wind_ms': pa.float64(), 'v_wind_ms': pa.float64(), 'wind_quality': pa.float64(),
+    'specific_humidity_mg_kg': pa.float64(), 'humidity_quality': pa.float64(),
+}
+
+
+def write_cycle(root, cycle_time, reports, levels, prepbufr_class='AIRCAR'):
+    cycle_dir = root / f'{cycle_time:%Y-%m-%d}' / f'{cycle_time:%H}'
+    for name, types, rows in (('reports', REPORT_TYPES, reports), ('levels', LEVEL_TYPES, levels)):
+        path = cycle_dir / name / prepbufr_class / 'part-00000.parquet'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({c: pa.array([r[c] for r in rows], type=t) for c, t in types.items()}), path)
+    path = cycle_dir / 'events' / prepbufr_class / 'part-00000.parquet'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({
+        'report_id': pa.array([], pa.int64()), 'level_index': pa.array([], pa.int64()),
+        'value_mnemonic': pa.array([], pa.string()), 'event_index': pa.array([], pa.int64()),
+        'value': pa.array([], pa.float64()), 'program_code': pa.array([], pa.int64()),
+    }), path)
+
+
+def report(rid, report_type=333, lat=40., lon=260., offset=0., aircraft_id='TAIL1', station_id='STN'):
+    return {'report_id': rid, 'station_id': station_id, 'aircraft_id': aircraft_id, 'latitude': lat,
+            'longitude': lon, 'time_offset_hours': offset, 'report_type': report_type}
+
+
+def level(rid, idx=0, p=500., t=-20., u=10., v=5., q=None, tq=1., wq=1., qq=None,
+          level_lat=None, level_lon=None, level_time=None):
+    # level_lat/level_lon/level_time: the level's own flight-path position
+    # and time, stored in the archive's drift_* columns (see aircraft_parquet.py)
+    return {'report_id': rid, 'level_index': idx, 'pressure_mb': p,
+            'drift_longitude': level_lon, 'drift_latitude': level_lat, 'drift_time_hours': level_time,
+            'temperature_c': t, 'temperature_quality': tq, 'u_wind_ms': u, 'v_wind_ms': v, 'wind_quality': wq,
+            'specific_humidity_mg_kg': q, 'humidity_quality': qq}
+
+
+def load(root, times=('2015-01-01T00',), tol=3., variables=('t', 'u', 'v', 'q'), **kw):
+    kw.setdefault('prepbufr_classes', ('AIRCAR',))
+    return ap.load_aircraft_parquet(root, list(times), tol, variables, **kw)
+
+
+def test_stepwise_linear_is_linear_in_pressure_and_held_at_ends():
+    xvals, errors = (1000., 950., 900., 850., 800.), (2.5, 2.3, 2.1, 1.9, 1.7)
+    out = ap.stepwise_linear(np.array([1100., 1000., 975., 800., 200.]), xvals, errors)
+    np.testing.assert_allclose(out, [2.5, 2.5, 2.4, 1.7, 1.7])
+
+
+@pytest.mark.parametrize('report_type, p, expected_t, expected_w', [
+    # 330 -> ObsType 130/230: t table 2.5..1.7 (975 hPa: halfway 2.5/2.3), wind 3.6
+    (330, 975., 2.4, 3.6),
+    # 431 -> 131/231 (ascending AMDAR): t table 1.4706..1.0 at 900 hPa, wind 3.0
+    (431, 900., 1.2353, 3.0),
+    # 533 -> 133/233 (descending MDCRS): above 800 hPa the table holds 1.0; wind 2.5
+    (533, 300., 1.0, 2.5),
+    # 335 -> 135/235: no t rule but the 2.0 K default; wind baseline table (500 hPa: 2.1)
+    (335, 500., 2.0, 2.1),
+])
+def test_report_type_mapping_and_gfs_qc_errors(tmp_path, report_type, p, expected_t, expected_w):
+    write_cycle(tmp_path, T0, [report(1, report_type)], [level(1, p=p)])
+    out = load(tmp_path, variables=('t', 'u', 'v'))
+    assert out['obs_type_t'][0].tolist() == [100 + report_type % 100]
+    assert out['obs_type_w'][0].tolist() == [200 + report_type % 100]
+    assert out['error_t'][0][0] == pytest.approx(expected_t, rel=1e-6)
+    assert out['error_u'][0][0] == pytest.approx(expected_w, rel=1e-6)
+    assert out['error_v'][0][0] == pytest.approx(expected_w, rel=1e-6)
+    assert out['values_t'][0][0] == pytest.approx(-20. + 273.15)
+
+
+def test_humidity_error_is_relative_and_only_for_type_133(tmp_path):
+    # 900 hPa -> 0.17342 x observed q (kg/kg) for ObsType 133; 131 gets none
+    write_cycle(tmp_path, T0, [report(1, 333), report(2, 331)],
+                [level(1, p=900., q=5000., qq=1.), level(2, p=900., q=5000., qq=1.)])
+    out = load(tmp_path, variables=('q',))
+    by_type = dict(zip(out['report_type'][0].tolist(), range(2)))
+    i133, i131 = by_type[333], by_type[331]
+    assert out['values_q'][0][i133] == pytest.approx(5.e-3)
+    assert out['error_q'][0][i133] == pytest.approx(0.17342 * 5.e-3, rel=1e-6)
+    assert out['mask_q'][0][i133]
+    assert not out['mask_q'][0][i131]
+    assert out['qc_flag_q'][0][i131] == ap.QC_NO_ERROR
+
+
+def test_quality_mark_limit_per_variable(tmp_path):
+    write_cycle(tmp_path, T0, [report(1)], [level(1, tq=13., wq=1., q=5000., qq=9.)])
+    out = load(tmp_path)
+    assert not out['mask_t'][0][0] and out['qc_flag_t'][0][0] == ap.QC_QUALITY_MARK
+    assert out['mask_u'][0][0] and out['mask_v'][0][0]
+    assert not out['mask_q'][0][0]  # QM 9 rejected by the default limit of 3
+    out = load(tmp_path, quality_mark_max={'q': 9, 't': None})
+    assert out['mask_q'][0][0] and out['mask_t'][0][0]
+
+
+def test_wind_bounds_pressure_and_speed_checks(tmp_path):
+    write_cycle(tmp_path, T0, [report(r) for r in range(1, 5)], [
+        level(1, p=120., u=10., v=5.),    # above 126 hPa: winds rejected, t kept
+        level(2, p=300., u=-135., v=5.),  # |u| > 130: u AND v rejected
+        level(3, p=300., u=100., v=100.),  # speed 141 > 130: both rejected
+        level(4, p=300., u=10., v=5., t=60.),  # 333 K > 327: t rejected, winds kept
+    ])
+    out = load(tmp_path, variables=('t', 'u', 'v'))
+    assert out['lat'][0].size == 4
+    p = out['pressure'][0]
+    u = out['values_u'][0]
+    t = out['values_t'][0]
+    i1 = int(np.flatnonzero(p == 120.)[0])
+    i2 = int(np.flatnonzero(u == -135.)[0])
+    i3 = int(np.flatnonzero(u == 100.)[0])
+    i4 = int(np.flatnonzero(np.isclose(t, 333.15))[0])
+    assert out['qc_flag_u'][0][i1] == ap.QC_WIND_PRESSURE and out['mask_t'][0][i1]
+    assert out['qc_flag_u'][0][i2] & ap.QC_PHYSICAL_BOUNDS and out['qc_flag_v'][0][i2] & ap.QC_PHYSICAL_BOUNDS
+    assert out['qc_flag_u'][0][i3] == ap.QC_WIND_SPEED and out['qc_flag_v'][0][i3] == ap.QC_WIND_SPEED
+    assert out['qc_flag_t'][0][i4] == ap.QC_PHYSICAL_BOUNDS and out['mask_u'][0][i4]
+
+
+def test_profile_levels_are_separate_points_at_their_own_flight_path_position_and_time(tmp_path):
+    # one ascending profile, three levels: each its own point, slot and position
+    write_cycle(tmp_path, T0, [report(1, 433, lat=40., lon=260., offset=0.)], [
+        level(1, 0, p=900., level_lat=40.0, level_lon=260.0, level_time=0.0),
+        level(1, 1, p=880., level_lat=40.1, level_lon=260.2, level_time=0.2),
+        level(1, 2, p=700., level_lat=40.5, level_lon=261.0, level_time=0.9),
+    ])
+    out = load(tmp_path, times=('2015-01-01T00', '2015-01-01T01'), tol=0.5)
+    assert out['pressure'][0].tolist() == [900., 880.]
+    assert out['pressure'][1].tolist() == [700.]
+    assert out['lat'][0].tolist() == pytest.approx([40.0, 40.1])
+    assert out['lon'][1].tolist() == pytest.approx([261.0])
+    assert out['time_offset_hours'][1][0] == pytest.approx(-0.1, abs=1e-6)
+    assert out['station_id'][0].tolist() == ['TAIL1', 'TAIL1']
+
+
+def test_level_position_falls_back_to_report_position_and_time(tmp_path):
+    write_cycle(tmp_path, T0, [report(1, lat=-10., lon=-20., offset=0.25, aircraft_id=None)], [level(1)])
+    out = load(tmp_path)
+    assert out['lat'][0].tolist() == [-10.]
+    assert out['lon'][0].tolist() == [340.]  # 0-360
+    assert out['time_offset_hours'][0][0] == pytest.approx(0.25)
+    assert out['station_id'][0].tolist() == ['STN']  # aircraft_id empty -> station_id
+
+
+def test_cycle_window_is_half_open(tmp_path):
+    # offsets exactly -3h and +3h of the 06Z file: -3h kept, +3h left to the
+    # 12Z file (where it would be -3h), so a boundary report isn't counted twice
+    t06 = datetime(2015, 1, 1, 6)
+    write_cycle(tmp_path, t06, [report(1), report(2)],
+                [level(1, level_time=-3.0), level(2, level_time=3.0)])
+    for neighbor in (T0, datetime(2015, 1, 1, 12)):  # opened too (slots on the 3h boundaries), empty
+        write_cycle(tmp_path, neighbor, [], [])
+    out = load(tmp_path, times=('2015-01-01T03', '2015-01-01T09'), tol=0.5)
+    assert out['lat'][0].size == 1 and out['lat'][1].size == 0
+
+
+def test_time_tolerance_and_report_type_filter(tmp_path):
+    write_cycle(tmp_path, T0, [report(1, 333), report(2, 433), report(3, 333)],
+                [level(1, level_time=0.4), level(2, level_time=0.0), level(3, level_time=0.6)])
+    out = load(tmp_path, tol=0.5)
+    assert sorted(out['report_type'][0].tolist()) == [333, 433]
+    out = load(tmp_path, tol=0.5, report_types=[433])
+    assert out['report_type'][0].tolist() == [433]
+
+
+def test_points_with_no_available_variable_are_dropped(tmp_path):
+    write_cycle(tmp_path, T0, [report(1), report(2)], [level(1, t=None, u=None, v=None), level(2)])
+    out = load(tmp_path, variables=('t', 'u', 'v'))
+    assert out['lat'][0].size == 1
+    assert out['counts'] == {'t': 1, 'u': 1, 'v': 1}
+
+
+class _FakeModel:
+    device = torch.device('cpu')
+
+    def pressure_levels(self, base):
+        return np.array([1000., 850., 700., 500., 300.])
+
+
+class _NearestGrid:
+    """grid_interp fake: grid points at the given longitudes (lat ignored),
+    weight 1 on the nearest one."""
+
+    def __init__(self, lons):
+        self.lons = np.asarray(lons, dtype=np.float64)
+
+    def weights(self, lon, lat, k=4, device=None):
+        nearest = np.argmin(np.abs(np.asarray(lon, dtype=np.float64)[:, None] - self.lons), axis=1)
+        idx = np.repeat(nearest[:, None], k, axis=1)
+        wts = np.zeros((len(nearest), k))
+        wts[:, 0] = 1.
+        return torch.as_tensor(idx), torch.as_tensor(wts, dtype=torch.float32)
+
+
+def _aircraft_exp(tmp_path, **extra):
+    return {'aircraft_enabled': True, 'aircraft_path': str(tmp_path), 'obspath': '/elsewhere',
+            'aircraft_variables': ['temperature', 'u_component_of_wind', 'v_component_of_wind'],
+            'aircraft_prepbufr_classes': ['AIRCAR'], 'dt_obs': 1, 'date': '2015-01-01T00', **extra}
+
+
+def test_get_aircraft_end_to_end_log_linear_operator(tmp_path):
+    """get_aircraft + the forward operator against a known field: t is
+    linear in ln(p), so log-linear interpolation must reproduce it exactly
+    at any pressure between two model levels; each point is sampled at its
+    own grid column."""
+    write_cycle(tmp_path, T0, [report(1, lon=10.), report(2, lon=20.)],
+                [level(1, p=600.), level(2, p=920.)])
+    traj = utils.get_aircraft(_aircraft_exp(tmp_path), _FakeModel(), utils.get_logger(), _NearestGrid([10., 20.]),
+                              {'step_lo': [0, 0], 'alpha': [0., 1.], 'n_steps': 1})
+    levels = np.array([1000., 850., 700., 500., 300.])
+    column_offset = np.array([0., 5.])  # grid point 0 (lon 10) and 1 (lon 20)
+    field = torch.as_tensor(200. + 10. * np.log(levels)[:, None] + column_offset[None, :], dtype=torch.float32)
+    decoded = {'t': field, 'u': torch.zeros(5, 2), 'v': torch.zeros(5, 2)}
+    results = utils._compute_aircraft_observation_diagnostics_at_time(None, decoded, traj, None, 0)
+    _, hx, err, used = results['t']
+    order = traj['pressure'][0].numpy()
+    expected = {600.: 200. + 10. * np.log(600.), 920.: 205. + 10. * np.log(920.)}
+    for i, p in enumerate(order):
+        assert hx[i].item() == pytest.approx(expected[float(p)], abs=1e-3)
+    # observation -20 C vs ~260-275 K model: rejected by the 7-sigma check
+    assert not used.any()
+    # slot 1 (01Z) has no observations: padding is never used
+    assert traj['n_valid'].tolist() == [2, 0]
+    assert not traj['mask_t'][1].any()
+
+
+def test_get_aircraft_rejects_humidity_for_total_water_checkpoint():
+    class FakeModel:
+        humidity_family = 'specific_total_water'
+
+    exp = {'aircraft_enabled': True, 'aircraft_variables': ['specific_humidity']}
+    with pytest.raises(ValueError, match='specific_total_water'):
+        utils.get_aircraft(exp, FakeModel(), utils.get_logger(), None, {'step_lo': [0]})
+
+
+def test_get_aircraft_disabled_returns_none():
+    assert utils.get_aircraft({}, None, None, None, None) is None

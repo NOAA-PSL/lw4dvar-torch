@@ -29,7 +29,8 @@ BASE_EXP = {
 
 
 class Problem:
-    def __init__(self, model=None, seed=0, raobs=False, raobs_bg_check=None, install_raobs_bg_used=True, **exp):
+    def __init__(self, model=None, seed=0, raobs=False, raobs_bg_check=None, install_raobs_bg_used=True,
+                 aircraft=False, aircraft_bg_check=None, install_aircraft_bg_used=True, **exp):
         self.model = model if model is not None else ToyModel()
         # a None value drops the key, so the solver applies its own default
         self.exp = {k: v for k, v in {**BASE_EXP, **exp}.items() if v is not None}
@@ -43,6 +44,11 @@ class Problem:
             # an isolated unit test of the diagnostics function).
             self.exp['raobs_enabled'] = True
             self.exp['raobs_variables'] = ['temperature', 'specific_humidity']
+        if aircraft:
+            # Same reason: _resolve_loss_interp_specs must fold aircraft's
+            # variables into the time-interpolated decode.
+            self.exp['aircraft_enabled'] = True
+            self.exp['aircraft_variables'] = ['temperature', 'specific_humidity']
         self.state = self.model.initial_state()
         rng = np.random.default_rng(seed)
         m = self.model
@@ -127,6 +133,72 @@ class Problem:
             self.jcz_ref = (w / w.sum(), float(self.exp['jc_z_weight']) * int(traj['n_valid'].sum()))
 
         self.raobs_traj = self._build_raobs_traj(rng, raobs_bg_check, install_raobs_bg_used) if raobs else None
+        self.aircraft_traj = (
+            self._build_aircraft_traj(rng, aircraft_bg_check, install_aircraft_bg_used) if aircraft else None)
+
+    def _build_aircraft_traj(self, rng, bg_check, frozen_qc):
+        """A toy t/q aircraft trajectory in get_aircraft's own layout:
+        flat per-slot points at random positions and pressures (some outside
+        the model's level range, to exercise the clamp), sharing psobs's
+        obs-slot grid. Values are the background's own H(x) plus noise; one
+        point per slot is masked at "read time". `bg_check`/`frozen_qc`: as
+        for `_build_raobs_traj`."""
+        m = self.model
+        bases = ('t', 'q')
+        capacity = 6
+        n_slots = len(self.psobs_traj['step_lo'])
+        lon = rng.uniform(0., 360., (n_slots, capacity))
+        lat = rng.uniform(-70., 70., (n_slots, capacity))
+        pressure = rng.uniform(450., 1050., (n_slots, capacity))
+        idx, wts = zip(*(self.grid_interp.weights(lon[j], lat[j]) for j in range(n_slots)))
+        traj = {
+            'variables': list(bases),
+            'interp_idx': torch.stack(idx),
+            'interp_wts': torch.stack(wts).to(torch.float64),
+            'n_steps': self.psobs_traj['n_steps'],
+            'step_lo': self.psobs_traj['step_lo'],
+            'alpha': self.psobs_traj['alpha'],
+            # what save_aircraft_diagnostics reads, as get_aircraft builds it
+            'n_valid': torch.full((n_slots,), capacity, dtype=torch.int32),
+            'lat': torch.as_tensor(lat), 'lon': torch.as_tensor(lon), 'pressure': torch.as_tensor(pressure),
+            'meta': {
+                'station_id': np.full((n_slots, capacity), 'TOY', dtype=object),
+                'report_type': np.full((n_slots, capacity), 333, dtype=np.int32),
+                'time_offset_hours': np.zeros((n_slots, capacity), dtype=np.float32),
+            },
+        }
+        for base in bases:
+            levels = np.asarray(m.pressure_levels(base), dtype=np.float64)
+            level = utils._nearest_level_index(levels, pressure)
+            neighbor, alpha = utils._vertical_interp_weights(levels, level, pressure)
+            traj['level_idx_'+base] = torch.as_tensor(level)
+            traj['vert_neighbor_idx_'+base] = torch.as_tensor(neighbor)
+            traj['vert_alpha_'+base] = torch.as_tensor(alpha, dtype=torch.float64)
+            traj['values_'+base] = torch.zeros((n_slots, capacity), dtype=torch.float64)
+            mask = torch.ones((n_slots, capacity), dtype=torch.bool)
+            mask[:, 0] = False
+            traj['mask_'+base] = mask
+            traj['meta']['available_'+base] = np.ones((n_slots, capacity), dtype=bool)
+            traj['meta']['qc_flag_'+base] = np.where(mask.numpy(), 0, 1).astype(np.int16)
+            traj['error_'+base] = torch.full((n_slots, capacity), 0.5 if base == 't' else 0.0005, dtype=torch.float64)
+            if bg_check is not None:
+                traj['bg_check_threshold_'+base] = bg_check
+        self.model._prime_noise()
+        _, _, _, background = utils.compute_ps_observation_hx(
+            m, self.state, self.verif_ic, self.psobs_traj, self.exp, self.grid_interp,
+            self.interp_specs, step_start=0, aircraft_traj=traj,
+        )
+        for base in bases:
+            noise_std = 0.5 if base == 't' else 0.0005
+            traj['values_'+base] = torch.as_tensor(
+                background[base]['model_equivalent'] + rng.normal(0., noise_std, (n_slots, capacity)))
+        if frozen_qc:
+            _, _, _, background = utils.compute_ps_observation_hx(
+                m, self.state, self.verif_ic, self.psobs_traj, self.exp, self.grid_interp,
+                self.interp_specs, step_start=0, aircraft_traj=traj,
+            )
+            traj['bg_used'] = {base: torch.as_tensor(background[base]['used']) for base in bases}
+        return traj
 
     def _build_raobs_traj(self, rng, bg_check, frozen_qc):
         """A toy t/q radiosonde trajectory sharing psobs's own obs-slot
@@ -209,7 +281,7 @@ class Problem:
             # derivation (psobs_traj.get('bg_used') is not None) naturally
             # picks the live-recompute branch instead.
             self.model._prime_noise()  # no-op for ToyModel; matches compute_optimal's own call
-            _, _, raobs_background_hx = utils.compute_ps_observation_hx(
+            _, _, raobs_background_hx, _ = utils.compute_ps_observation_hx(
                 self.model, self.state, self.verif_ic, self.psobs_traj, self.exp, self.grid_interp,
                 self.interp_specs, step_start=0, raobs_traj=traj,
             )
@@ -238,10 +310,10 @@ class Problem:
 
     def cost(self, increment):
         """The solver's Jo (+ Jc) for a latent increment."""
-        J, _, _ = utils.compute_loss_4dvar(
+        J, _, _, _ = utils.compute_loss_4dvar(
             self.model, increment, 1.0, self.state, self.verif_ic, self.psobs_traj, 1, self.exp,
             self.grid_interp, -1, self.interp_specs, self.keep_mask, self.ref_state1, self.jc_ref,
-            self.jcz_ref, self.raobs_traj)
+            self.jcz_ref, self.raobs_traj, self.aircraft_traj)
         return J
 
     def cost_and_grad(self, increment):

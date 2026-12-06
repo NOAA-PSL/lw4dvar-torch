@@ -47,6 +47,13 @@ VARIANTS = {
     'raobs': {'raobs': True},
     'raobs_bg_check': {'raobs': True, 'raobs_bg_check': 3.0},
     'raobs_bg_check_live': {'raobs': True, 'raobs_bg_check': 3.0, 'install_raobs_bg_used': False},
+    # A toy t/q aircraft trajectory (Problem._build_aircraft_traj): flat
+    # per-slot points with log-linear vertical interpolation, through the
+    # real compute_loss_4dvar; frozen and live background-check masks.
+    'aircraft': {'aircraft': True},
+    'aircraft_bg_check': {'aircraft': True, 'aircraft_bg_check': 3.0},
+    'aircraft_bg_check_live': {'aircraft': True, 'aircraft_bg_check': 3.0, 'install_aircraft_bg_used': False},
+    'raobs_and_aircraft': {'raobs': True, 'aircraft': True, 'checkpoint_stride': 2},
 }
 
 
@@ -130,6 +137,20 @@ def test_raobs_adds_a_nonzero_cost(x0):
     with_raobs = float(Problem(raobs=True).cost(x0))
     without = float(Problem().cost(x0))
     assert with_raobs > without + 1.0  # well above float64 noise
+
+
+def test_aircraft_adds_a_nonzero_cost(x0):
+    with_aircraft = float(Problem(aircraft=True).cost(x0))
+    without = float(Problem().cost(x0))
+    assert with_aircraft > without + 1.0
+
+
+@pytest.mark.parametrize('stride', [1, 2, 3])
+def test_aircraft_checkpointing_does_not_change_the_gradient(stride, x0):
+    J0, g0 = Problem(aircraft=True, aircraft_bg_check=3.0, checkpoint_stride=0).cost_and_grad(x0)
+    J, g = Problem(aircraft=True, aircraft_bg_check=3.0, checkpoint_stride=stride).cost_and_grad(x0)
+    assert float(J) == float(J0)
+    torch.testing.assert_close(g, g0, rtol=1e-12, atol=0)
 
 
 def test_cost_is_nonlinear(x0):
@@ -237,7 +258,7 @@ def test_first_step_penalties_reject_too_short_windows(at_start, n_steps, ok):
 def test_jc_z_diagnostic_with_no_obs(x0, capsys):
     # an empty window makes the penalty's factor 0: the printed rms must not divide by it
     p = Problem(**VARIANTS['jc_z_weight'])
-    J, _, _ = utils.compute_loss_4dvar(
+    J, _, _, _ = utils.compute_loss_4dvar(
         p.model, x0, 1.0, p.state, p.verif_ic, p.psobs_traj, 1, p.exp, p.grid_interp, 1,
         p.interp_specs, jcz_ref=(p.jcz_ref[0], 0.0))
     assert 'Jz = 0.0' in capsys.readouterr().out

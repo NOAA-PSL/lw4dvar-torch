@@ -1,15 +1,18 @@
-# Parquet observations: surface pressure (ps) and radiosondes (raobs)
+# Parquet observations: surface pressure (ps), radiosondes (raobs) and aircraft
 
-Covers two observation types read from the same normalized PREPBUFR parquet
-archive -- surface pressure and radiosonde (temperature/wind/humidity)
-profiles. The config schema and the `exp.observations` loading mechanism
-(see "Config schema" below) are the same ones a future parquet-backed
-observation type (aircraft, AMV, GPSRO, ...) would extend.
+Covers three observation types read from normalized PREPBUFR parquet
+archives -- surface pressure and radiosonde (temperature/wind/humidity)
+profiles from the main archive, and aircraft (temperature/wind/humidity)
+from the separate `acft_profiles` archive (see "Aircraft" below). The
+config schema and the `exp.observations` loading mechanism (see "Config
+schema" below) are the same ones a future parquet-backed observation type
+(AMV, GPSRO, ...) would extend.
 
 Read this when working on: the ps-obs parquet reader (`src/psobs_parquet.py`),
-the radiosonde (raobs) parquet reader (`src/raobs_parquet.py`), their shared
-`src/prepbufr_parquet_common.py`, `get_psobs`/`get_raobs`, the
-`exp.observations.psobs.*`/`exp.observations.raobs.*` config schema (or
+the radiosonde (raobs) parquet reader (`src/raobs_parquet.py`), the aircraft
+reader (`src/aircraft_parquet.py`), their shared
+`src/prepbufr_parquet_common.py`, `get_psobs`/`get_raobs`/`get_aircraft`, the
+`exp.observations.psobs.*`/`.raobs.*`/`.aircraft.*` config schema (or
 adding a new observation type to `exp.observations`), the mini-ACE2 CI
 fixture's synthetic obs, or the `pyarrow` dependency this introduces.
 
@@ -225,13 +228,129 @@ Revisit with a real weight only if a validation run shows it's needed.
   sized to the largest slot actually read, set explicitly only if a
   stable shape across configs/runs is needed.
 
+## Aircraft (`observations.aircraft`, `src/aircraft_parquet.py`)
+
+Reference: JEDI UFO's
+`test/testinput/instrumentTests/Aircraft_obs/aircraft_gfs_qc.yaml` -- the
+QC filters, observation errors and forward operator below are that file's,
+except for the quality-mark limit (see below). GDASApp's operational
+`parm/jcb-gdas/observations/atmosphere/aircraft.yaml.j2` differs in places
+(no Bounds Checks; per-type `WindsSPDBCheck` instead of the wind background
+check; error inflation by quality mark, pressure, ObsType 130 and altitude
+rate; `ObsErrorFactorPressureCheck`; per-tail VarBC) -- none of that is
+implemented yet.
+
+**Archive.** `prepbufr_acft_profiles_parquet`, a separate archive with the
+same `<root>/<YYYY-MM-DD>/<HH>/{reports,levels,events}/<CLASS>/` layout
+(classes `AIRCAR`/`AIRCFT`). Never combine it with the main archive's own
+AIRCAR/AIRCFT classes: those carry the same observations, split into mass
+and wind rows. `observations.aircraft.path` is therefore required, with no
+fallback to the psobs path (`load_config` rejects the psobs path). Facts the
+reader relies on (checked on 2015-01-01..18):
+- one level row carries t, u, v and (sometimes) q together;
+- `report_type` is 3xx (single level), 4xx (ascending profile) or 5xx
+  (descending profile); the last two digits are the instrument, so UFO's
+  ObsType is `100 + rt % 100` for t/q and `200 + rt % 100` for u/v;
+- every level has its own flight-path position and time, stored in the
+  `drift_latitude`/`drift_longitude`/`drift_time_hours` columns. The names
+  come from radiosonde balloon drift; aircraft don't drift -- for them
+  these are simply where and when each level was measured. Single-level
+  (3xx) reports: identical to the report's position/time. Ascending
+  (4xx) levels: median 26 km / 4 min from the report header, up to 537 km
+  / 46 min; descending (5xx): median 124 km / 11 min, up to 910 km / 70
+  min (AIRCAR, 2015-01-01 00Z);
+- `instantaneous_altitude_rate_ms` is filled for 4xx/5xx only;
+- no VIRTMP events, so `temperature_c` is sensible temperature
+  (`common.sensible_temperature` is still applied, a no-op here);
+- each cycle file holds offsets of exactly -3h and +3h, so the reader keeps
+  [-3h, +3h) per file (UFO's "bound to include: begin") and a boundary
+  observation is not counted twice.
+
+**Observations are points.** Every level is its own observation at its own
+flight-path position, time and pressure -- as in JEDI, whose `VertInterp` takes
+each location's own model column (`ufo_vertinterp_mod.F90`) with no merging
+of levels that fall between the same two model levels; `obsgrouping` only
+defines records (for per-record bias correction). Each point goes to the
+obs slot nearest its own time (`time_tolerance_hours`, default `dt_obs/2`).
+`aircraft_traj` holds flat per-slot point arrays padded to the largest
+slot, not raobs's (level x station) layout -- that layout would be almost
+entirely padding for ~25k single-level points per hourly slot.
+
+**Forward operator** (`_compute_aircraft_observation_diagnostics_at_time`):
+the raobs `'log-linear'` operator with per-level positions (raobs's
+`use_drift_position` mechanism) applied per point --
+horizontal weights at the point's position (`grid_interp.weights`), its
+nearest model level by raw hPa distance, and the log-linear bracket to the
+adjacent level (`_vertical_interp_weights`, shared with raobs's
+`_raobs_vertical_interp_weights`), clamped at the top/bottom level like
+JEDI. Same supported backends as raobs (`AIRCRAFT_SUPPORTED_BACKENDS`).
+
+**Observation error** (UFO `ObsErrorModelStepwiseLinear`: linear in
+pressure, NOT ln(p), held at the end values; later rules overwrite earlier):
+- t: 2.0 K; ObsType 130 1000->800 hPa 2.5->1.7; 131/133 1.4706->1.0;
+  132 its own table.
+- u/v: a pressure table (1.4 at 1000 hPa ... 3.2 at 250 ... 2.1 at 100)
+  for every type, then 230: 3.6, 231: 3.0, 233: 2.5 m/s, 232 its own table.
+- q: ObsType 133 only, RELATIVE (`scale_factor_var: ObsValue/
+  specificHumidity`: table value ~0.17-0.20 x observed q). Other types
+  have no error in this archive and are not used (`QC_NO_ERROR`).
+
+**QC.** Read time (`aircraft_parquet.py`, bits in `<base>_qc_flag`):
+quality mark <= `quality_mark_max` (default 3 for every variable --
+GSI's `lim_qm` and GDASApp agree; aircraft_gfs_qc.yaml itself has no
+quality-mark filter, `null` reproduces that); t 195-327 K, q
+1e-7-0.035 kg/kg, |u|,|v| <= 130 m/s (failing either rejects both);
+speed <= 130 m/s and pressure >= 126 hPa for winds. In the forward
+operator, from the current (or, with `frozen_qc`, the background) state:
+Background Check |O-B| > min(absolute, threshold x error) (UFO
+`BackgroundCheck.cc`; t 7, u/v 6 with 19 m/s absolute, q 8), each
+variable independently; WindDirAngleDiff -- both components rejected
+where the observed and model wind directions (atan2(-u, -v)) differ by
+more than 50 degrees, difference 0 where both observed components are
+below 3.5 m/s.
+
+**Humidity.** In the 2015 archive, 93% of aircraft humidity has quality
+mark 9 (set by program code 4), the rest 13/14; none has QM <= 3. GSI
+monitors QM >= 4 (`read_prepbufr.F90`: `lim_qm = 4`, `usage = 101`) and
+GDASApp rejects QM 9-15, so with the default no aircraft humidity is
+assimilated. `quality_mark_max: {q: 9}` turns it on: against ERA5 at
+2015-01-01 00Z its O-B std is ~2.4x the UFO error (vs ~1.0x for t/u/v),
+so it is noisier than that error assumes. As for raobs, ACE2 (total-water
+'q') must drop `specific_humidity`.
+
+**Offline check** (2015-01-01 00Z slot, ERA5 O96 standing in for the model,
+the repo's own `ReducedGaussianBilinearInterpolator`): 24.6k t / 25.5k u,v
+points usable after read-time QC, 99-100% passing the background-dependent
+checks; O-B std 1.0-1.2 K for t and ~2.6 m/s for u/v at every pressure
+band, std(O-B)/error 0.9-1.2.
+
+**Not implemented yet:** thinning (none in aircraft_gfs_qc.yaml; at ~25k
+points per hourly slot, aircraft Jo can dominate ps/raobs Jo -- watch the
+per-slot `all_loss_aircraft` in the loss json), bias correction, GDASApp's
+error inflations, `ObsErrorFactorConventional`, `ObsErrorFactorPressureCheck`,
+`SurfaceWindScalingPressure`, and an aircraft fixture in the mini-ACE2 test.
+
+**Diagnostics.** `<date>_aircraft_diagnostics_<window>h<suffix>_<n>it.nc`:
+dims (time, obs_slot); per point lat/lon/pressure/report_type/
+time_offset_hours/station_id (aircraft_id, or station_id where empty); per
+variable observation, background, analysis, omb, oma, error_std,
+available, used, analysis_used and the read-time qc_flag.
+`compute_loss_4dvar` returns per-slot aircraft Jo as a 4th value (logged as
+`all_loss_aircraft`).
+
 ## Testing
 
 - `tests/unit/test_psobs_parquet.py` / `tests/unit/test_raobs_parquet.py`:
   each reader against tiny, hand-crafted parquet archives (not the
   mini-ACE2 fixture), one behavior per test.
 - `tests/unit/test_config.py`: `_resolve_observations_config`'s
-  validation and flat-key resolution.
+  validation and flat-key resolution (psobs, raobs, aircraft).
+- `tests/unit/test_aircraft_parquet.py`: the aircraft reader (report-type
+  mapping and the UFO error tables checked against the yaml's own numbers,
+  QC bits, per-level flight-path points, the half-open cycle window) and
+  `get_aircraft` end to end on a toy field; `tests/unit/test_aircraft_operator.py`:
+  the background and wind-direction checks, frozen QC, the vertical blend
+  and the Jo gradient.
 - `tests/ace2/test_ace2_mini.py` (`make check-ace2`): the real solver
   end to end against a synthetic parquet archive (`tests/make_fixtures.py`),
   both psobs and raobs (temperature/u/v) enabled.

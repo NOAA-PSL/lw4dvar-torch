@@ -283,6 +283,56 @@ exp:
       # close it off for a given run (independently of
       # observations.psobs.frozen_qc).
       #frozen_qc: False
+
+    # aircraft (AIRCAR/AIRCFT temperature/wind/humidity) -- omit this block
+    # or leave `enabled: False` to skip aircraft entirely. Same supported
+    # backends as raobs. QC and observation errors follow JEDI UFO's
+    # test/testinput/instrumentTests/Aircraft_obs/aircraft_gfs_qc.yaml (see
+    # src/aircraft_parquet.py and docs/integrate_multiple_parquetobs.md):
+    #   errors: t 2.0 K, with pressure tables for ObsType 130 / 131,133 / 132;
+    #     u/v a pressure table, then 230: 3.6, 231: 3.0, 233: 2.5 m/s and a
+    #     table for 232; q only for 133, relative (table x observed q)
+    #   read-time: t 195-327 K, q 1e-7-0.035 kg/kg, |u|,|v| <= 130 m/s,
+    #     speed <= 130 m/s, winds rejected above 126 hPa
+    #   vs. the model: |O-B| > 7 (t), 6 or 19 m/s (u/v), 8 (q) x error;
+    #     wind direction differing from the model's by > 50 degrees
+    # Every archive level is its own point observation at its own drift
+    # position/time/pressure; the forward operator interpolates the model
+    # horizontally there and log-linearly in pressure (JEDI VertInterp).
+    aircraft:
+      enabled: False
+      # path (required when enabled): root of the SEPARATE acft_profiles
+      # PREPBUFR parquet archive (prepbufr_acft_profiles_parquet) -- NOT the
+      # psobs/raobs archive, whose own AIRCAR/AIRCFT classes hold the same
+      # observations split into mass and wind rows (load_config rejects the
+      # psobs path here).
+      path: './prepbufr_acft_profiles_parquet'
+      # Which variables to assimilate (default all four). model_backend:
+      # ace2 must drop specific_humidity (its 'q' is total water -- see the
+      # raobs block above).
+      #variables: [temperature, u_component_of_wind, v_component_of_wind, specific_humidity]
+      #prepbufr_classes: ['AIRCAR', 'AIRCFT']
+      #report_types: null # archive report types kept (3xx single-level, 4xx ascending, 5xx descending); null = all
+      #time_tolerance_hours: null # default dt_obs/2 (tiles the window, like raobs)
+      # quality_mark_max: max accepted PREPBUFR quality mark -- one integer
+      # for every variable, or per variable {t, u, v, q}; null disables the
+      # check (aircraft_gfs_qc.yaml itself has no quality-mark filter).
+      # Default 3 (GSI/GDAS use QM <= 3 too). Note: almost all aircraft
+      # humidity in the 2015 archive has QM 9 (monitored only in GSI), so
+      # with the default no humidity is assimilated; {q: 9} turns it on.
+      #quality_mark_max: 3
+      #physical_bounds: {t: [195., 327.], q: [1.e-7, 0.034999999], u: [-130., 130.], v: [-130., 130.]}
+      #wind_min_pressure_hpa: 126. # null disables
+      #wind_speed_max: 130. # null disables
+      # Background check per variable: reject |O-B| > min(absolute,
+      # threshold * error); a variable set to null disables its check.
+      #bg_check: {t: {threshold: 7.0}, u: {threshold: 6.0, absolute: 19.0}, v: {threshold: 6.0, absolute: 19.0}, q: {threshold: 8.0}}
+      # UFO WindDirAngleDiff check (null disables): reject u and v where
+      # observed and model wind directions differ by more than
+      # max_angle_deg, unless both observed components are < minimum_uv.
+      #wind_direction_check: {max_angle_deg: 50.0, minimum_uv: 3.5}
+      #capacity: null # per-slot point padding; default the largest slot
+      #frozen_qc: False # same meaning as observations.raobs.frozen_qc
   ic_suffix: '96h_100it' # pkl file info for restart
   sdate: '2015-01-01T00' # experiment start date; if restart, use date in pkl filename
   n_init: 24 # number of DA cycles
