@@ -508,6 +508,8 @@ def load_config(config_path='config.yml'):
         raise ValueError(f"exp.aifs_ic_source must be 'grib' or 'training_zarr', got {ic_source!r}")
     if backend != 'aifs' and ('aifs_ic_source' in exp or 'aifs_zarr_paths' in exp):
         raise ValueError("exp.aifs_ic_source / exp.aifs_zarr_paths apply to model_backend: aifs only")
+    if exp.get('reset_ocean_vars') and not exp.get('reset_skt_ocean', False):
+        raise ValueError("exp.reset_ocean_vars extends reset_skt_ocean: set reset_skt_ocean: True as well")
     if 'aifs_zarr_paths' in exp and ic_source != 'training_zarr':
         raise ValueError("exp.aifs_zarr_paths is only read with exp.aifs_ic_source: training_zarr")
     # reset_skt_ocean: AIFS and Aurora both have 'skt'/'lsm' packed-state
@@ -1264,7 +1266,7 @@ def get_verif(exp, model, logger, date_override=None):
     return verif_ic
 
 
-def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5):
+def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5, extra_vars=()):
     """AIFS and Aurora only -- never called for FCN3 (load_config rejects
     `reset_skt_ocean: True` under `model_backend: 'fcn3'` up front, since
     FCN3 has no `skt`/`lsm` decode_state field at all).
@@ -1282,9 +1284,15 @@ def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5):
     open ocean (land-sea-mask-blended upstream of this whole pipeline, not by
     any code here), so resetting `skt` at ocean points from ERA5 is the
     closest available proxy for "reset SST from ERA5 every analysis time" --
-    see the long-window-4dvar-aifsv2 repo's CLAUDE.md. No separate sea-ice handling: there's no sea-ice variable
-    in this checkpoint at all (`lsm` is a static land-sea mask, constant in
-    time, with no time-varying ice-extent field to reset).
+    see the long-window-4dvar-aifsv2 repo's CLAUDE.md. The AIFS-single
+    checkpoints have no sea-ice variable (`lsm` is a static land-sea mask,
+    constant in time, with no time-varying ice-extent field to reset).
+
+    `extra_vars` (`exp.reset_ocean_vars`): further fields reset the same way,
+    at the same ocean points, from `verif_ic` -- for checkpoints that carry
+    them as prognostics, e.g. `[siconc]` for the 37-level T1 model, whose
+    sea ice would otherwise drift from cycle to cycle. A listed field the
+    model or `verif_ic` lacks is an error.
 
     `lsm` is itself part of the packed state (constant across both time
     levels and across the whole rollout), so no extra fetch is needed for
@@ -1304,6 +1312,12 @@ def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5):
     skt_era5 = verif_ic["skt"].to(device=state.device, dtype=state.dtype)
     skt_col = state[0, :, :, skt_idx]  # (multi_step, n_points)
     state[0, :, :, skt_idx] = torch.where(ocean_mask, skt_era5, skt_col)
+    for var in extra_vars:
+        cols = model.resolve_columns(var)
+        if len(cols) != 1 or var not in verif_ic:
+            raise ValueError(f"reset_ocean_vars: {var!r} must be a single-level model field present in the ERA5 verification")
+        values = verif_ic[var].to(device=state.device, dtype=state.dtype)
+        state[0, :, :, cols[0]] = torch.where(ocean_mask, values, state[0, :, :, cols[0]])
     return model.wrap_state(state, model_state.date)
 
 

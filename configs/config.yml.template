@@ -577,6 +577,10 @@ exp:
   #reset_skt_ocean: True
   #skt_ocean_lsm_threshold: 0.5 # lsm is a land fraction in [0, 1]; grid
   #   points below this are treated as "ocean" for the reset
+  # reset_ocean_vars: with reset_skt_ocean, further single-level fields
+  # reset from ERA5 at the same ocean points, for checkpoints that carry them
+  # as prognostics: [siconc] for the 37-level T1 model (sea ice). Default: none.
+  #reset_ocean_vars: [siconc]
 
   # atmo_chunk_size: FCN3 ONLY (default 2, meaningless for AIFS/Aurora). How
   # many of FCN3's 13 atmospheric pressure-level groups are pushed through

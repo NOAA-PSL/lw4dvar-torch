@@ -33,6 +33,7 @@ exp:
   checkpoint_stride: 0
   reset_skt_ocean: True
   skt_ocean_lsm_threshold: 0.5
+  reset_ocean_vars: [siconc]   # T1 carries sea ice as a prognostic: reset it with skt at each new analysis time
 
 windows:
   '4':

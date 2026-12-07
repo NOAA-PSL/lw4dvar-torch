@@ -216,7 +216,8 @@ for k in range(exp_config['n_init']):
         if is_new_analysis_time and exp_config.get('reset_skt_ocean', False):
             logger.info('resetting skt over ocean from ERA5 (reset_skt_ocean)...')
             input_encoded = utils.reset_skt_over_ocean(
-                model, input_encoded, verif_ic, lsm_threshold=exp_config.get('skt_ocean_lsm_threshold', 0.5)
+                model, input_encoded, verif_ic, lsm_threshold=exp_config.get('skt_ocean_lsm_threshold', 0.5),
+                extra_vars=exp_config.get('reset_ocean_vars', ()),
             )
         # get real ps observations
         logger.info('reading observations...')

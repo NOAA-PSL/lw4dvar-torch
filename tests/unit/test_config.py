@@ -419,6 +419,7 @@ def test_get_window_rejects_bad_dt_obs(tmp_path, dt_obs):
     ({'aifs_ic_source': 'zarr'}, "'grib' or 'training_zarr'"),
     ({'aifs_zarr_paths': {'a.zarr': '/b/a.zarr'}}, 'only read with'),
     ({'model_backend': 'ace2', 'aifs_ic_source': 'training_zarr'}, 'model_backend: aifs only'),
+    ({'reset_ocean_vars': ['siconc']}, 'set reset_skt_ocean'),
 ])
 def test_aifs_ic_source_validation(tmp_path, extra, match):
     with pytest.raises(ValueError, match=match):

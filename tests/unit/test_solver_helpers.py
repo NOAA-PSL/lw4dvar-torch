@@ -525,3 +525,30 @@ def test_raobs_q_bg_check_per_variable_override_and_absolute_limit():
     # rejected -- the absolute limit firing even though the ratio alone
     # would pass.
     assert used.tolist() == [[False, False]]
+
+
+def test_reset_skt_over_ocean_with_extra_vars():
+    """skt and the listed extra fields (siconc) take ERA5 values at ocean
+    points (lsm < threshold) at both time levels; land points and every other
+    field keep the model's values; an unknown extra field is an error."""
+    from types import SimpleNamespace
+    names = ['skt', 'lsm', 'siconc', 't_850']
+    lsm = torch.tensor([0., 0.2, 0.8, 1.])                      # points 0, 1 ocean; 2, 3 land
+    state = torch.zeros(1, 2, 4, len(names))
+    state[0, :, :, 1] = lsm
+    state[0, :, :, 0] = 280.
+    state[0, :, :, 2] = 0.5
+    state[0, :, :, 3] = 250.
+    model = SimpleNamespace(
+        resolve_columns=lambda name: [names.index(name)] if name in names else [],
+        wrap_state=lambda s, date: SimpleNamespace(state=s, date=date),
+    )
+    verif = {'skt': torch.full((4,), 271.), 'siconc': torch.full((4,), 0.9), 't_850': torch.full((4,), 1.)}
+    out = utils.reset_skt_over_ocean(model, SimpleNamespace(state=state, date='d'), verif, extra_vars=['siconc']).state
+    for t in range(2):
+        assert out[0, t, :, 0].tolist() == [271., 271., 280., 280.]
+        assert out[0, t, :, 2].tolist() == pytest.approx([0.9, 0.9, 0.5, 0.5])
+        assert out[0, t, :, 3].tolist() == [250.] * 4                         # not listed: untouched
+    assert state[0, 0, 0, 0] == 280.                                           # input not modified in place
+    with pytest.raises(ValueError, match='reset_ocean_vars'):
+        utils.reset_skt_over_ocean(model, SimpleNamespace(state=state, date='d'), verif, extra_vars=['sd'])
