@@ -59,6 +59,8 @@ CONFIGS = {
     'ps_operator': {'ps_operator': 'ps', 'nlev700': 1},
     # Jz ~20% of the first-epoch cost
     'jc_z': {'jc_z_weight': 5.0},
+    # one model-error correction, at 12 h (docs/weak_constraint.md)
+    'weak_constraint': {'weak_constraint': {'every_hours': 12, 'learn_rate_factor': 0.5, 'weight_decay': 1e-3}},
 }
 # obs given a gross error (hPa), so the background check rejects them
 GROSS = [(0, 3, 40.0), (2, 17, -35.0), (5, 8, 60.0), (8, 20, -50.0)]
@@ -146,6 +148,7 @@ def run(name):
             with open(stem % 'loss_latent' + '.json') as f:
                 history = json.load(f)
             inc = torch.load(stem % 'latent_increment' + '.pt')['increment']
+            wc = torch.load(stem % 'wc_correction' + '.pt') if exp.get('weak_constraint') else None
     finally:
         torch.set_default_dtype(dtype)
     assert inc.dtype == torch.float64, inc.dtype
@@ -158,8 +161,8 @@ def run(name):
     w = w / w.sum()
     a_mean = (a * w).sum(dim=1)
     a_std = (((a - a_mean[:, None]) ** 2) * w).sum(dim=1).sqrt()
-    resolved = {k: v for k, v in exp.items() if k != 'path_output'}
-    return {
+    resolved = {k: v for k, v in exp.items() if k not in ('path_output', 'wc_state')}
+    out = {
         'config': resolved,
         'n_obs_available': int(p.psobs_traj['n_valid'].sum()),
         'loss': [h['loss'] for h in history],
@@ -182,6 +185,13 @@ def run(name):
         'analysis_obs': _diagnostics(p, p.state, inc),
         'n_obs_per_slot': N_OBS,
     }
+    if wc is not None:
+        # the corrections act after the analysis time (+6 h), so the fields
+        # above see them only through the loss
+        c = wc['corrections'].flatten()
+        out['corrections'] = {'hours': wc['hours'], 'steps': wc['steps'], 'norm': float(c.norm()),
+                              'sum': float(c.sum()), 'sample': c[::37].tolist()}
+    return out
 
 
 def golden_path(name):

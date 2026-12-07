@@ -598,6 +598,23 @@ def load_config(config_path='config.yml'):
                              "-- leave it unset or 1.0")
     elif any(exp.get(k) is not None for k in ('jb_loc_km', 'jb_weight', 'jb_inflation')):
         raise ValueError("jb_loc_km / jb_weight / jb_inflation are set but jb_samples is not -- no Jb term would be used")
+    wc = exp.get('weak_constraint')
+    if wc is not None:
+        if not isinstance(wc, dict) or 'every_hours' not in wc:
+            raise ValueError("weak_constraint must be a mapping with every_hours (see config.yml.template)")
+        retired = sorted(set(wc) & {'warm_start', 'warm_handoff'})
+        if retired:
+            raise ValueError(f"weak_constraint.{retired[0]} is gone: when cycling, the model-error corrections are "
+                             "always handed off and carried (docs/weak_constraint.md) -- remove it")
+        unknown = sorted(set(wc) - set(WEAK_CONSTRAINT_KEYS))
+        if unknown:
+            raise ValueError(f"weak_constraint has unknown keys {unknown}; known: {list(WEAK_CONSTRAINT_KEYS)}")
+        if int(wc['every_hours']) <= 0:
+            raise ValueError(f"weak_constraint.every_hours must be > 0, got {wc['every_hours']!r}")
+        if float(wc.get('learn_rate_factor', 1.0)) <= 0:
+            raise ValueError(f"weak_constraint.learn_rate_factor must be > 0, got {wc['learn_rate_factor']!r}")
+        if float(wc.get('weight_decay', 0.0)) < 0:
+            raise ValueError(f"weak_constraint.weight_decay must be >= 0, got {wc['weight_decay']!r}")
     if float(exp.get('obs_density_box_deg', 0.0)) < 0:
         raise ValueError(f"obs_density_box_deg must be >= 0 (degrees; 0 = off), got {exp['obs_density_box_deg']!r}")
     if _dry_mass_fixer_hpa(exp) is not None and backend != 'aifs':
@@ -2220,8 +2237,10 @@ def _resolve_control_mask(model, exp, n_vars, device):
 
 @torch.no_grad()
 def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, grid_interp,
-                              interp_specs, step_start=0, raobs_traj=None):
+                              interp_specs, step_start=0, raobs_traj=None, wc_state=None):
     """Evaluate a trajectory at every surface-pressure observation slot.
+    `wc_state` (an analysis under weak constraint, `exp['wc_state']`): the
+    model-error corrections added along the way (see `_wc_step`).
     Post-optimization diagnostics only -- no gradients anywhere here.
 
     Returns two output grids, or three when `raobs_traj` is not None.
@@ -2289,7 +2308,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
         model_outputs.setdefault(name, []).append(value.detach().cpu().numpy())
 
     for s in range(step_start + 1, n_steps + 1):
-        f_state = model.advance(f_state, steps=1, use_checkpoint=False)
+        with torch.no_grad():
+            f_state = _wc_step(model, f_state, s, wc_state)
         decoded_cur = model.decode_state(f_state)
         for name, value in decoded_cur.items():
             model_outputs.setdefault(name, []).append(value.detach().cpu().numpy())
@@ -2419,10 +2439,165 @@ def _jc_z_penalty(z0, z1, w, factor):
     return factor * (w * (((z1 - z0) / zstd) ** 2).mean(dim=0)).sum()
 
 
+# ---------------------------------------------------------------------------
+# weak constraint (exp.weak_constraint): model-error corrections, carried and handed
+# off from cycle to cycle
+# ---------------------------------------------------------------------------
+
+WEAK_CONSTRAINT_KEYS = ('every_hours', 'learn_rate_factor', 'weight_decay')
+
+
+def _resolve_weak_constraint(exp, n_steps, timestep_h):
+    """Window hours of the model-error corrections (`exp.weak_constraint.every_hours`:
+    one every N h, first at N h, last before the window end), or [] when
+    `exp.weak_constraint` is unset (strong constraint).
+
+    A correction at hour h is a latent increment injected, like the window-start
+    increment, on the step ARRIVING at hour h (window step h / timestep, see
+    `_wc_steps`): the analysis at hour h includes it, so the next cycle's
+    initial condition (this analysis advanced to +dt_init) carries the correction
+    at dt_init -- the correction is handed off. The first correction must come after
+    the window-start increment's own step."""
+    wc = exp.get('weak_constraint') or {}
+    if not wc:
+        return []
+    every = int(wc['every_hours'])
+    if every % timestep_h:
+        raise ValueError(f'weak_constraint.every_hours ({every}) must be a multiple of the {timestep_h} h model step')
+    if every < 2 * timestep_h:
+        raise ValueError(f'weak_constraint.every_hours ({every}) must be at least two model steps ({2 * timestep_h} h): '
+                         'a correction on the first step would coincide with the window-start increment')
+    return list(range(every, n_steps * timestep_h, every))
+
+
+def _wc_steps(wc_hours, timestep_h):
+    """Window steps (1-based; step s arrives at hour s * timestep_h) carrying the corrections at `wc_hours`."""
+    return [h // timestep_h for h in wc_hours]
+
+
+def _wc_step(model, state, s, wc, use_checkpoint=False):
+    """One model step to window step `s`, adding the correction injected on that
+    step if there is one. `wc`: None (a plain step) or
+    {'step_index': {s: k}, 'scaled': (n_corrections, *latent_shape), already
+    divided by latent_scale, 'keep_mask': control_variables mask or None}.
+    With a mask, the uncontrolled columns take the uncorrected step (not
+    detached: they still depend on the earlier controls)."""
+    k = wc['step_index'].get(s) if wc else None
+    if k is None:
+        return model.advance(state, steps=1, use_checkpoint=use_checkpoint)
+    new = model.advance(state, steps=1, latent_increment=wc['scaled'][k], use_checkpoint=use_checkpoint)
+    if wc['keep_mask'] is not None:
+        ref = model.advance(state, steps=1, use_checkpoint=use_checkpoint)
+        new = model.wrap_state(_apply_control_mask(new.state, wc['keep_mask'], ref.state, model.state_layout),
+                               new.date)
+    return new
+
+
+def advance_with_corrections(model, state, step_start, steps, wc):
+    """`model.advance` (no grad, no checkpointing) of `state`, sitting at
+    window step `step_start`, by `steps` steps, adding the corrections of `wc` (see
+    `_wc_step`) that fall in that range. A plain advance when `wc` is None."""
+    with torch.no_grad():
+        if not wc:
+            return model.advance(state, steps=steps, use_checkpoint=False)
+        for s in range(step_start + 1, step_start + steps + 1):
+            state = _wc_step(model, state, s, wc)
+    return state
+
+
+def _wc_file(exp, date):
+    return (exp['path_output'] + date + '_wc_correction_' + exp['window_name'] + 'h' + exp['suffix']
+            + '_' + str(exp['max_epoch']) + 'it.pt')
+
+
+def _previous_wc_controls(exp, prev_wc, logger):
+    """The corrections (latent_scale'd, as optimized) and their window hours
+    of the cycle dt_init before this one: `prev_wc`, the `exp['wc_state']`
+    that cycle left (in-process, or rebuilt by `load_wc_state` on a
+    restart). None for the first cycle of a run."""
+    prev_date = add_hours(exp['date'], -int(exp['dt_init']))
+    if prev_wc and prev_wc.get('date') == prev_date:
+        return prev_wc['corrections'], prev_wc['hours']
+    logger.info(f'weak_constraint: no corrections from {prev_date} -- this cycle starts its corrections at zero')
+    return None
+
+
+def _shift_wc_controls(prev, prev_hours, hours, dt):
+    """Move the previous window's correction controls `prev` (n_prev, ...) at window
+    hours `prev_hours` to this window's `hours`, a window starting `dt` h
+    later: correction k takes the previous window's value at hour hours[k] + dt (the
+    same valid time), linearly interpolated between the previous corrections, with 0
+    at hour 0 (the window-start increment is not a correction) and 0 one correction
+    spacing past the last correction (no information beyond the previous window)."""
+    every = prev_hours[1] - prev_hours[0] if len(prev_hours) > 1 else prev_hours[0]
+    knots = [0] + list(prev_hours) + [prev_hours[-1] + every]
+    vals = torch.cat([torch.zeros_like(prev[:1]), prev, torch.zeros_like(prev[:1])])
+    out = []
+    for h in hours:
+        t = min(max(h + dt, knots[0]), knots[-1])
+        i = max(j for j in range(len(knots) - 1) if knots[j] <= t)
+        w = (t - knots[i]) / (knots[i + 1] - knots[i])
+        out.append((1 - w) * vals[i] + w * vals[i + 1])
+    return torch.stack(out)
+
+
+def load_wc_state(exp, model, date, state, logger):
+    """The `exp['wc_state']` of the cycle at `date`, rebuilt from its saved
+    `<rpath><date>_wc_correction_<ic_suffix>.pt` (found as the restart
+    analysis `<date>_optimal_inputs_<ic_suffix>.pkl` is, see `get_input`),
+    for a restart: the driver then advances the saved
+    analysis to the next cycle's start WITH the corrections, as the in-process
+    cycling branch does, and the next cycle's corrections start from these.
+    `state`: the restart analysis (sizes the control mask)."""
+    f = exp['rpath'] + date + '_wc_correction_' + exp['ic_suffix'] + '.pt'
+    if not os.path.exists(f):
+        raise FileNotFoundError(f'weak_constraint restart: no corrections file {f}')
+    st = torch.load(f, map_location='cpu', weights_only=False)
+    timestep_h = int(round(model.timestep.total_seconds() / 3600))
+    steps = _wc_steps(list(st['hours']), timestep_h)
+    if list(st['steps']) != steps:
+        raise ValueError(f'{f}: corrections on steps {st["steps"]}, expected {steps} for hours {st["hours"]}')
+    device = state.state.device
+    n_vars = state.state.shape[1] if model.state_layout == 'channels_first' else state.state.shape[-1]
+    logger.info(f'weak_constraint restart: corrections from {f} on steps {steps}')
+    return _wc_state(st['hours'], steps, st['corrections'].to(device), float(st['latent_scale']),
+                     _resolve_control_mask(model, exp, n_vars, device), date)
+
+
+def _wc_state(hours, steps, corrections, latent_scale, keep_mask, date):
+    """`exp['wc_state']`: one cycle's corrections, as `_wc_step` and the next cycle read them."""
+    return {'hours': list(hours), 'steps': list(steps), 'step_index': {s: k for k, s in enumerate(steps)},
+            'scaled': corrections / latent_scale, 'keep_mask': keep_mask, 'date': date,
+            'corrections': corrections}
+
+
+def save_window_end_state(exp, model, input_encoded, analysis_state, logger):
+    """Weak constraint: the analysis at the window end -- the analysis state
+    advanced through the window WITH the corrections -- as
+    `<date>_wcend_inputs_<window>h..it.pkl`. Forecasts from the window end
+    must start from it: advancing `optimal_inputs` (valid at +dt_verif)
+    without the corrections would drop them."""
+    timestep = model.timestep.total_seconds()
+    step_start = int(round((analysis_state.date - input_encoded.date).total_seconds() / timestep))
+    n_steps = exp['n_verif'] * exp['dt_verif'] * 3600 // int(timestep)
+    end_state = advance_with_corrections(model, analysis_state, step_start, n_steps - step_start, exp['wc_state'])
+    ofile = (exp['path_output'] + exp['date'] + '_wcend_inputs_' + exp['window_name'] + 'h' + exp['suffix']
+             + '_' + str(exp['max_epoch']) + 'it.pkl')
+    with open(ofile, 'wb') as f:
+        pickle.dump(end_state, f)
+    logger.info(f'saved window-end analysis (valid {end_state.date}): {ofile}')
+    return end_state
+
+
 def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif_ic,
                        psobs_traj, epoch, exp, grid_interp, print_every, interp_specs,
-                       keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None):
+                       keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None, wc=None):
     """Latent-space 4D-Var cost function, with sub-6h observations.
+
+    `wc` (weak constraint, from `compute_optimal`): the model-error corrections,
+    latent increments injected on later window steps the way
+    `latent_increment` is on the first (see `_wc_step`); None for strong
+    constraint.
 
     `latent_increment` lives in the model's latent space -- AIFS's hidden-
     mesh encoder-output space, or FCN3's processed-latent space (see
@@ -2630,9 +2805,11 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
 
     _penalty_fields(0, f_state, decoded_prev)
     for s in range(1, n_steps + 1):
-        inj = scaled_increment if s == inj_step else None
         use_ckpt = (checkpoint_stride > 0) and (s % checkpoint_stride == 0)
-        f_state = model.advance(f_state, steps=1, latent_increment=inj, use_checkpoint=use_ckpt)
+        if s == inj_step:
+            f_state = model.advance(f_state, steps=1, latent_increment=scaled_increment, use_checkpoint=use_ckpt)
+        else:   # a plain step, or a model-error correction's
+            f_state = _wc_step(model, f_state, s, wc, use_checkpoint=use_ckpt)
         if s == inj_step and keep_mask is not None:
             # Confine the increment's direct effect to the controlled
             # columns; the rest revert to the uncorrected forecast
@@ -2949,7 +3126,39 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                     f"tendency penalty (per-level std normalized, area grid mean)")
         jcz_ref = (areaw / areaw.sum(), jcz_factor)
 
-    optimizer = torch.optim.AdamW([control], lr=lr, weight_decay=wd, betas=(beta1,beta2))
+    # weak constraint (exp.weak_constraint): one latent model-error correction
+    # per correction hour, injected like the window-start increment (see
+    # _resolve_weak_constraint). When cycling, the first guess is the previous
+    # cycle's corrections moved to the same valid times. Their penalty is their own
+    # AdamW weight decay, as the increment's is without jb_samples.
+    timestep_h = int(round(model.timestep.total_seconds() / 3600))
+    wc_hours = _resolve_weak_constraint(exp, exp['n_verif'] * exp['dt_verif'] // timestep_h, timestep_h)
+    wc_steps = _wc_steps(wc_hours, timestep_h)
+    prev_wc = exp.get('wc_state')
+    exp['wc_state'] = None
+    eta = eta_best = eta_first_guess = None
+    param_groups = [{'params': [control]}]
+    if wc_hours:
+        if model.increment_at_start:
+            raise ValueError('weak_constraint is not supported for backends with increment_at_start')
+        eta = torch.zeros((len(wc_hours),) + tuple(model.latent_shape), device=device, requires_grad=True)
+        prev = _previous_wc_controls(exp, prev_wc, logger) if exp.get('cycle', False) else None
+        if prev is not None:
+            with torch.no_grad():
+                eta.copy_(_shift_wc_controls(prev[0].to(device=device, dtype=eta.dtype), list(prev[1]),
+                                             wc_hours, int(exp['dt_init'])))
+            logger.info('weak_constraint: first guess = previous cycle\'s corrections shifted '
+                        f"{exp['dt_init']} h, rms " + ', '.join(
+                            f'{h} h {eta[k].pow(2).mean().sqrt().item():.4g}' for k, h in enumerate(wc_hours)))
+        eta_first_guess = eta.detach().clone()
+        wc_cfg = exp['weak_constraint']
+        param_groups.append({'params': [eta], 'lr': lr * float(wc_cfg.get('learn_rate_factor', 1.0)),
+                             'weight_decay': float(wc_cfg.get('weight_decay', exp['weight_decay']))})
+        logger.info(f"weak constraint: {len(wc_hours)} model-error corrections at window hours {wc_hours} "
+                    f"(steps {wc_steps}), learn_rate x {float(wc_cfg.get('learn_rate_factor', 1.0))}, "
+                    f"weight_decay {param_groups[-1]['weight_decay']}")
+
+    optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=wd, betas=(beta1,beta2))
 
     # linear warmup/cosine decay
     # (parameters: warmup_steps, start_factor, end_factor)
@@ -3012,7 +3221,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # B works on grid-point samples; latent_from_grid is the identity
         # for grid latents (ACE2) and the model's SHT for spectral states.
         increment = control if jb_op is None else model.latent_from_grid(jb_op(control))
-        loss, all_loss, all_loss_raobs = compute_loss_4dvar(model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp, print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj)
+        wc = None if eta is None else {'step_index': {s: k for k, s in enumerate(wc_steps)},
+                                       'scaled': eta / latent_scale, 'keep_mask': keep_mask}
+        loss, all_loss, all_loss_raobs = compute_loss_4dvar(model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp, print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, wc=wc)
         if jb_op is not None:
             Jb = jb_weight * control.pow(2).sum()
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
@@ -3050,7 +3261,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # there is no known case where skip-and-continue actually helped.
         # Raising here makes that failure visible (nonzero exit, full
         # traceback) instead of silently masking a stalled optimization.
-        if not torch.isfinite(control.grad).all():
+        if not torch.isfinite(control.grad).all() or (eta is not None and not torch.isfinite(eta.grad).all()):
             raise RuntimeError(
                 f'epoch={epoch}: non-finite gradient in the control -- stopping. '
                 f'This indicates a real numerical instability (e.g. an overly '
@@ -3075,10 +3286,13 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             epoch_min = epoch
             increment_best = increment.detach().clone()
             control_best = control.detach().clone() if jb_op is not None else None
+            eta_best = eta.detach().clone() if eta is not None else None
         else:
             lsave.append(lsave[-1])
 
         torch.nn.utils.clip_grad_norm_([control], max_norm=1.0)
+        if eta is not None:
+            torch.nn.utils.clip_grad_norm_([eta], max_norm=1.0)
 
         optimizer.step()
         scheduler.step()
@@ -3103,6 +3317,19 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     # noise once more first (no-op for AIFS), so this materialization is a
     # deterministic function of increment_best rather than whatever noise
     # state the epoch loop happened to leave behind.
+    if eta is not None:
+        # The analysis trajectory past the injection step is advanced WITH
+        # these corrections: the materialization below, save_trajectory_diagnostics,
+        # save_window_end_state and the driver's hand-off all read
+        # exp['wc_state']. No improving epoch: the first guess.
+        corrections = (eta_best if eta_best is not None else eta_first_guess).detach()
+        exp['wc_state'] = _wc_state(wc_hours, wc_steps, corrections, latent_scale, keep_mask, exp['date'])
+        wc_file = _wc_file(exp, exp['date'])
+        torch.save({'hours': wc_hours, 'steps': wc_steps, 'corrections': corrections.cpu(), 'latent_scale': latent_scale},
+                   wc_file)
+        logger.info(f'saved model-error corrections to {wc_file}; latent rms '
+                    + ', '.join(f'{h} h {corrections[k].pow(2).mean().sqrt().item():.4g}' for k, h in enumerate(wc_hours)))
+
     dt_verif = exp['dt_verif']
     steps_per_verif = dt_verif // int(round(model.timestep.total_seconds() / 3600))
     scaled_increment_best = increment_best / latent_scale if increment_best is not None else None
@@ -3118,7 +3345,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                         _apply_control_mask(analysis_state.state, keep_mask, ref_state1.state, model.state_layout),
                         analysis_state.date,
                     )
-        elif keep_mask is None:
+        elif keep_mask is None and exp['wc_state'] is None:
             analysis_state = model.advance(
                 input_encoded, steps=steps_per_verif, use_checkpoint=False,
                 latent_increment=scaled_increment_best,
@@ -3130,14 +3357,14 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                 input_encoded, steps=1, use_checkpoint=False,
                 latent_increment=scaled_increment_best,
             )
-            analysis_state = model.wrap_state(
-                _apply_control_mask(analysis_state.state, keep_mask, ref_state1.state, model.state_layout),
-                analysis_state.date,
-            )
-            if steps_per_verif > 1:
-                analysis_state = model.advance(
-                    analysis_state, steps=steps_per_verif - 1, use_checkpoint=False,
+            if keep_mask is not None:
+                analysis_state = model.wrap_state(
+                    _apply_control_mask(analysis_state.state, keep_mask, ref_state1.state, model.state_layout),
+                    analysis_state.date,
                 )
+            if steps_per_verif > 1:   # with any model-error corrections on those steps
+                analysis_state = advance_with_corrections(model, analysis_state, 1, steps_per_verif - 1,
+                                                    exp['wc_state'])
 
     return analysis_state, lsave
 
@@ -3194,7 +3421,7 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
     j_start = sum(1 for s in step_lo if s < step_start)
     analysis, final_traj, raobs_analysis = compute_ps_observation_hx(
         model, analysis_state, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=step_start,
-        raobs_traj=raobs_traj,
+        raobs_traj=raobs_traj, wc_state=exp.get('wc_state'),
     )
     analysis['model_equivalent'] = _pad_leading(analysis['model_equivalent'], j_start, np.nan)
     analysis['used'] = _pad_leading(analysis['used'], j_start, False)
