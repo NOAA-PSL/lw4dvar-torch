@@ -144,8 +144,14 @@ def _profile_records(
     humidity_min_pressure_hpa=None,
     physical_bounds=None,
     logger=None,
+    t_bias=None,
 ):
     """Return {(slot_index, station_key): record} before fixed-shape padding.
+
+    `t_bias`: optional `raob_tbias.RaobTBias`. Its correction (K) is
+    subtracted from every temperature before QC and duplicate selection,
+    looked up with the report's launch station, position and time and the
+    level's own reported pressure (see raob_tbias.py).
 
     `physical_bounds`: {base: (min, max)} overriding `_RAOBS_PHYSICAL_BOUNDS`
     (None keeps the default). See `load_raobs_parquet`'s docstring.
@@ -494,6 +500,12 @@ def _profile_records(
                     convert = _VARIABLE_UNIT_CONVERT.get(variable)
                     if convert is not None:
                         value = convert(value)
+                    if variable == 't' and t_bias is not None:
+                        # Launch position and time, not the drift position:
+                        # the table is fitted per launch (station, solar class).
+                        value = value - t_bias(
+                            station_ids[report_row], lat, lon, report_time, pressure_value,
+                        )
                     quality = level_quality[variable][level_row]
                     height_m = height[level_row]
                     height_quality_value = height_quality[level_row]
@@ -680,6 +692,7 @@ def load_raobs_parquet(
     q_error_rh_percent=None,
     physical_bounds=None,
     logger=None,
+    t_bias_table=None,
 ):
     """Read mandatory-level radiosonde profiles into fixed per-slot arrays.
 
@@ -729,8 +742,17 @@ def load_raobs_parquet(
     (None keeps the default -- same numbers as UFO's sonde `Bounds Check`
     filters). Applied both at duplicate-selection time (`_profile_records`)
     and as the final `QC_PHYSICAL_BOUNDS` flag below.
+
+    `t_bias_table`: optional path of a static radiosonde temperature bias
+    table (raob_tbias.py: station x level x solar class, fitted against
+    ERA5). When set, each temperature has its table correction subtracted
+    before QC. None (the default) leaves temperatures unchanged.
     """
     variables = tuple(variables)
+    t_bias = None
+    if t_bias_table and 't' in variables:
+        from raob_tbias import RaobTBias
+        t_bias = RaobTBias(t_bias_table)
     levels_hpa = {v: np.asarray(levels_hpa[v], dtype=np.float64) for v in variables}
     physical_bounds = _RAOBS_PHYSICAL_BOUNDS if physical_bounds is None else physical_bounds
     records, skipped_padding_cycles = _profile_records(
@@ -740,8 +762,10 @@ def load_raobs_parquet(
         use_drift_time=use_drift_time,
         vertical_interpolation=vertical_interpolation, use_drift_position=use_drift_position,
         q_error_rh_percent=q_error_rh_percent, humidity_min_pressure_hpa=humidity_min_pressure_hpa,
-        physical_bounds=physical_bounds, logger=logger,
+        physical_bounds=physical_bounds, logger=logger, t_bias=t_bias,
     )
+    if t_bias is not None and logger is not None:
+        logger.info(t_bias.summary())
     # The q error (RH_fraction * qsat) -- see q_error_rh_percent above.
     default_error_bases = ('q',) if q_error_rh_percent and 'q' in variables else ()
     # The ob's own real pressure per kept (level, station) cell -- only

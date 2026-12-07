@@ -420,6 +420,7 @@ _RAOBS_CONFIG_KEYS = {
     'station_capacity': 'raobs_station_capacity',
     'physical_bounds': 'raobs_physical_bounds',
     'frozen_qc': 'raobs_frozen_qc',
+    't_bias_table': 'raobs_t_bias_table',
 }
 
 _RAOBS_BASE_LONG_NAME = {v: k for k, v in RAOBS_VARIABLE_MODEL_BASE.items()}
@@ -1615,6 +1616,7 @@ def get_raobs(exp, model, logger, grid_interp, psobs_traj):
         q_error_rh_percent=q_error_rh_percent,
         physical_bounds=physical_bounds,
         logger=logger,
+        t_bias_table=exp.get('raobs_t_bias_table'),
     )
     vertical_interpolation = exp.get('raobs_vertical_interpolation', 'exact')
     use_drift_position = exp.get('raobs_use_drift_position', True)
