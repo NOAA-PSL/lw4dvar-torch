@@ -41,6 +41,12 @@ Draft, 2026-12-06. Replaces the 2026-11-01 draft (in git history).
 2. **Production stays on feature/lwatms** until the candidate PR (PR 11) merges. The live checkout runs the chain,
    so all PR work happens in separate worktrees off `origin/main`.
 
+3. **Candidate model: T1** (2026-12-07). The candidate config uses the `aifs37` backend with the T1 checkpoint.
+   Tables fitted against ERA5 use T1's training data, the 37-level O96 zarr.
+4. **Data tables in git** (2026-12-07, decision (c) for tables): small JSON tables go in plain git under
+   `data/obs_tables/`, each with its provenance in `data/obs_tables/README.md`, stored as strict JSON (`null`, not
+   `NaN`). The first one, `raob_tbias_2016.json` (320 kB), is in PR 1 (#34). The decoder bundles are still open.
+
 ## Decisions still needed
 
 - **(a) Ps defaults.** Main's ps time tolerance is 0.5 h; ours is dt_obs/2 = 3 h, which keeps about 6× more obs.
@@ -49,7 +55,7 @@ Draft, 2026-12-06. Replaces the 2026-11-01 draft (in git history).
 - **(b) The 37-level backend.** A separate `aifs37` backend (today's code, smallest diff), or a mode of main's
   `aifs3`? Recommended: separate now, fold in later. The T1/A2 checkpoints load from the training zarr, not
   anemoi-inference's IC path.
-- **(c) Where data tables live.**
+- **(c) Where data tables live.** Tables settled (decision 4 above); bundles still open.
   - The candidate needs about 1.9 MB of JSON tables: the raob T bias, the z-rebuild correction, and the ATMS/IASI
     error, correlation and bias tables.
   - It also needs three decoder bundles of about 2.3 MB each.
