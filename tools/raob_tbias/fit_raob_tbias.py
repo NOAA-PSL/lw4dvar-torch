@@ -167,7 +167,7 @@ def fit_table(rows, period, reference):
         prior = np.nan_to_num(band[band_of(station_lat[s])])
         v = np.where(a[..., 0] >= N_STATION_MIN, (a[..., 1] + K_SHRINK * prior) / (a[..., 0] + K_SHRINK), np.nan)
         if np.isfinite(v).any():
-            station[s] = np.round(v, 4).tolist()
+            station[s] = _nan_to_none(np.round(v, 4).tolist())
     return {
         'meta': {
             'fit_period': period, 'written': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%MZ'),
@@ -176,15 +176,22 @@ def fit_table(rows, period, reference):
             'reference': reference, 'qc': f'qm<={QM_MAX}, |O-ERA5|<{MAX_DEP} K',
         },
         'levels': LEVELS, 'classes': ['night', 'twilight', 'day'], 'bands': BANDS,
-        'station': station, 'band': np.round(band, 4).tolist(),
+        'station': station, 'band': _nan_to_none(np.round(band, 4).tolist()),
     }
+
+
+def _nan_to_none(values):
+    """Nested lists with NaN -> None, so the table is strict JSON (null), which jq and other strict parsers read."""
+    if isinstance(values, list):
+        return [_nan_to_none(v) for v in values]
+    return None if isinstance(values, float) and np.isnan(values) else values
 
 
 def write_table(table, out):
     if os.path.dirname(out):
         os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, 'w') as f:
-        json.dump(table, f)
+        json.dump(table, f, allow_nan=False, separators=(',', ':'))
     band = np.asarray(table['band'], dtype=np.float64)
     print(f'wrote {out}: {len(table["station"])} stations')
     print('band means (K), night / twilight / day, at 850 / 500 / 250 / 100 hPa:')

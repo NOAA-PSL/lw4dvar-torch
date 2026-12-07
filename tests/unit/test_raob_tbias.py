@@ -226,13 +226,32 @@ def test_fit_shrinks_stations_toward_band(tmp_path):
     assert table['station']['RICH'][i850][day] == pytest.approx(
         (20 * 3.0 + fit.K_SHRINK * band_mean) / (20 + fit.K_SHRINK), abs=1e-4)
     assert 'SPARSE' not in table['station']
-    assert np.isnan(table['band'][fit.band_of(-45.)][i850][day])
+    assert table['band'][fit.band_of(-45.)][i850][day] is None             # missing -> JSON null
     assert table['station']['SOUTH'][i850][day] == pytest.approx(12 * 2.0 / (12 + fit.K_SHRINK), abs=1e-4)
 
     # the written table loads and looks up the same numbers
     path = tmp_path / 'fit.json'
-    with open(path, 'w') as f:
-        json.dump(table, f)
+    fit.write_table(table, str(path))                                      # strict JSON: no NaN
     tb = RaobTBias(path)
     assert tb('RICH', 45., 0., NOON, 850.) == pytest.approx(table['station']['RICH'][i850][day])
     assert tb('NEW', 45., 0., NOON, 850.) == pytest.approx(band_mean, abs=1e-4)
+
+
+# --- the committed table (data/obs_tables/raob_tbias_2016.json) ----------------------
+
+COMMITTED = os.path.join(os.path.dirname(__file__), '..', '..', 'data', 'obs_tables', 'raob_tbias_2016.json')
+
+
+def test_committed_table_is_strict_json_and_loads():
+    def reject(constant):
+        raise ValueError(f'non-standard JSON constant {constant}')
+
+    with open(COMMITTED) as f:
+        json.load(f, parse_constant=reject)                                # NaN/Infinity would raise
+    tb = RaobTBias(COMMITTED)
+    assert list(tb.levels) == [1000, 925, 850, 700, 500, 400, 300, 250, 200, 150, 100, 70, 50, 30, 20, 10]
+    assert tb.band.shape == (7, 16, 3)
+    assert len(tb.station) == tb.meta['n_stations'] == 878
+    values = np.concatenate([row.ravel() for row in tb.station.values()] + [tb.band.ravel()])
+    values = values[np.isfinite(values)]
+    assert np.abs(values).max() < 8.                                       # the fit's |O - ERA5| < 8 K QC

@@ -220,6 +220,8 @@ station, position and time and the level's reported pressure.
 parquet archive and a 37-level ERA5 zarr (station values shrunk toward
 their band, K = 30 soundings); `eval` scores a table on another period.
 Fit on a period other than the one being cycled (e.g. 2016 for 2015).
+The 2016 table is committed as `data/obs_tables/raob_tbias_2016.json`;
+its provenance and out-of-sample check are in `data/obs_tables/README.md`.
 
 ## Other settings
 
