@@ -84,6 +84,8 @@ class RaobTBias:
         self.levels = _as_float(table['levels'])
         self.bands = _as_float(table['bands'])
         self.band = _as_float(table['band'])
+        if table.get('classes') != ['night', 'twilight', 'day']:
+            raise ValueError(f'{path}: classes must be ["night", "twilight", "day"] in that order')
         self.station = {str(k).strip(): _as_float(v) for k, v in table['station'].items()}
 
         n_level = len(self.levels)
