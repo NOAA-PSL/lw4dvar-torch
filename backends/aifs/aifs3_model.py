@@ -30,6 +30,12 @@ integrate_multiple_backends.md for the investigation):
 Everything else (decode_state, resolve_columns, pressure_levels, the
 AIFSState wrapper, advance()'s checkpointed step loop) is inherited from
 AIFSModel unchanged.
+
+`AIFS3ZarrModel` (below, `exp.aifs_ic_source: training_zarr`) is the same
+model with ERA5 read from the checkpoint's own training zarrs instead of
+GRIB: initial conditions, verification and the time-varying forcings a
+checkpoint like the 37-level T1 model loads every step (cvh, cvl, lai_hv,
+lai_lv, slt, fsr). See training_zarr.py.
 """
 
 import datetime
@@ -51,7 +57,10 @@ class AIFS3Model(AIFSModel):
 
     def __init__(self, checkpoint_path: str, config_path: str, device: str = "cuda",
                  autocast_dtype: Optional[Union[str, torch.dtype]] = None,
-                 compile_wrapper: bool = False):
+                 compile_wrapper: bool = False, attention: Optional[str] = None):
+        """Same arguments as AIFSModel, including `attention` (None, or
+        'block_sliding_window' / 'flex_sliding_window': swap in the
+        flash-attn-free sliding-window attention of aifs_attention.py)."""
         if compile_wrapper:
             raise NotImplementedError("compile_wrapper is not implemented for AIFS3Model")
         if device == "cuda":
@@ -60,7 +69,16 @@ class AIFS3Model(AIFSModel):
             torch.backends.cudnn.allow_tf32 = True
 
         config = RunConfiguration.load(config_path, [f"device={device}", f"checkpoint={checkpoint_path}"])
+        impls = {"block_sliding_window": "block", "flex_sliding_window": "flex"}
+        if attention is not None and attention not in impls:
+            raise ValueError(f"attention={attention!r}: expected None or one of {sorted(impls)}")
+        if attention is not None:
+            import aifs_attention
+            aifs_attention.install_flash_attn_stub()
         self.runner = create_runner(config)
+        if attention is not None:
+            n_swapped = aifs_attention.use_sliding_window_attention(self.runner.model, impls[attention])
+            print(f"attention: {attention} in {n_swapped} attention layers")
         if len(self.runner.dataset_names) != 1:
             raise NotImplementedError(
                 f"AIFS3Model supports single-dataset checkpoints only, got {self.runner.dataset_names}"
@@ -174,3 +192,48 @@ class AIFS3Model(AIFSModel):
             missing = [mapping[i] for i in range(len(check)) if not check[i]]
             raise ValueError(f"Missing variables in input tensor after step: {sorted(missing)}")
         return new_state
+
+
+class AIFS3ZarrModel(AIFS3Model):
+    """AIFS3Model reading ERA5 from the checkpoint's own training zarrs
+    (training_zarr.py) rather than GRIB, for checkpoints whose inputs are not
+    all on the GRIB path -- e.g. the 37-level T1 model, which also loads six
+    time-varying land/vegetation forcings every step.
+
+    - `ic_reader` replaces aifs3_ic for initial conditions and verification
+      (the driver uses it when present).
+    - The handler's coupled (loaded) dynamic-forcing provider, which would
+      read from the anemoi input source (`input: empty` here), is replaced
+      by one reading the same variables from the zarrs, so the inherited
+      step loop is unchanged.
+
+    `zarr_paths`: optional {zarr base name: path} for zarrs that have moved
+    since training; by default the paths recorded in the checkpoint are used.
+    """
+
+    def __init__(self, checkpoint_path: str, config_path: str, device: str = "cuda",
+                 autocast_dtype: Optional[Union[str, torch.dtype]] = None,
+                 compile_wrapper: bool = False, attention: Optional[str] = None,
+                 zarr_paths: Optional[dict] = None):
+        super().__init__(checkpoint_path, config_path, device=device, autocast_dtype=autocast_dtype,
+                         compile_wrapper=compile_wrapper, attention=attention)
+        from anemoi.inference.forcings import CoupledForcings
+        from anemoi.utils.checkpoints import load_metadata
+
+        import training_zarr
+
+        md = self.handler.metadata
+        spec = training_zarr.join_spec(load_metadata(checkpoint_path)["config"], self._dataset)
+        self.training_zarr = training_zarr.TrainingZarr(spec, zarr_paths)
+        if not (np.allclose(self.training_zarr.latitudes, self.lats)
+                and np.allclose(self.training_zarr.longitudes, self.lons)):
+            raise ValueError("the training zarrs' grid differs from the checkpoint's")
+
+        computed = set(md.select_variables_and_masks(include=["computed"])[0])
+        inputs = [name for name in self.var_to_idx if name not in computed]
+        self.ic_reader = training_zarr.TrainingZarrIC(self.training_zarr, inputs, md.lagged)
+        self.handler.dynamic_forcings_providers = [
+            training_zarr.ZarrForcings(self.training_zarr, p.variables, p.mask)
+            if type(p) is CoupledForcings else p
+            for p in self.handler.dynamic_forcings_providers
+        ]

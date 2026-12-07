@@ -5,6 +5,7 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.7.1+cpu
 numpy==2.5.3
+zarr==2.18.7   # backends/aifs/training_zarr.py (tests/unit/test_training_zarr.py); same version as the aifs3 env
 scipy==1.18.1
 xarray==2026.7.0
 netCDF4==1.7.4

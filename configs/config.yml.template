@@ -622,6 +622,19 @@ exp:
   # flash-attn on H100, ~6x faster than 'block_sliding_window' on MI300X,
   # and light enough on memory for checkpoint_stride: 0.
   #aifs_attention: 'block_sliding_window'
+  # aifs_ic_source: AIFS, aifs3 env only. 'grib' (default) reads initial
+  # conditions and verification from the ERA5 GRIB cache (aifs3_ic.py).
+  # 'training_zarr' reads them, and any time-varying forcings the checkpoint
+  # loads every step (e.g. the 37-level T1 model's cvh/cvl/lai_hv/lai_lv/slt/
+  # fsr), from the zarrs the checkpoint was trained on, as recorded in its
+  # metadata (backends/aifs/training_zarr.py; aifs3_model.AIFS3ZarrModel):
+  # no GRIB, no network, exactly the fields training saw. ic_cache is unused.
+  #aifs_ic_source: training_zarr
+  # aifs_zarr_paths: with aifs_ic_source: training_zarr, remap zarrs that have
+  # moved since training, keyed by the zarr's base name. Default: the paths
+  # in the checkpoint.
+  #aifs_zarr_paths:
+  #  era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr: /new/path/era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr
 
   # grid_interp: how ps-obs are interpolated from the model grid.
   # AIFS (default 'bilinear' since 2026-10-08): 'bilinear' is closed-form

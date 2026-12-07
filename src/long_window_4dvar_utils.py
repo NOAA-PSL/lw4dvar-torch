@@ -503,6 +503,13 @@ def load_config(config_path='config.yml'):
             f"exp.model_backend must be 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', or 'graphcast', got {backend!r} -- "
             "this key is required (see configs/config.yml.template)"
         )
+    ic_source = exp.get('aifs_ic_source', 'grib')
+    if ic_source not in ('grib', 'training_zarr'):
+        raise ValueError(f"exp.aifs_ic_source must be 'grib' or 'training_zarr', got {ic_source!r}")
+    if backend != 'aifs' and ('aifs_ic_source' in exp or 'aifs_zarr_paths' in exp):
+        raise ValueError("exp.aifs_ic_source / exp.aifs_zarr_paths apply to model_backend: aifs only")
+    if 'aifs_zarr_paths' in exp and ic_source != 'training_zarr':
+        raise ValueError("exp.aifs_zarr_paths is only read with exp.aifs_ic_source: training_zarr")
     # reset_skt_ocean: AIFS and Aurora both have 'skt'/'lsm' packed-state
     # columns (Aurora's 'lsm' added specifically to support this -- see
     # aurora_model.py), so reset_skt_over_ocean works unmodified for either.
@@ -865,6 +872,18 @@ def _dry_mass_fixer_hpa(exp):
     return pdry
 
 
+def _aifs_ic_reader(model):
+    """The AIFS IC/verification reader: the model's own `ic_reader`
+    (AIFS3ZarrModel: the training zarrs), else the module it names in
+    `ic_module` (aifs3_ic for AIFS3Model), else aifs_ic. All three provide
+    build_input_state(runner, date, cache_dir, lagged) and
+    read_single_date_fields(runner, date, cache_dir)."""
+    reader = getattr(model, 'ic_reader', None)
+    if reader is not None:
+        return reader
+    return importlib.import_module(getattr(model, 'ic_module', 'aifs_ic'))
+
+
 def get_model(exp):
     backend = exp['model_backend']
     if backend == 'aifs':
@@ -874,9 +893,17 @@ def get_model(exp):
         # envs keep AIFSModel. Chosen by the installed API, since each
         # checkpoint only loads in its own env anyway.
         import importlib.util
+        kwargs = {}
         if importlib.util.find_spec('anemoi.inference.tensors') is not None:
             import aifs3_model as aifs_model
             model_class = aifs_model.AIFS3Model
+            if exp.get('aifs_ic_source', 'grib') == 'training_zarr':
+                # ICs, verification and loaded forcings from the checkpoint's
+                # own training zarrs (backends/aifs/training_zarr.py)
+                model_class = aifs_model.AIFS3ZarrModel
+                kwargs['zarr_paths'] = exp.get('aifs_zarr_paths')
+        elif exp.get('aifs_ic_source', 'grib') != 'grib':
+            raise ValueError("exp.aifs_ic_source: training_zarr needs the aifs3 env (anemoi-inference >= 0.12)")
         else:
             import aifs_model
             model_class = aifs_model.AIFSModel
@@ -887,6 +914,7 @@ def get_model(exp):
             autocast_dtype=_autocast_torch_dtype(exp, 'aifs'),
             compile_wrapper=exp.get('compile_wrapper', False),
             attention=exp.get('aifs_attention'),
+            **kwargs,
         )
         model.set_dry_mass_fixer(_dry_mass_fixer_hpa(exp))
         return model
@@ -1061,7 +1089,7 @@ def get_input(exp, model, logger):
         back_dt = _to_utc_datetime(back_date, backend)
         if backend == 'aifs':
             _ensure_backend_on_path('aifs')
-            aifs_ic = importlib.import_module(getattr(model, 'ic_module', 'aifs_ic'))  # aifs3_ic for AIFS3Model
+            aifs_ic = _aifs_ic_reader(model)
             input_state = aifs_ic.build_input_state(model.runner, back_dt, cache_dir, lagged=True)
         elif backend == 'fcn3':
             _ensure_backend_on_path('fcn3')
@@ -1126,7 +1154,7 @@ def get_verif(exp, model, logger, date_override=None):
     verif_ic = {}
     if backend == 'aifs':
         _ensure_backend_on_path('aifs')
-        aifs_ic = importlib.import_module(getattr(model, 'ic_module', 'aifs_ic'))  # aifs3_ic for AIFS3Model
+        aifs_ic = _aifs_ic_reader(model)
         raw_fields = aifs_ic.read_single_date_fields(model.runner, date_dt, cache_dir)
         # Single-date snapshot: pack directly rather than through
         # model.prepare_initial_state() (which expects a full
