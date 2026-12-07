@@ -214,7 +214,8 @@ def evaluate(rows, table_path):
         row = tb.station.get(s)
         v = row[lv, c] if row is not None else np.nan
         if not np.isfinite(v):
-            v = tb.band[band_of(la), lv, c]
+            band = int(np.clip(np.searchsorted(tb.bands, la, side='right') - 1, 0, len(tb.bands) - 2))
+            v = tb.band[band, lv, c]
         corr[i] = v if np.isfinite(v) else 0.
     adj = raw - corr
     sid = np.array([r[0] for r in rows])
