@@ -508,6 +508,8 @@ def load_config(config_path='config.yml'):
         raise ValueError(f"exp.aifs_ic_source must be 'grib' or 'training_zarr', got {ic_source!r}")
     if backend != 'aifs' and ('aifs_ic_source' in exp or 'aifs_zarr_paths' in exp):
         raise ValueError("exp.aifs_ic_source / exp.aifs_zarr_paths apply to model_backend: aifs only")
+    if (exp.get('reset_all_vars') or exp.get('reset_ocean_vars')) and backend not in ('aifs', 'aurora'):
+        raise ValueError("exp.reset_all_vars / exp.reset_ocean_vars are supported for model_backend aifs and aurora only")
     if exp.get('reset_ocean_vars') and not exp.get('reset_skt_ocean', False):
         raise ValueError("exp.reset_ocean_vars extends reset_skt_ocean: set reset_skt_ocean: True as well")
     if 'aifs_zarr_paths' in exp and ic_source != 'training_zarr':
@@ -1318,6 +1320,21 @@ def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5, extra_
             raise ValueError(f"reset_ocean_vars: {var!r} must be a single-level model field present in the ERA5 verification")
         values = verif_ic[var].to(device=state.device, dtype=state.dtype)
         state[0, :, :, cols[0]] = torch.where(ocean_mask, values, state[0, :, :, cols[0]])
+    return model.wrap_state(state, model_state.date)
+
+
+def reset_vars_from_era5(model, model_state, verif_ic, variables):
+    """Overwrite the listed single-level fields (`exp.reset_all_vars`, e.g.
+    `[sd]`, snow depth) with ERA5 from `verif_ic` at every grid point and
+    both lagged time levels -- for slow land fields a checkpoint carries as
+    prognostics, which otherwise drift from cycle to cycle. Off by default.
+    A listed field the model or `verif_ic` lacks is an error."""
+    state = model_state.state.clone()
+    for var in variables:
+        cols = model.resolve_columns(var)
+        if len(cols) != 1 or var not in verif_ic:
+            raise ValueError(f"reset_all_vars: {var!r} must be a single-level model field present in the ERA5 verification")
+        state[0, :, :, cols[0]] = verif_ic[var].to(device=state.device, dtype=state.dtype)
     return model.wrap_state(state, model_state.date)
 
 

@@ -219,6 +219,9 @@ for k in range(exp_config['n_init']):
                 model, input_encoded, verif_ic, lsm_threshold=exp_config.get('skt_ocean_lsm_threshold', 0.5),
                 extra_vars=exp_config.get('reset_ocean_vars', ()),
             )
+        if is_new_analysis_time and exp_config.get('reset_all_vars'):
+            logger.info(f"resetting {exp_config['reset_all_vars']} everywhere from ERA5 (reset_all_vars)...")
+            input_encoded = utils.reset_vars_from_era5(model, input_encoded, verif_ic, exp_config['reset_all_vars'])
         # get real ps observations
         logger.info('reading observations...')
         psobs_traj = utils.get_psobs(exp_config, model, logger, grid_interp)

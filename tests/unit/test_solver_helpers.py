@@ -552,3 +552,10 @@ def test_reset_skt_over_ocean_with_extra_vars():
     assert state[0, 0, 0, 0] == 280.                                           # input not modified in place
     with pytest.raises(ValueError, match='reset_ocean_vars'):
         utils.reset_skt_over_ocean(model, SimpleNamespace(state=state, date='d'), verif, extra_vars=['sd'])
+
+    # reset_all_vars: every point, land included; other fields untouched
+    out = utils.reset_vars_from_era5(model, SimpleNamespace(state=state, date='d'), verif, ['siconc']).state
+    assert out[0, :, :, 2].flatten().tolist() == pytest.approx([0.9] * 8)
+    assert torch.equal(out[0, :, :, [0, 1, 3]], state[0, :, :, [0, 1, 3]])
+    with pytest.raises(ValueError, match='reset_all_vars'):
+        utils.reset_vars_from_era5(model, SimpleNamespace(state=state, date='d'), verif, ['sd'])
