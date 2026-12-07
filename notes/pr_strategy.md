@@ -47,6 +47,11 @@ Draft, 2026-12-06. Replaces the 2026-11-01 draft (in git history).
    `data/obs_tables/`, each with its provenance in `data/obs_tables/README.md`, stored as strict JSON (`null`, not
    `NaN`). The first one, `raob_tbias_2016.json` (320 kB), is in PR 1 (#34). The decoder bundles are still open.
 
+5. **PR 2 design** (2026-12-07, decision (b)): T1 runs as a subclass of main's `AIFS3Model` in the `aifs3` env, not as a
+   separate `aifs37` backend. PR 2 also carries the resets T1 needs for cycling: sea ice with skt, and snow (off by default).
+6. **Weak constraint and hand-off land together** (2026-12-07): the golden run only ever uses both, so main supports only
+   that combination, tested by one cycling test. Old PRs 3 and 4 become one PR.
+
 ## Decisions still needed
 
 - **(a) Ps defaults.** Main's ps time tolerance is 0.5 h; ours is dt_obs/2 = 3 h, which keeps about 6× more obs.
@@ -75,10 +80,10 @@ Every PR:
 | # | PR | Contents | Size | Gate | Depends on |
 |---|---|---|---|---|---|
 | 1 | Raob T bias option | `raob_tbias.py` (station × level × solar-class table, ln p interpolation); hook in `src/raobs_parquet.py` and `get_raobs`; config key `t_bias_table`; `tools/raob_tbias/fit_raob_tbias.py` | ~300 | known table on a hand-made archive → exact corrected T; off → identical to main; solar-class edges | — |
-| 2 | 37-level AIFS backend | `backends/aifs/aifs37_model.py`, `aifs_inference_aifs37.yaml`, `exp.aifs37`, `model_weights`; ICs/truth from the training zarr | ~350 | CPU: config loads, packing round-trip on a fake zarr; GPU (layer 5): zero increment inert, one window J falls | decision (b) |
-| 3 | Weak constraint | `exp.weak_constraint` (jumps every N h, `learn_rate_factor`, `weight_decay`), `advance_with_jumps`, `_wc_*` helpers, `save_window_end_state` | ~450 | toy model: zero jumps == strong constraint; FD of the full WC cost gradient; planted bug: jump applied one step late | — |
-| 4 | Cycling hand-off | `warm_start`, `warm_handoff` (carry and shift jump controls between cycles), `load_handoff_wc_state`, restart; `reset_skt_ocean` + `reset_ocean_vars`; `tools/cycling/` (chain_job, chain_next) | ~350 | toy: two cycles with restart == two cycles without; shifted controls land on the right steps; reset touches only ocean points | 3 |
-| 5 | Hydrostatic hand-off | `hydrostatic_rebuild.py`, `exp.z_rebuild`, `exp.hydrostatic_z`, `fit_zrebuild_correction.py` | ~300 | isothermal column: exact z; rebuild of a hydrostatic state == identity; `sp_from_z` inverts logpinterp; below-ground levels untouched | 4 |
+| 2 | 37-level AIFS (T1) on main's `aifs3` | `AIFS3ZarrModel` (subclass of main's `AIFS3Model`): ICs, truth and loaded forcings from the checkpoint's own training zarrs (`training_zarr.py`, `exp.aifs_ic_source: training_zarr`); `aifs_attention` fix for `AIFS3Model`; `reset_ocean_vars: [siconc]` with `reset_skt_ocean`; `reset_all_vars` (snow, off by default); `config_test_aifs37.yml` | ~590 | reader on tiny zarrs; reader == anemoi-datasets on T1's join (done, exact); GPU: same forecast/gradient as feature AIFS37Model, one window J falls | decision (b): subclass (2026-12-07) |
+| 3 | Weak-constraint cycling (old PRs 3 + 4) | `exp.weak_constraint` (`every_hours`, `learn_rate_factor`, `weight_decay`); jumps always carried and shifted cycle to cycle, the +dt_init jump in the next IC (no `warm_start`/`warm_handoff` flags, no non-hand-off step placement); jump state across restarts. Not ported: `prior_dir`, `node_scale`, `control_prior`, `wc_prior_state` | ~650 | one toy cycling test of the combination (carry, shift, hand-off, restart == no restart) with a golden output; FD of the full WC cost gradient with a planted bug (jump one step late); zero jumps == strong constraint | — |
+| 4 | (merged into 3) | `reset_skt_ocean` + `reset_ocean_vars` moved to PR 2; `tools/cycling/` (chain_job, chain_next) is Ursa job plumbing: separate PR or off main | — | — | — |
+| 5 | Hydrostatic hand-off | `hydrostatic_rebuild.py`, `exp.z_rebuild`, `exp.hydrostatic_z`, `fit_zrebuild_correction.py` | ~300 | isothermal column: exact z; rebuild of a hydrostatic state == identity; `sp_from_z` inverts logpinterp; below-ground levels untouched | 3 |
 | 6 | MW operator | `obs_atms_operator.py` (two-head bundle loader, any channel count), `export_mw_bundle.py`, `build_mw_obs.py`, `MW_SENSORS` config schema, the `get_mwobs` reader | ~450 | synthetic bundle (seeded, built at test time): forward == reference; Taylor and adjoint dot-product of H; planted bug | — |
 | 7 | MW in the cost | scenes, background check, per-obs emissivity control, Huber, `detach_q_above_hpa` / `detach_q_channels`, `window_state_scenes`, `monitor_only`; MW diagnostics saver | ~500 | toy model with a synthetic MW sensor: FD of J; single-ob analysis moves toward the ob; monitor_only leaves J unchanged | 6 (rebase after 3) |
 | 8 | MW errors and bias | `scene_cloud` error model, `extra_bc`, `scene_bc.py`, correlated R (`corr_r`, `corr_cond_max`, `corr_r_masked`) | ~450 | whitened cost == rᵀC⁻¹r exactly; masked == full when all channels are used; conditioning bound | 7 |
@@ -86,7 +91,7 @@ Every PR:
 | 10 | Verification | `diagnostics/forecast_skill.py` (ERA5, raob, conv and aircraft O-F, below-ground masks, `npz:` external source), `convobs_parquet.py`, `sfcobs_parquet.py`, `gsi_convinfo.py` | ~900, split 10a readers / 10b scoring | pooled-rms and below-ground mask unit tests on synthetic data; readers on hand-made parquet | — |
 | 11 | Candidate config | `configs/candidate.yml` (H2iRZ on main: main raobs + T bias, pinned ps settings), the data tables (decision c), `CAPABILITIES.md` | ~150 + tables | candidate parses; its smoke passes on the toy backend with synthetic obs | 1–9 |
 
-**Order.** The hydrostatic hand-off (PR 5) comes straight after cycling (PR 4), because it is what makes cycled runs
+**Order.** The hydrostatic hand-off (PR 5) comes straight after cycling (PR 3, which now includes the hand-off), because it is what makes cycled runs
 behave: without it, z and sp drift (H2iR: sp error reaching 12 hPa north of 65°N; H2iRZ holds about 0.6 hPa).
 After PRs 1–5, main can run well-behaved cycling with ps and radiosondes. The MW stack (6–9) then adds radiances to
 a system that already cycles.
@@ -94,7 +99,7 @@ a system that already cycles.
 **Parallel tracks.** PRs 1, 2, 3, 6 and 10 are independent and can be open at once. The core of PR 5
 (`hydrostatic_rebuild.py` and its tests) is pure numpy and can be opened alongside 3; its hook into the hand-off
 rebases on 4. The solver PRs touch the same cost function and `compute_optimal`, so they merge in order
-3 → 4 → 5 → 7 → 8, each rebased on the last.
+3 → 5 → 7 → 8, each rebased on the last (old PR 4 is folded into 3).
 
 Suggested first week: 1 (small, sets the pattern), 3, 5 (core), and 6.
 
