@@ -39,7 +39,13 @@ def join_spec(config: dict, dataset_name: str = "data") -> list:
         dataset = training["datasets"][dataset_name]["dataset_config"]["dataset"]
     else:
         dataset = training["dataset"]
-    members = dataset["join"] if isinstance(dataset, dict) and "join" in dataset else [dataset]
+    if isinstance(dataset, dict) and "join" in dataset:
+        unknown = set(dataset) - {"join", "start", "end"}
+        if unknown:
+            raise NotImplementedError(f"training dataset join options {sorted(unknown)} are not supported")
+        members = dataset["join"]
+    else:
+        members = [dataset]
     spec = []
     for member in members:
         if isinstance(member, str):
