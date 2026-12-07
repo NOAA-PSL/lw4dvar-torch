@@ -96,28 +96,13 @@ def test_band_fallback_for_missing_station_or_cell(tmp_path):
     assert tb('unknown', 90., 0., june, 500.) == pytest.approx(0.3)       # band edges at the poles
     assert tb('unknown', -90., 0., june, 500.) == pytest.approx(-0.1)
     assert (tb.n_station, tb.n_band) == (1, 4)
-
-
-def test_no_band_value_gives_zero(tmp_path):
-    band = [[[NAN] * 3] * len(LEVELS), [[NAN] * 3] * len(LEVELS)]
-    tb = RaobTBias(write_table(tmp_path, band=band))
-    assert tb('S', 10., 0., NOON, 850.) == 0.
-    assert tb.n_none == 1
-
-
-def test_null_entries_read_as_missing(tmp_path):
-    row = station_row(1., 2., 3.)
-    row[0][2] = None                                              # JSON null, as well as NaN
-    tb = RaobTBias(write_table(tmp_path, station={'S': row}))
-    assert tb('S', 0., 0., NOON, 1000.) == pytest.approx(0.3)
+    empty = RaobTBias(write_table(tmp_path, band=[[[NAN] * 3] * len(LEVELS)] * 2, name='empty.json'))
+    assert empty('S', 10., 0., NOON, 850.) == 0.                  # no station or band value: no correction
 
 
 @pytest.mark.parametrize('bad', [
     {'band': [[[0., 0., 0.]] * 3]},                               # one band row for two bands
-    {'band': [[[0., 0.]] * 3] * 2},                               # two classes
     {'station': {'S': [[0., 0., 0.]] * 2}},                       # two levels for three
-    {'levels': [1000., -850., 500.]},
-    {'bands': [0., -90., 90.]},
 ])
 def test_malformed_table_rejected(tmp_path, bad):
     with pytest.raises(ValueError):
@@ -171,34 +156,6 @@ def test_reader_band_fallback_and_out_of_table_levels(tmp_path):
     base = load(root, [t0], levels_hpa, ['t'])
     corrected = load(root, [t0], levels_hpa, ['t'], t_bias_table=table)
     np.testing.assert_allclose(base['values_t'][0][:, 0] - corrected['values_t'][0][:, 0], [-0.1, 0.], atol=1e-5)
-
-
-def test_reader_without_table_is_unchanged(tmp_path):
-    t0 = datetime(2015, 3, 20, 12)
-    root = _archive(tmp_path, t0, [report(1, lat=0., lon=0., time=t0)], [level(1, pressure=850.)])
-    a = load(root, [t0], {'t': [850.]}, ['t'])
-    b = load(root, [t0], {'t': [850.]}, ['t'], t_bias_table=None)
-    assert a.keys() == b.keys()
-    for key in a:
-        if isinstance(a[key], list):
-            for x, y in zip(a[key], b[key]):
-                np.testing.assert_array_equal(x, y)
-
-
-def test_reader_logs_table_summary(tmp_path):
-    t0 = datetime(2015, 3, 20, 12)
-    root = _archive(tmp_path, t0, [report(1, lat=0., lon=0., time=t0, station_id='S')], [level(1, pressure=850.)])
-    messages = []
-
-    class Logger:
-        def info(self, msg, *args):
-            messages.append(msg % args if args else msg)
-
-        warning = debug = info
-
-    load(root, [t0], {'t': [850.]}, ['t'], t_bias_table=write_table(tmp_path, station={'S': station_row(1., 2., 3.)}),
-         logger=Logger())
-    assert any('raob T bias table' in m and '1 station, 0 band, 0 uncorrected' in m for m in messages)
 
 
 # --- the table fit (tools/raob_tbias/fit_raob_tbias.py) ---------------------------

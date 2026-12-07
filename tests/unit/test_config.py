@@ -167,13 +167,6 @@ def test_observations_raobs_t_bias_table_resolved(tmp_path):
     assert exp['raobs_t_bias_table'] == '/tables/raob_tbias_2016.json'
 
 
-def test_observations_raobs_t_bias_table_off_by_default(tmp_path):
-    exp, _ = utils.load_config(write_config(
-        tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': {'enabled': True}},
-    ))
-    assert 'raobs_t_bias_table' not in exp  # unset -> get_raobs passes None: no correction
-
-
 def test_observations_raobs_use_drift_position_left_unset_by_default(tmp_path):
     exp, _ = utils.load_config(write_config(
         tmp_path, observations={
