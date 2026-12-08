@@ -467,6 +467,7 @@ _AIRCRAFT_CONFIG_KEYS = {
     'vertical_interpolation': 'aircraft_vertical_interpolation',
     'pressure_match_tolerance_hpa': 'aircraft_pressure_match_tolerance_hpa',
     'obs_density_box_deg': 'aircraft_obs_density_box_deg',
+    'bias_correction': 'aircraft_bias_correction',
 }
 
 
@@ -673,6 +674,12 @@ def _validate_aircraft_config(exp, backend):
     exp['aircraft_pressure_match_tolerance_hpa'] = float(tolerance)
     exp['aircraft_obs_density_box_deg'] = _check_obs_density_box_deg(
         exp.get('aircraft_obs_density_box_deg'), 'observations.aircraft.obs_density_box_deg')
+    import aircraft_bias
+    bias_correction = aircraft_bias.validate_config(exp.get('aircraft_bias_correction'))
+    if bias_correction['enabled'] and 'temperature' not in exp['aircraft_variables']:
+        raise ValueError("observations.aircraft.bias_correction.enabled needs 'temperature' in "
+                         "observations.aircraft.variables (only temperature is bias-corrected)")
+    exp['aircraft_bias_correction'] = bias_correction
 
 
 def load_config(config_path='config.yml'):
@@ -962,7 +969,29 @@ def load_config(config_path='config.yml'):
                         f"observations.raobs.physical_bounds[{k!r}] must be finite with min < max, got {bounds!r}")
     if exp.get('aircraft_enabled', False):
         _validate_aircraft_config(exp, backend)
+        _resolve_aircraft_bias_hessian_factor(exp, windows)
     return exp, windows
+
+
+def _resolve_aircraft_bias_hessian_factor(exp, windows):
+    """VarBC's `hessian_factor` (src/aircraft_bias.py): unset -> the overlap
+    correction 1 / (windows each ob is in), from every window's length
+    (n_verif * dt_verif) and dt_init; a configured number is kept as is
+    (1 = plain UFO). Stores the value and where it came from."""
+    bc = exp.get('aircraft_bias_correction')
+    if not bc or not bc['enabled']:
+        return
+    if bc['hessian_factor'] is not None:
+        bc['hessian_factor_source'] = 'configured'
+        return
+    import aircraft_bias
+    hours = [float(w['n_verif']) * float(w['dt_verif']) for w in windows.values()]
+    cycling = bool(exp.get('cycle', False)) and int(exp.get('n_init', 1)) > 1
+    dt_init = exp.get('dt_init')
+    bc['hessian_factor'] = aircraft_bias.overlap_hessian_factor(hours, dt_init, cycling)
+    window_text = '+'.join(f'{h:g}' for h in hours)
+    bc['hessian_factor_source'] = (f'overlap: {dt_init:g} h cycle / {window_text} h window' if cycling
+                                   else f'overlap: no cycling, {len(hours)} window(s)')
 
 
 def get_window(exp, window, windows):
@@ -1266,6 +1295,9 @@ def get_input(exp, model, logger):
         # anemoi Runner input-tensor cache; FCN3's stochastic-noise state)
         # is not part of the pickle -- rebuild it.
         input_encoded = model.prime_from_state(input_encoded)
+        # the restarted cycle's aircraft VarBC coefficients (read by
+        # get_aircraft only when observations.aircraft.bias_correction is on)
+        exp['aircraft_bias_restart_file'] = exp['rpath'] + date + '_aircraft_bias_' + exp['ic_suffix'] + '.json'
         exp['restart_window'] = False
     else:
         back_date = add_hours(date, -exp['nhrs_back'])
@@ -2156,7 +2188,60 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
     wind_direction_check = exp.get('aircraft_wind_direction_check', AIRCRAFT_WIND_DIRECTION_CHECK)
     if wind_direction_check is not None and 'u' in bases and 'v' in bases:
         traj['wind_direction_check'] = {**AIRCRAFT_WIND_DIRECTION_CHECK, **wind_direction_check}
+
+    bias_cfg = exp.get('aircraft_bias_correction') or {}
+    if bias_cfg.get('enabled') and 't' in bases:
+        _setup_aircraft_bias(exp, traj, bias_cfg, padded('bias_tail', object, ''),
+                             padded('altitude_rate', np.float64, np.nan), logger)
     return traj
+
+
+def _setup_aircraft_bias(exp, traj, bias_cfg, tail, rate, logger):
+    """Install the VarBC tables (`traj['bias_t']`) for this window and apply
+    GDASApp's altitude-rate error inflation to `error_t` (src/aircraft_
+    bias.py, JEDI UFO VarBC). The coefficient state is carried in
+    `exp['_aircraft_bias_state']`, started on the first window from the
+    restart file / init_file / zeros.
+
+    The tables in `traj['bias_t']` are in the optimizer's scaled units
+    (coefficients x rate_scale^k, predictors / rate_scale^k, variances x
+    rate_scale^2k; the bias and J_beta are unchanged); `window` keeps UFO's
+    raw units for the state file."""
+    import aircraft_bias
+    if '_aircraft_bias_state' not in exp:
+        exp['_aircraft_bias_state'] = aircraft_bias.initial_state(
+            bias_cfg, exp.get('aircraft_bias_restart_file'), logger)
+    device = traj['values_t'].device
+    dtype = traj['values_t'].dtype
+    usable_t = traj['mask_t'].detach().cpu().numpy()
+    window = aircraft_bias.build_window(exp['_aircraft_bias_state'], bias_cfg, tail, rate, usable_t,
+                                        traj['error_t'].detach().cpu().numpy())
+    traj['error_t'] = traj['error_t'] * torch.as_tensor(window['error_factor'], dtype=traj['error_t'].dtype,
+                                                        device=device)
+    scales = aircraft_bias.rate_scales(bias_cfg)
+    beta_prior = torch.as_tensor(window['beta_prior'] * scales, dtype=dtype, device=device)
+    traj['bias_t'] = {
+        'tail_idx': torch.as_tensor(window['tail_idx'], device=device),
+        'predictors': torch.as_tensor(window['predictors'] / scales, dtype=dtype, device=device),
+        'beta': beta_prior,
+        'beta_prior': beta_prior,
+        'prior_variance': torch.as_tensor(window['prior_variance'] * scales ** 2, dtype=dtype, device=device),
+        'scales': scales,
+        'update': torch.as_tensor(window['update'], device=device),
+        'window': window,
+    }
+    traj['meta']['altitude_rate'] = rate.astype(np.float32)
+    traj['meta']['bias_tail'] = tail
+    if logger is not None:
+        n_corrected = int(((window['tail_idx'] >= 0) & usable_t).sum())
+        n_inflated = int(((window['error_factor'] > 1) & usable_t).sum())
+        logger.info(f"aircraft bias correction: {len(window['tails'])} tails in window, "
+                    f"{int(window['update'].sum())} to update (> {bias_cfg['minimal_required_obs_number']} t obs), "
+                    f"{n_corrected} of {int(usable_t.sum())} usable t obs on a tail, "
+                    f"{n_inflated} with error x{bias_cfg['rate_error_factor']:g} "
+                    f"(rate >= {bias_cfg['rate_error_threshold_ms']:g} m/s), hessian_factor "
+                    f"{bias_cfg['hessian_factor'] if bias_cfg['hessian_factor'] is not None else 1.0:.4g} "
+                    f"({bias_cfg.get('hessian_factor_source', 'unresolved: 1')})")
 
 
 # ---------------------------------------------------------------------------
@@ -2511,6 +2596,26 @@ def _wind_direction_difference_deg(u_obs, v_obs, u_model, v_model, minimum_uv):
     return torch.where(calm, torch.zeros_like(diff), diff)
 
 
+def _aircraft_t_bias(aircraft_traj, oind, dtype=None):
+    """VarBC temperature bias (capacity,) at slot `oind`: sum_k beta_k[tail]
+    * p_k, 0 where the point has no corrected tail (src/aircraft_bias.py).
+    None when bias correction is off. Differentiable in
+    `aircraft_traj['bias_t']['beta']`, which compute_optimal swaps for its
+    optimized coefficients."""
+    bc = aircraft_traj.get('bias_t')
+    if bc is None:
+        return None
+    idx = bc['tail_idx'][oind]
+    pred = bc['predictors'][oind]
+    beta = bc['beta']
+    if dtype is not None:
+        pred, beta = pred.to(dtype), beta.to(dtype)
+    if beta.shape[0] == 0:
+        return torch.zeros(idx.shape, dtype=pred.dtype, device=pred.device)
+    bias = (beta[idx.clamp(min=0)] * pred).sum(-1)
+    return torch.where(idx >= 0, bias, torch.zeros_like(bias))
+
+
 def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_traj, grid_interp, oind, frozen_qc=False):
     """Aircraft H(x) and QC for every configured variable at slot `oind`.
 
@@ -2536,6 +2641,10 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
     recomputing them. `used` always also requires a finite H(x) and a
     finite, positive error.
 
+    With bias correction on (`aircraft_traj['bias_t']`, src/aircraft_bias.py)
+    the temperature innovation is O - bias - H(x) (`_aircraft_t_bias`), and
+    the background check tests that corrected innovation, as GSI does.
+
     Returns `{base: (innovation, model_equivalent, effective_error, used)}`.
     """
     idx = aircraft_traj['interp_idx'][oind][None]   # (1, capacity, k)
@@ -2554,6 +2663,10 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
         used = aircraft_traj['mask_'+base][oind] & ~interpolation_failed
         safe_model_obspace = torch.where(interpolation_failed, torch.zeros_like(model_obspace), model_obspace)
         innovation = observation - safe_model_obspace
+        if base == 't':
+            bias = _aircraft_t_bias(aircraft_traj, oind, dtype=innovation.dtype)
+            if bias is not None:
+                innovation = innovation - bias
         effective_error = aircraft_traj['error_'+base][oind]
         if frozen_qc:
             used = used & aircraft_traj['bg_used'][base][oind]
@@ -2768,7 +2881,10 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     def _record_aircraft(j, decoded_j):
         results = _compute_aircraft_observation_diagnostics_at_time(model, decoded_j, aircraft_traj, grid_interp, j)
         for base, (innovation, model_equivalent, effective_error, used) in results.items():
-            for name, value in {'model_equivalent': model_equivalent, 'used': used}.items():
+            fields = {'model_equivalent': model_equivalent, 'used': used}
+            if base == 't' and aircraft_traj.get('bias_t') is not None:
+                fields['bias'] = _aircraft_t_bias(aircraft_traj, j, dtype=model_equivalent.dtype)
+            for name, value in fields.items():
                 aircraft_diagnostics[base].setdefault(name, []).append(value.detach().cpu().numpy())
 
     f_state = model_state
@@ -2836,7 +2952,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             base: {
                 name: (np.stack(fields[name], axis=0) if fields.get(name) else np.empty(
                     (0, capacity), dtype=(bool if name == 'used' else np.float32)))
-                for name in ('model_equivalent', 'used')
+                for name in ('model_equivalent', 'used') + (
+                    ('bias',) if base == 't' and aircraft_traj.get('bias_t') is not None else ())
             }
             for base, fields in aircraft_diagnostics.items()
         }
@@ -3548,7 +3665,26 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                     f"tendency penalty (per-level std normalized, area grid mean)")
         jcz_ref = (areaw / areaw.sum(), jcz_factor)
 
-    optimizer = torch.optim.AdamW([control], lr=lr, weight_decay=wd, betas=(beta1,beta2))
+    # Aircraft VarBC (observations.aircraft.bias_correction, src/aircraft_
+    # bias.py): the per-tail coefficients are a second parameter group with
+    # their own learning rate and no weight decay (J_beta below is their
+    # regularizer). Tails with too few obs (minimal_required_obs_number) are held at the prior
+    # (torch.where, so they get no gradient). The cosine schedule's eta_min
+    # is absolute and shared by both groups, so beta's rate decays toward
+    # the control's floor, not toward its own learn_rate * end_factor.
+    bias_t = aircraft_traj.get('bias_t') if aircraft_traj is not None else None
+    beta = None
+    if bias_t is not None:
+        bias_lr = float(exp['aircraft_bias_correction']['learn_rate'])
+        beta = bias_t['beta_prior'].clone().requires_grad_(True)
+        optimizer = torch.optim.AdamW(
+            [{'params': [control]}, {'params': [beta], 'lr': bias_lr, 'weight_decay': 0.0}],
+            lr=lr, weight_decay=wd, betas=(beta1, beta2))
+        bias_update = bias_t['update'][:, None]
+        logger.info(f"aircraft bias correction: {beta.shape[0]} tails, {int(bias_t['update'].sum())} updated, "
+                    f"learn_rate {bias_lr}, per-tail prior variance (UFO ObsBiasCovariance)")
+    else:
+        optimizer = torch.optim.AdamW([control], lr=lr, weight_decay=wd, betas=(beta1,beta2))
 
     # linear warmup/cosine decay
     # (parameters: warmup_steps, start_factor, end_factor)
@@ -3584,6 +3720,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     epoch_min = 1
     increment_best = None
     control_best = None
+    beta_best = None
 
     # '_loss_latent_' kept (not '_loss_') for continuity with existing
     # loss-history file naming.
@@ -3611,6 +3748,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # B works on grid-point samples; latent_from_grid is the identity
         # for grid latents (ACE2) and the model's SHT for spectral states.
         increment = control if jb_op is None else model.latent_from_grid(jb_op(control))
+        if beta is not None:
+            beta_eff = torch.where(bias_update, beta, bias_t['beta_prior'])
+            bias_t['beta'] = beta_eff
         loss, all_loss, all_loss_raobs, all_loss_aircraft = compute_loss_4dvar(
             model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp,
             print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, aircraft_traj)
@@ -3619,6 +3759,12 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
                 print(f"epoch {epoch}, Jb = {Jb.item()}, Jo+Jc = {loss.item()}, Jtot = {loss.item() + Jb.item()}")
             loss = loss + Jb
+        Jbeta = None
+        if beta is not None:
+            Jbeta = ((beta_eff - bias_t['beta_prior']) ** 2 / bias_t['prior_variance'] * bias_update).sum()
+            if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
+                print(f"epoch {epoch}, J_aircraft_bias = {Jbeta.item()}")
+            loss = loss + Jbeta
 
         if not torch.isfinite(loss):
             logger.warning(f'epoch={epoch}: non-finite loss ({loss.item()}), stopping optimization early')
@@ -3651,7 +3797,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # there is no known case where skip-and-continue actually helped.
         # Raising here makes that failure visible (nonzero exit, full
         # traceback) instead of silently masking a stalled optimization.
-        if not torch.isfinite(control.grad).all():
+        if not torch.isfinite(control.grad).all() or (beta is not None and not torch.isfinite(beta.grad).all()):
             raise RuntimeError(
                 f'epoch={epoch}: non-finite gradient in the control -- stopping. '
                 f'This indicates a real numerical instability (e.g. an overly '
@@ -3666,6 +3812,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             'all_loss': all_loss.tolist(),
             'all_loss_raobs': all_loss_raobs.tolist() if all_loss_raobs is not None else None,
             'all_loss_aircraft': all_loss_aircraft.tolist() if all_loss_aircraft is not None else None,
+            **({'J_aircraft_bias': float(Jbeta.item())} if Jbeta is not None else {}),
         })
         with open(json_file, 'w') as f:
             json.dump(history, f, indent=4)
@@ -3677,6 +3824,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             epoch_min = epoch
             increment_best = increment.detach().clone()
             control_best = control.detach().clone() if jb_op is not None else None
+            beta_best = beta_eff.detach().clone() if beta is not None else None
         else:
             lsave.append(lsave[-1])
 
@@ -3694,6 +3842,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     else:
         logger.warning('no epoch improved on the background -- returning an UNCORRECTED forecast advance')
         lsave = lsave or [float('nan')]
+
+    if bias_t is not None:
+        _finish_aircraft_bias(exp, bias_t, beta_best, max_epoch, logger)
 
     # Materialize the actual corrected physical state once, under no_grad
     # (training is done -- increment_best is already detached). This is the
@@ -3742,6 +3893,32 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                 )
 
     return analysis_state, lsave
+
+
+def _finish_aircraft_bias(exp, bias_t, beta_best, max_epoch, logger):
+    """After the minimization: the best epoch's VarBC coefficients become the
+    analysis coefficients (`bias_t['beta']`, read by the analysis
+    diagnostics), the carried state (`exp['_aircraft_bias_state']`) is
+    updated, and it is written as `<date>_aircraft_bias_<window>h<suffix>_
+    <n>it.json` -- the file a restarted run reads. No improving epoch: the
+    prior coefficients are kept and not counted as an update."""
+    import aircraft_bias
+    window = bias_t['window']
+    if beta_best is None:
+        bias_t['beta'] = bias_t['beta_prior']
+        state = exp['_aircraft_bias_state']
+    else:
+        bias_t['beta'] = beta_best
+        state = aircraft_bias.update_state(
+            exp['_aircraft_bias_state'], window, beta_best.detach().cpu().numpy() / bias_t['scales'], exp['date'])
+    exp['_aircraft_bias_state'] = state
+    bias_file = (exp['path_output'] + exp['date'] + '_aircraft_bias_' + exp['window_name'] + 'h'
+                 + exp['suffix'] + '_' + str(max_epoch) + 'it.json')
+    aircraft_bias.save_state(bias_file, state, exp['aircraft_bias_correction'], exp['date'])
+    logger.info('aircraft bias correction: ' + aircraft_bias.summarize(
+                    window, bias_t['beta'].detach().cpu().numpy() / bias_t['scales'],
+                    exp['aircraft_bias_correction']['predictors'])
+                + ' -- saved ' + bias_file)
 
 
 # ---------------------------------------------------------------------------
@@ -3811,6 +3988,8 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         for base in aircraft_traj['variables']:
             aircraft_analysis[base]['model_equivalent'] = _pad_leading(aircraft_analysis[base]['model_equivalent'], j_start, np.nan)
             aircraft_analysis[base]['used'] = _pad_leading(aircraft_analysis[base]['used'], j_start, False)
+            if 'bias' in aircraft_analysis[base]:
+                aircraft_analysis[base]['bias'] = _pad_leading(aircraft_analysis[base]['bias'], j_start, np.nan)
 
     available = background['available'].astype(bool)
     used = background['used'].astype(bool)
@@ -4026,7 +4205,10 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
     time offset from the slot time and the aircraft identifier; per
     variable: observation, H(x_b), H(x_a), O-B, O-A, observation error,
     availability, read-time QC flag and use in the background / analysis
-    loss."""
+    loss. With VarBC on, temperature also gets the bias with the prior
+    (`t_bias_background`) and analysis (`t_bias_analysis`) coefficients and
+    the bias-corrected O-B / O-A (`t_omb_bc`, `t_oma_bc`); `t_omb`/`t_oma`
+    stay uncorrected, and `t_error_std` includes VarBC's inflations."""
     from aircraft_parquet import QC_FLAG_MASKS as AIRCRAFT_QC_FLAG_MASKS, QC_FLAG_MEANINGS as AIRCRAFT_QC_FLAG_MEANINGS
     meta = aircraft_traj['meta']
     n_obs, capacity = aircraft_traj['lat'].shape
@@ -4103,7 +4285,34 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
             'flag_masks': AIRCRAFT_QC_FLAG_MASKS, 'flag_meanings': AIRCRAFT_QC_FLAG_MEANINGS,
         })
 
-    encoding = {name: {'zlib': True, 'complevel': 2} for name in ds.data_vars if ds[name].dtype != object and name != 'station_id'}
+    if 't' in aircraft_traj['variables'] and 'bias' in background['t']:
+        bias_cfg = exp['aircraft_bias_correction']
+        ds.attrs['bias_correction'] = ('per-tail (SID) VarBC of temperature as JEDI UFO, predictors '
+                                       + ', '.join(bias_cfg['predictors'])
+                                       + ' (altitude rate in m/s); see src/aircraft_bias.py')
+        available = meta['available_t']
+        observation = aircraft_traj['values_t'].detach().cpu().numpy().astype(np.float32)
+        bias_b = background['t']['bias'].astype(np.float32)
+        bias_a = analysis['t']['bias'].astype(np.float32)
+        for suffix, values, desc in (
+            ('bias_background', bias_b, 'VarBC bias with the prior coefficients'),
+            ('bias_analysis', bias_a, 'VarBC bias with the analysis coefficients'),
+            ('omb_bc', observation - bias_b - background['t']['model_equivalent'].astype(np.float32),
+             'bias-corrected observation minus background'),
+            ('oma_bc', observation - bias_a - analysis['t']['model_equivalent'].astype(np.float32),
+             'bias-corrected observation minus analysis'),
+        ):
+            ds['t_'+suffix] = (dims, np.where(available, values, np.nan))
+            ds['t_'+suffix].attrs.update({'long_name': _RAOBS_BASE_LONG_NAME['t']+' '+desc, 'units': 'K'})
+        ds['altitude_rate'] = (dims, np.where(valid, meta['altitude_rate'], np.nan).astype(np.float32))
+        ds['altitude_rate'].attrs.update({'long_name': 'aircraft climb (+) / descent (-) rate, NaN where none',
+                                          'units': 'm s-1'})
+        ds['bias_tail'] = (dims, np.where(valid, meta['bias_tail'], '').astype(str))
+        ds['bias_tail'].attrs.update({'long_name': "VarBC record key (UFO: the PREPBUFR station ID, SID); "
+                                                   "empty where not corrected"})
+
+    encoding = {name: {'zlib': True, 'complevel': 2} for name in ds.data_vars
+                if ds[name].dtype != object and name not in ('station_id', 'bias_tail')}
     ds.to_netcdf(ofile, encoding=encoding)
     logger.info('saved aircraft diagnostics: ' + ofile)
     return ofile

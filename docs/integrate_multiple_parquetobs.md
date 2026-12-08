@@ -337,19 +337,114 @@ assimilated. `quality_mark_max: {q: 9}` turns it on: against ERA5 at
 so it is noisier than that error assumes. As for raobs, ACE2 (total-water
 'q') must drop `specific_humidity`.
 
+**Humidity QM: the public `.nr` file differs from what GSI reads
+(resolved 2026-12-07).** "QM <= 3 only" is right for 2015 but not in
+general. A GSI test run's `diag_conv_q_ges.2022010600_ensmean.nc4`
+(EnKF-only GSI observer, 2022-01-06 00Z) has 7,884 ObsType 133 humidity
+obs, all used. Each one matches a level of this archive's `2022-01-06/00`
+cycle exactly (tail, pressure, q value), but by the archive's humidity
+QM, GSI "used" QM 13 obs:
+
+| QM in archive (`.nr`) | program / reason | levels | used by GSI |
+|---|---|---|---|
+| 3 | 15 / 822 | 3 | 3 |
+| 9 | 4 / 5 | 2,626 | 0 |
+| 13 | 13 / 815 | 7,881 | 7,881 |
+| 13 | 13 / 6, 7, 21, 23 | 181 | 1 |
+| 14 | 1 / -, 13 / 924 | 491 | 0 |
+| 15 | 1 / - | 78 | 0 |
+
+Cause: GSI has no QM override. `read_prepbufr.F90` reads the top-of-stack
+`QQM` via `ufbint`, and QM >= `lim_qm` (4) is monitor-only (`usage =
+101`). With `aircraft_t_bc=.true.` it reads all aircraft from
+`prepbufr_profl`, the run's own `gdas.t00z.prepbufr.acft_profiles`.
+The run's `enkfgdas_eobs.log` confirms both: the namelist has
+`aircraft_t_bc=.true.` (`AIRCRAFT_T_BC = T`), the script runs
+`ln -sf .../gdas.t00z.prepbufr.acft_profiles prepbufr_profl`, and the
+`OBS_INPUT` table reads t, q and uv from `prepbufr_profl`. The run's
+`gdas_prep.log` shows where it was staged from: `prep.sh`/`getdump.sh` copy
+it from the global-workflow dump archive (`DMPDIR`),
+`/scratch3/NCEPDEV/global/role.glopara/dump/gdas.YYYYMMDD/HH/atmos/`. That
+archive is group `rstprod` (restricted data; never copy it outside rstprod
+access or into this repo) and only starts at `gdas.20191201`, so there is
+no restricted acft_profiles file for the 2015 experiments there. That
+file is not the public `gdas.*.prepbufr.acft_profiles.nr` this archive is
+built from. Converted with the same `convert_prepbufr_to_parquet.py`, the
+run's file has the same 7,881 AIRCAR humidity levels at QM 1 (program 15 /
+reason 831), which are exactly the ones GSI used. The `.nr` file has them at
+QM 13 / reason 815.
+
+*The QM 1 is in the restricted file itself, not set later by GSI*
+(checked 2026-12-08 from the converted `events` tables, which keep each
+level's full PREPBUFR event stack). In both files every aircraft
+humidity, temperature and wind level has a one-event history, so
+neither file shows the other's mark as an earlier event, and GSI reads
+the current mark unchanged. Humidity event histories:
+
+| Levels | Restricted `acft_profiles` (GSI's input) | Public `.nr` |
+|---|---|---|
+| 7,881 AIRCAR | QM 1 / program 15 / reason 831 | QM 13 / program 13 / reason 815 |
+| 2,626 AIRCAR | QM 9 / program 4 / reason 5 | QM 9 / program 4 / reason 5 |
+| 100 AIRCAR | QM 13 / program 15 / reason 21 | QM 13 / program 13 / reason 21 |
+
+Temperature and wind marks agree closely (current QM, share of levels):
+
+| | Restricted | `.nr` |
+|---|---|---|
+| t AIRCAR | QM 1 93.5%, 13 5.0%, 14 1.5% | QM 1 93.2%, 13 5.3%, 14 1.5% |
+| t AIRCFT | QM 1 83.9%, 13 9.1%, 14 3.8%, 9 3.1% | QM 1 84.7%, 13 9.3%, 9 3.5%, 14 2.5% |
+| wind AIRCAR | QM 1 94.3%, 13 5.2%, 14 0.5% | QM 1 94.0%, 13 5.5%, 14 0.5% |
+| wind AIRCFT | QM 1 84.3%, 13 10.7%, 14 5.0% | QM 1 89.3%, 13 9.6%, 14 1.2% |
+
+(AIRCFT shares differ mainly because `.nr` lacks ~1,700 AIRCFT levels.)
+But their QM 1 / 13 events, too, are program 15 in the restricted file
+(t 124,597 + 7,482; wind 124,976 + 7,855) and program 13 in `.nr` (t
+122,981 + 7,626; wind 124,000 + 7,887). So the two products come from
+different aircraft QC runs (event program 13 vs. 15) that agree on t/wind
+and disagree on humidity. What programs 13 and 15 are is not in the
+embedded BUFR table (it names the `QPC`/`TPC`/`WPC` fields, not their
+values).
+
+*Not an error inflation either.* A data-assimilation expert first
+suspected GSI uses QM 13 obs with a very large error. The diag rules that
+out: all 7,884 have `Analysis_Use_Flag` 1, input error median 17% RH
+(5-95%: 17-19%, the standard ObsType 133 table), final median 22.5% --
+smaller than raobs humidity's 28%, i.e. full weight.
+
+Reading: the non-restricted product downgrades these
+humidity obs instead of removing them; that they are restricted-
+distribution data is an inference, not checked. The differences between the
+two files at 2022-01-06 00Z:
+- humidity: 7,849 matched levels QM 1 (run) vs. 13 (`.nr`);
+- temperature/wind: about 300 matched levels QM 1 vs. 13 (~0.2%);
+- AIRCFT: the run file has 1,710 more levels, including 1,462 humidity
+  levels the `.nr` file has none of.
+
+Implications: (1) this archive can't reproduce GSI's aircraft humidity use
+from QM alone. Matching it would need treating `.nr` QM 13 / reason 815
+humidity as QM 1, a rule verified only on this one cycle, or the
+restricted files. (2) 2015 has no reason-815 levels (93% QM 9 with
+program 4 / reason 3, the rest QM 13 with reasons 6/7/21/23/103), so it
+is unknown whether the restricted 2015 file held usable humidity. (3) The
+temperature/wind QM differences are small enough not to matter for the
+current aircraft experiments. None of this matters for ACE2, which drops
+humidity anyway.
+
+Open question (sent to the expert 2026-12-08): why does the NNJA `.nr`
+product mark most aircraft humidity QM 13 (program 13, reason 815) when
+the restricted product has QM 1 (program 15, reason 831), and what are
+event programs 13 and 15? Until answered, use the `.nr` humidity only
+with its own QM (i.e. almost none at QM <= 3).
+
 **Offline check** (2015-01-01 00Z slot, ERA5 O96 standing in for the model,
 the repo's own `ReducedGaussianBilinearInterpolator`): 24.6k t / 25.5k u,v
 points usable after read-time QC, 99-100% passing the background-dependent
 checks; O-B std 1.0-1.2 K for t and ~2.6 m/s for u/v at every pressure
 band, std(O-B)/error 0.9-1.2.
 
-**Not implemented yet:** thinning (none in aircraft_gfs_qc.yaml; at ~25k
-points per hourly slot, aircraft Jo can dominate ps/raobs Jo -- watch the
-per-slot `all_loss_aircraft` in the loss json; `obs_density_box_deg` only
-redistributes weight within aircraft, see "Raobs and aircraft Jo
-weighting"), bias correction, GDASApp's
-error inflations, `ObsErrorFactorConventional`, `ObsErrorFactorPressureCheck`,
-`SurfaceWindScalingPressure`, and an aircraft fixture in the mini-ACE2 test.
+**Not implemented yet:** error inflations other than VarBC's, thinning
+and an aircraft fixture in the mini-ACE2 test -- see "Aircraft:
+validation status and remaining work" below.
 
 **Diagnostics.** `<date>_aircraft_diagnostics_<window>h<suffix>_<n>it.nc`:
 dims (time, obs_slot); per point lat/lon/pressure/report_type/
@@ -357,7 +452,346 @@ time_offset_hours/station_id (aircraft_id, or station_id where empty); per
 variable observation, background, analysis, omb, oma, error_std,
 available, used, analysis_used and the read-time qc_flag.
 `compute_loss_4dvar` returns per-slot aircraft Jo as a 4th value (logged as
-`all_loss_aircraft`).
+`all_loss_aircraft`). With VarBC on, also the bias fields listed below.
+
+### Aircraft temperature bias correction (VarBC, `src/aircraft_bias.py`)
+
+Per-tail variational bias correction of aircraft temperature, following
+JEDI UFO's VarBC as GDASApp configures it for aircraft
+(`parm/jcb-gdas/observations/atmosphere/aircraft.yaml.j2`; UFO
+`ObsBias.cc`, `ObsBiasCovariance.cc`, `ObsBiasOperator.cc`, read
+2026-12-07). An earlier GSI-style version (`aircraft_t_bc`) was replaced
+before any run; GSI is described under "Remaining work" item 3 for
+comparison. Not validated in a real run yet.
+
+**Switch.** Off by default. With it off nothing is called and the cost,
+outputs and files are unchanged. To turn it on, temperature must be among
+`observations.aircraft.variables`:
+
+```yaml
+observations:
+  aircraft:
+    bias_correction:
+      enabled: True      # everything else: GDASApp/UFO defaults below
+```
+
+**Model.** Per record (tail) j and aircraft t ob i:
+
+    bias_i = sum_k beta_jk p_ik,  p_i = [1, r_i, r_i^2]
+    innovation_i = O_i - bias_i - H(x)_i
+    J = Jo(innovations) + ... + J_beta,
+    J_beta = sum over updated tails j, predictors k (beta_jk - beta_prior_jk)^2 / V_jk
+
+- **Record** = `stationIdentification`, i.e. the raw PREPBUFR SID (UFO
+  `bc by record: true`). Not the reader's `station_id`, which prefers
+  `aircraft_id`. Every aircraft t ob with a non-empty SID is corrected,
+  all ObsTypes included. GSI's ACARS->ACID swap and pooled `KX130` tail
+  are not used, so AIREP (130) flight numbers are tails of their own.
+- **Predictors**: `obsMetadataPredictor` on `instantaneousAltitudeRate`
+  (`instantaneous_altitude_rate_ms`, m/s), orders 1 and 2, uncapped. A
+  missing rate (3xx single-level reports; archives without the column)
+  contributes nothing, i.e. r = 0, as UFO's `ObsBiasOperator` skips a
+  missing predictor term.
+- **Background check** tests the corrected innovation.
+- **Error**: x1.5 where r >= 30 m/s (GDASApp's filter; climbs only),
+  applied only with the switch on. No new-tail inflation (that is GSI).
+- **Prior variance V** (UFO `ObsBiasCovariance` constructor), per tail
+  and predictor, from the tail's carried analysis variance A and its obs
+  count n in the last window that saw it:
+  - n > `minimal_required_obs_number` (20): V = 1.1 A + 1e-6;
+  - otherwise: A = 2.0 A + 1e-6 and V = A;
+  - V <= 10 (`variance_range`), A <= 1e4 (`largest_analysis_variance`);
+  - a tail not in the state starts at A = 1e4, so V = 10 (std 3.2).
+- **This window** (UFO `linearize`): a tail with <= 20 usable t obs is
+  frozen -- its prior coefficients are applied but not optimized, and it
+  keeps its (inflated) A. Otherwise beta is optimized and
+  A = 1 / (1/V + f H), H = sum over its obs of p_k^2 / error^2 (the
+  diagonal of H^T R^-1 H); A = 1e4 where H = 0 (e.g. the rate terms of a
+  tail with only 3xx reports). f is the overlap correction below.
+
+**Overlap correction (`hessian_factor`).** This solver's windows overlap
+(120 h windows cycled every 6 h: each ob is in ~20 windows), so the
+variance carried from one window and the next window's data are mostly
+the same obs, and UFO's update would count each ob ~20 times. By default
+`load_config` (`_resolve_aircraft_bias_hessian_factor`, using
+`aircraft_bias.overlap_hessian_factor`) sets
+
+    f = 1 / (windows each ob is in) = dt_init / sum of window lengths
+
+with window length = `n_verif * dt_verif` of every window run per cycle
+(without `cycle: True` and `n_init > 1`: 1 / number of windows), capped at
+1. Examples: 120 h / 6 h -> 0.05; 72 h / 6 h -> 0.083; 72 h / 12 h ->
+0.167; 6 h / 6 h -> 1; 24 h + 120 h windows every 6 h -> 1/24. It follows
+any change of window length or cycle interval. `hessian_factor: <number>`
+overrides it (`1` = plain UFO). It is an approximation at the start of a
+cold run, when early obs have been in fewer windows. Effect: each window's
+data weight on beta, H / (H + 1/V), is ~0.96 instead of UFO's steady-state
+~0.52 (= 1.1 / 2.1); neighbouring windows share ~95% of their obs, so beta
+converges to about the same value either way. The correction mainly keeps
+the carried variance honest (and lets beta follow a real change a cycle or
+two sooner).
+
+**Config keys** (`observations.aircraft.bias_correction`; validated by
+`aircraft_bias.validate_config`, unknown keys rejected):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `False` | the switch |
+| `predictors` | `[constant, rate, rate2]` | any non-empty subset, kept in this order |
+| `rate_error_threshold_ms` | 30 | error x `rate_error_factor` where rate >= this (GDASApp) |
+| `rate_error_factor` | 1.5 | |
+| `minimal_required_obs_number` | 20 | <= this many usable t obs in the window: applied, not updated (UFO) |
+| `variance_range` | `[1.0e-6, 10.]` | [smallest added, largest allowed] prior variance (UFO) |
+| `largest_analysis_variance` | 1.0e4 | cap of A, and A where H = 0 (UFO) |
+| `new_record_variance` | `null` | A of a new tail; null = `largest_analysis_variance` (UFO) |
+| `inflation_ratio` | 1.1 | V = ratio x A + smallest (UFO) |
+| `inflation_ratio_small` | 2.0 | the same for a tail with <= 20 obs last time (UFO "ratio for small dataset") |
+| `hessian_factor` | `null` | null = overlap correction above; a number overrides (1 = plain UFO) |
+| `rate_scale_ms` | 10 | optimizer-internal rescaling only (see below) |
+| `learn_rate` | 0.01 | AdamW rate of the (scaled) coefficients |
+| `init_file` | `null` | coefficient JSON to cold-start from instead of zeros |
+
+Coefficients and variances are in UFO's raw units (K, K/(m/s), K/(m/s)^2,
+variances squared), so the variance keys mean the same as in GDASApp.
+
+**Code path** (all in `src/long_window_4dvar_utils.py` unless noted):
+
+| Step | Where | What |
+|---|---|---|
+| config | `_validate_aircraft_config`, `_resolve_aircraft_bias_hessian_factor` | `aircraft_bias.validate_config`; requires temperature; resolves `hessian_factor` and `hessian_factor_source` |
+| restart | `get_input` | on a restart sets `exp['aircraft_bias_restart_file'] = rpath + <date>_aircraft_bias_<ic_suffix>.json` |
+| read | `src/aircraft_parquet.py` `load_aircraft_parquet` | per point `altitude_rate` (NaN where none) and `bias_tail` (`aircraft_bias.tail_keys`: stripped SID, '' = none) |
+| tables | `get_aircraft` -> `_setup_aircraft_bias` | first window of the run: `aircraft_bias.initial_state` (restart file, else `init_file`, else zeros) into `exp['_aircraft_bias_state']`; every window: `aircraft_bias.build_window` (tails, predictors, prior beta, V, A, H, update flags), the x1.5 applied to `error_t`, tables installed as `traj['bias_t']` |
+| operator | `_aircraft_t_bias`, `_compute_aircraft_observation_diagnostics_at_time` | bias per point, subtracted from the t innovation before the background check and Jo; recorded as `bias` for the diagnostics |
+| minimize | `compute_optimal` | beta = a second AdamW parameter group (`learn_rate`, no weight decay, not gradient-clipped); frozen tails held at the prior with `torch.where`; J_beta added to the loss and logged per epoch as `J_aircraft_bias` in `<date>_loss_latent_*.json`; the best epoch's beta kept with the best increment |
+| finish | `_finish_aircraft_bias` | best beta -> analysis coefficients; `aircraft_bias.update_state` (coefficients of updated tails, A and n of every tail seen); `aircraft_bias.save_state`; one-line log summary. No improving epoch: the state is left unchanged |
+| output | `save_aircraft_diagnostics` | the bias fields below |
+
+**Optimizer scaling.** Internally the coefficients are multiplied by
+`rate_scale_ms`^k (k = power of r), the predictors divided by it and V
+multiplied by its square, so the three coefficients have comparable size
+under one AdamW step. This is a reparametrization only: the bias, J_beta
+and the stored values are unchanged.
+
+**State file**, written every cycle to `path_output` as
+`<date>_aircraft_bias_<window>h<suffix>_<n>it.json` (atomic write; values
+below are illustrative):
+
+```json
+{"format": "ufo-varbc-1", "date": "2015-01-01T06",
+ "predictors": ["constant", "rate", "rate2"],
+ "units": "K, K/(m/s), K/(m/s)^2 (rate in m/s, as UFO)", "n_tails": 6032,
+ "tails": {"N123": {"coef": [0.31, 0.004, -1e-4],
+                    "analysis_variance": [0.006, 2e-4, 2e-6],
+                    "n_obs": 812, "n_updates": 2, "last_update": "2015-01-01T06"}}}
+```
+
+It holds every tail ever seen in the run (a tail absent from a window keeps
+its entry unchanged). `load_state` rejects a file of another format or
+predictor set. Within one job the state is carried in memory; a restarted
+job reads the file of its restart date from `rpath` (the name matches when
+`ic_suffix` is `<window>h_<n>it`, e.g. `120h_100it`). A missing restart file
+is a warning, not an error: the run continues from `init_file` or zeros.
+
+**Diagnostics** (`<date>_aircraft_diagnostics_*.nc`, only with the switch
+on): `t_bias_background` / `t_bias_analysis` (bias with the prior /
+analysis coefficients), `t_omb_bc` / `t_oma_bc` (bias-corrected O-B /
+O-A; `t_omb` / `t_oma` stay uncorrected), `altitude_rate`, `bias_tail`,
+and the attribute `bias_correction`. `t_error_std` includes the x1.5.
+
+**Deliberate differences from UFO:**
+- The obs count deciding "frozen" and the x2.0 inflation is this window's
+  count. UFO's by-record `ObsBiasCovariance::linearize` adds each cycle's
+  count onto the count read from the previous file without resetting it,
+  so its count is cumulative over cycles and outer loops, and a tail is
+  effectively never frozen once it has passed 20 obs.
+- The count and H use the read-time-usable obs and their errors, not the
+  post-background-check set (UFO's EffectiveQC / EffectiveError).
+- The overlap correction (UFO has no overlapping windows).
+- One minimization per window instead of UFO's outer/inner loops.
+
+**Real-data check** (2015-01-01T00 and T06 120 h windows, t with QM <= 3;
+reader and tables only, no model): 2.29M usable t obs, all with a SID, on
+6,032 tails; 4,200 updated (> 20 obs) holding 99.4% of the obs. By ObsType:
+131 -- 323k obs on 1,151 tails; 133 -- 1.93M on 2,462; 130 (AIREP) -- 37k
+on 2,419 flight numbers, 717 of them updated (GSI pools these into one
+`KX130` tail, hence GSI-style keying gave 3,614 tails). 5,843 obs (0.26%)
+get the x1.5 (every |r| >= 30 m/s is a climb; max |r| 60 m/s); r exists for
+61% (the rest are 3xx). Reading a window takes ~10 s. After one cycle (plain
+UFO, f = 1) the median analysis std is 0.078 K for the constant, 0.015
+K/(m/s) and 0.0014 K/(m/s)^2 for the rate terms; 6 h later the data weight
+is ~0.52 on nearly every tail (the UFO steady state).
+
+**Setting up an experiment.**
+- Copy the base config, add `bias_correction: {enabled: True}` under
+  `observations.aircraft`, and give it its own `exp_name` (runs sharing
+  one overwrite each other's files, the bias files included).
+- A new run cold-starts from zero coefficients: the first cycles are
+  spin-up (new tails have V = 10 and follow the data almost fully).
+  To start from earlier coefficients, set `init_file` to a previous run's
+  `<date>_aircraft_bias_*.json` with the same predictors.
+- A restarted job (`restart: True`) picks up the coefficients from `rpath`
+  automatically; check the log for `tails from restart` rather than the
+  "restart file ... not found" warning.
+- Per cycle, the log shows `aircraft bias correction: N tails in window,
+  M to update ..., hessian_factor 0.05 (overlap: 6 h cycle / 120 h window)`
+  at setup and a summary line (constant mean/std over updated tails, prior
+  std range, file saved) after the minimization.
+- What to look at: z500 and ps/raobs O-B against the same config without
+  VarBC; mean `t_omb_bc` vs `t_omb` by pressure band and by tail (the
+  per-tail mean O-B spread should shrink: 0.45 K before); `J_aircraft_bias`
+  relative to the aircraft Jo; and the coefficient time series per tail
+  across the cycle files (drift, or following ACE2's own error along
+  routes -- raobs, uncorrected, are the anchor).
+
+**Tests.** `tests/unit/test_aircraft_bias.py` (record keys, predictors,
+the x1.5, UFO prior/analysis variances worked by hand, the overlap factor,
+state round trip and file checks); `tests/unit/test_aircraft_parquet.py`
+(`altitude_rate`/`bias_tail` from the reader, `get_aircraft` tables, the
+corrected innovation and its gradient w.r.t. beta, switch off = nothing
+installed); `tests/unit/test_config.py` (validation, defaults, the
+resolved overlap factor and the override);
+`tests/golden/test_aircraft_toy_run.py`
+(`test_aircraft_bias_correction_solver_run`: a toy run with a +-1 K tail
+bias -- coefficients move the right way, are written, appear in the
+diagnostics and seed the next cycle's prior).
+
+## Aircraft: validation status and remaining work
+
+### First cycling run (t1)
+
+`test_ace2_6h_5d_100it-longcyc-obsint-1hour-ps_raobs_aircraft-t1`: ACE2,
+5-day window, hourly obs slots, 100 iterations, ps + raobs (t/u/v,
+`'exact'`) + aircraft (t/u/v, `'log-linear'`, all defaults), otherwise
+identical to `...-ps_raobs-t6` (add-parquet-raobs-dev worktree). 16 cycles,
+2015-01-01T00 to 01-04T18 (the 2 h job's walltime). **Adding aircraft made
+the analysis worse:**
+
+| z500 RMSE (m) at 01-04T18 | NH | TR | SH | global |
+|---|---|---|---|---|
+| ps + raobs + aircraft (t1) | 15.9 | 9.1 | 23.0 | 16.9 |
+| ps + raobs (t6) | 10.9 | 5.7 | 12.4 | 10.0 |
+| ps only (t6) | 14.2 | 5.7 | 14.1 | 12.0 |
+
+t1's error grows every cycle; SH, with almost no aircraft, is hit hardest.
+What the diagnostics show:
+- **The aircraft data are fine.** The cycled background fits them better
+  every cycle (chi2/n of O-B: t 5.3 -> 2.2, u/v 4.3 -> 1.8); mean O-B is
+  below 0.3 K at every pressure band and near 0 for wind.
+- **Aircraft dominate the cost.** About 2.4M aircraft points per variable
+  per window (vs ~0.9M ps, ~0.2M raobs); aircraft Jo is ~86% of J in every
+  cycle (~1.4e7 vs ~1.6e6 ps, ~7e5 raobs).
+- **The fit to the other obs gets worse everywhere.** Background O-B RMS
+  (first 24 h) at 01-04T12, t1 vs ps_raobs-t6: ps NH 1.79 vs 1.60 hPa,
+  SH 1.63 vs 1.38 hPa; raobs t and u worse in every region, most in the SH.
+  A global degradation points at the cost balance, not the aircraft data.
+- **The balance penalty is diluted.** `jc_ps_weight` is multiplied by the
+  number of **ps** obs only, so with J ~10x larger its relative weight drops
+  ~10x.
+- **No sign of live-QC gaming:** after slot 5 the analysis uses about as
+  many aircraft obs as the background does.
+- **Cost:** ~7.5 min/cycle vs 5.8 for ps + raobs; ~340 MB of aircraft
+  diagnostics per cycle (~100 GB over 300 cycles).
+
+When reading the diagnostics: the analysis (`*_analysis`, `*_oma`) is NaN
+in obs slots 0-5 (the first 6 h) for EVERY obs type -- an existing
+convention, not an aircraft bug -- so leave those slots out of any
+background-vs-analysis QC comparison.
+
+### t2 and t3
+
+Both differ from t1 only as listed (untracked configs
+`configs/longcyc-old/config_test_ace2-longcyc-obsint-1hour-ps_raobs_aircraft-t{2,3}.yml`):
+- **t2:** aircraft `vertical_interpolation: exact`,
+  `pressure_match_tolerance_hpa: 5.` -- keeps ~15-17% of aircraft points,
+  mostly at 200-300 hPa (FL340 = 250 hPa dominates), compared with the
+  level value.
+- **t3:** `obs_density_box_deg: 10.` for raobs and aircraft (ps unchanged).
+  The weights are normalized per type (and per slot and variable), so this
+  only shifts weight from dense to isolated obs WITHIN each type; aircraft
+  keeps ~86% of J. It cannot fix the cross-type imbalance by design.
+
+Result over the 15 shared cycles 2015-01-01T00 to 01-04T12 (lead 24 h,
+global z500 RMSE): ps_raobs-t6 9.7 m, t2 11.1, ps_only-t6 11.2, t3 12.7,
+t1 15.2. No aircraft run beats ps_raobs-t6 except at 250 hPa wind (t3
+best, 3.8 vs 4.6 m/s). t2 beats t1 consistently, but exact matching also
+drops ~85% of the aircraft points, so better vertical matching and less
+aircraft weight in J are not separated; t3 changes raobs weighting too.
+
+### Remaining work
+
+1. **Evaluate t2 and t3** -- done, see "t2 and t3" above.
+2. **Balance between observation types.** Density weighting is per type on
+   purpose: a joint, all-type box count would treat one ps ob, one aircraft
+   temperature and (later) one AMV, GPSRO or radiance ob as equal units, and
+   adding a new type would silently re-weight the others. Cross-type balance
+   should come from something explicit and per type, in order of
+   preference: (a) observation errors right for this system, including the
+   inflations below; (b) an optional per-type rescaling target (e.g. the
+   number of occupied boxes instead of the obs count); (c) a plain per-type
+   Jo weight, for diagnostic runs only. Also decide whether `jc_ps_weight`'s
+   N_obs should count every assimilated ob, not just ps.
+3. **Temperature bias correction (per aircraft tail).** All three
+   references use per-tail predictors constant, altitude rate and altitude
+   rate squared:
+   - GSI (`aircraft_t_bc=.true.`, `setupt.f90`, `aircraftinfo.f90`,
+     `berror.f90`): coefficients in the control vector (VarBC), carried
+     between cycles in `aircftbias_in/out`; tail = SID, ACID for SID
+     'ACARS', one 'KX130' tail; |rate| >= 30 m/s sets the predictor to +30
+     with the error x1.5; new or all-zero-coefficient tails get the error
+     x1.2. The prior is TIGHT: the namelist's `biaspredt=1e5` is replaced,
+     with `newpc4pred=.true.` (the GFS setting), by a per-tail variance --
+     new tail 0.01 K^2 / 1e-4 / 1e-5 for constant / rate / rate^2 (rate in
+     m/s), then the Hessian-updated analysis variance x1.005, capped at
+     0.1 / 1e-3 / 1e-4.
+   - GDASApp `aircraft.yaml.j2` + UFO: VarBC per record (`bc by record:
+     true`, SID) on airTemperature only, `obsMetadataPredictor` on
+     `instantaneousAltitudeRate` (orders 1 and 2, uncapped); error x1.5
+     where rate >= 30 m/s; per-tail prior variance = previous analysis
+     variance x1.1, capped at 10 (new tails 10) -- loose, adapting to the
+     data. **Implemented** (see "Aircraft temperature bias correction" above).
+   - UFO `aircraft_geos_qc.yaml`: static per-tail coefficients from CSV
+     files, rate predictors zeroed where rate >= 50.
+
+   This archive has what's needed: the SID (6.0k tails per window, the
+   4.2k with > 20 obs hold 99.4% of the data; keyed by `aircraft_id` it
+   would be 12.4k) and
+   `instantaneous_altitude_rate_ms` (4xx/5xx only; 0 for 3xx). Per-tail
+   bias is real but only partly persistent: per-tail mean O-B spread 0.45 K
+   (vs 0.10 K from noise alone; 20% of tails beyond 0.5 K), but the
+   correlation between a tail's mean O-B in the first and second 60 h of a
+   window is only 0.37, so part of it is ACE2's own error along fixed
+   routes. Options: (a) online VarBC -- a [n_tail, 3] coefficient tensor in
+   the control with a prior from the previous cycle and a bias file carried
+   across cycles/restarts (needs its own step-size scaling under AdamW, and
+   can absorb model bias; raobs, uncorrected, anchor it); (b) static
+   coefficients -- 2015 GDAS `abias_air` files (tail IDs must match) or an
+   offline fit against ERA5. Repeat the per-tail statistics against ERA5
+   first to separate obs bias from model bias.
+
+   **Status (2026-12-07):** option (a) is implemented as a switch, UFO-style
+   (GDASApp values) -- see
+   "Aircraft temperature bias correction" above. Next: t2 + VarBC vs. t2
+   (nothing else changed), against ps_raobs-t6, plus the per-tail O-B
+   spread before/after.
+4. **Error inflations** (none implemented, except GDASApp's x1.5 for
+   altitude rate >= 30 m/s, applied with the VarBC switch): GSI `errormod_aircraft`
+   (`qcmod.f90`; within an ascent/descent, inflate levels closer than about
+   half a model layer, ignoring neighbours > 60 km away) and its `sqrt(dup)`
+   duplicate inflation (`setupt.f90`); GDASApp's x1.2 for QM 3/7, x1.2
+   above 100 hPa, x10 for ObsType 130 below 500 hPa, x1.5 for altitude rate
+   >= 30 m/s, `ObsErrorFactorPressureCheck`; `ObsErrorFactorConventional`;
+   `SurfaceWindScalingPressure` for winds.
+5. **Thinning: deferred.** Neither GSI global (`global_convinfo.txt`:
+   aircraft t `ithin=0`; uv 230/231/233 `ithin=20`, outside
+   `read_prepbufr.F90`'s `0 < ithin < 5` thinning branch) nor GDASApp nor
+   the UFO aircraft test yamls thin aircraft. ACE2's 8 native layers make
+   the density issue acute; revisit after the AIFS (37 pressure levels)
+   aircraft tests.
+6. **AIFS aircraft tests** (37 levels): the same t1-t3 comparison.
+7. **Housekeeping:** shrink the aircraft diagnostics (used points only,
+   float16, or an option to skip the file); an aircraft fixture in the
+   mini-ACE2 test (`tests/make_fixtures.py`).
 
 ## Testing
 
@@ -377,6 +811,9 @@ available, used, analysis_used and the read-time qc_flag.
   counting, reduction to the ps weights on one level);
   `tests/math/test_cost_gradient.py`: gradient/Taylor/checkpointing gates
   for the raobs and aircraft `obs_density_box_deg` variants.
+- VarBC: `tests/unit/test_aircraft_bias.py` and the bias tests in the
+  files above, plus `tests/golden/test_aircraft_toy_run.py` -- listed under
+  "Aircraft temperature bias correction".
 - `tests/ace2/test_ace2_mini.py` (`make check-ace2`): the real solver
   end to end against a synthetic parquet archive (`tests/make_fixtures.py`),
   both psobs and raobs (temperature/u/v) enabled.

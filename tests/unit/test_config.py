@@ -466,6 +466,16 @@ def test_observations_aircraft_disabled_by_default(tmp_path):
     ({'pressure_match_tolerance_hpa': 0.}, 'aifs', 'pressure_match_tolerance_hpa must be positive'),
     ({'obs_density_box_deg': -5.}, 'aifs', r'aircraft.obs_density_box_deg must be >= 0'),
     ({'obs_density_box_deg': 200.}, 'aifs', 'at most 180'),
+    ({'bias_correction': {'enabled': True, 'bogus': 1}}, 'aifs', 'bias_correction has unknown keys'),
+    ({'bias_correction': {'enabled': True, 'predictors': ['rate3']}}, 'aifs', 'predictors must be'),
+    ({'bias_correction': {'enabled': True, 'prior_std': 1.}}, 'aifs', 'bias_correction has unknown keys'),
+    ({'bias_correction': {'enabled': True, 'learn_rate': -1.}}, 'aifs', 'learn_rate must be a number > 0'),
+    ({'bias_correction': {'enabled': True, 'minimal_required_obs_number': -1}}, 'aifs',
+     'minimal_required_obs_number'),
+    ({'bias_correction': {'enabled': True, 'inflation_ratio': 0.5}}, 'aifs', 'must be a number >= 1'),
+    ({'bias_correction': {'enabled': True, 'variance_range': [10., 1.]}}, 'aifs', 'variance_range'),
+    ({'bias_correction': {'enabled': True}, 'variables': ['u_component_of_wind', 'v_component_of_wind']},
+     'aifs', "needs 'temperature'"),
 ])
 def test_observations_aircraft_invalid_rejected(tmp_path, aircraft, backend, match):
     if 'path' in aircraft and aircraft['path'] is None:
@@ -476,6 +486,48 @@ def test_observations_aircraft_invalid_rejected(tmp_path, aircraft, backend, mat
         return
     with pytest.raises(ValueError, match=match):
         utils.load_config(_aircraft_config(tmp_path, backend=backend, **aircraft))
+
+
+def test_observations_aircraft_bias_correction_off_by_default(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path))
+    assert exp['aircraft_bias_correction']['enabled'] is False
+
+
+def test_observations_aircraft_bias_correction_resolved(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, bias_correction={
+        'enabled': True, 'predictors': ['rate', 'constant']}))
+    bc = exp['aircraft_bias_correction']
+    assert bc['enabled'] is True
+    assert bc['predictors'] == ['constant', 'rate']  # canonical order
+    # GDASApp aircraft.yaml.j2 values
+    assert bc['minimal_required_obs_number'] == 20 and bc['variance_range'] == [1.0e-6, 10.0]
+    assert bc['inflation_ratio'] == 1.1 and bc['inflation_ratio_small'] == 2.0
+    assert bc['largest_analysis_variance'] == 1.0e4 and bc['new_record_variance'] == 1.0e4
+    assert bc['rate_error_threshold_ms'] == 30.0 and bc['rate_error_factor'] == 1.5
+    assert bc['learn_rate'] == 0.01
+    # one 24 h window (n_verif 4 x 6 h), no cycling: each ob in one window
+    assert bc['hessian_factor'] == 1.0 and bc['hessian_factor_source'].startswith('overlap: no cycling')
+
+
+@pytest.mark.parametrize('n_verif, dt_init, expected', [(20, 6, 0.05), (12, 6, 1 / 12), (12, 12, 1 / 6), (1, 6, 1.)])
+def test_observations_aircraft_bias_hessian_factor_follows_windows(tmp_path, n_verif, dt_init, expected):
+    path = write_config(tmp_path, windows={'5': {**WINDOW, 'n_verif': n_verif}}, cycle=True, n_init=10,
+                        dt_init=dt_init, observations={
+                            'psobs': {'path': './psobs'},
+                            'aircraft': {'enabled': True, 'path': './acft_profiles',
+                                         'bias_correction': {'enabled': True}}})
+    bc = utils.load_config(path)[0]['aircraft_bias_correction']
+    assert bc['hessian_factor'] == pytest.approx(expected)
+    assert bc['hessian_factor_source'] == f'overlap: {dt_init:g} h cycle / {n_verif * 6:g} h window'
+
+
+def test_observations_aircraft_bias_hessian_factor_override(tmp_path):
+    path = write_config(tmp_path, windows={'5': {**WINDOW, 'n_verif': 20}}, cycle=True, n_init=10, dt_init=6,
+                        observations={'psobs': {'path': './psobs'},
+                                      'aircraft': {'enabled': True, 'path': './acft_profiles',
+                                                   'bias_correction': {'enabled': True, 'hessian_factor': 1}}})
+    bc = utils.load_config(path)[0]['aircraft_bias_correction']
+    assert bc['hessian_factor'] == 1.0 and bc['hessian_factor_source'] == 'configured'
 
 
 def test_observations_aircraft_vertical_and_density_defaults(tmp_path):

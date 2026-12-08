@@ -1,0 +1,179 @@
+"""src/aircraft_bias.py: the aircraft-temperature VarBC tables. Expected
+values follow JEDI UFO's VarBC as GDASApp configures it for aircraft
+(aircraft.yaml.j2; UFO ObsBiasCovariance.cc), worked out by hand: record
+key = SID, raw uncapped predictors [1, r, r^2], the x1.5 error for climbs
+>= 30 m/s, and the per-tail prior/analysis variances."""
+
+import numpy as np
+import pytest
+
+import aircraft_bias as ab
+
+
+def cfg(**kw):
+    return ab.validate_config({'enabled': True, **kw})
+
+
+def test_tail_keys_are_the_station_id():
+    sid = np.array(['N123', 'ACARS', ' N456 ', '', None], dtype=object)
+    assert ab.tail_keys(sid).tolist() == ['N123', 'ACARS', 'N456', '', '']
+
+
+def test_predictors_raw_uncapped_and_missing_rate():
+    rate = np.array([np.nan, 5., -12., 45.])
+    pred = ab.predictors(rate, cfg())
+    r = np.array([0., 5., -12., 45.])
+    np.testing.assert_allclose(pred, np.stack([np.ones(4), r, r * r], axis=-1))
+
+
+def test_rate_error_factor_climbs_only():
+    rate = np.array([np.nan, 29.9, 30., 50., -50.])
+    np.testing.assert_allclose(ab.rate_error_factor(rate, cfg()), [1., 1., 1.5, 1.5, 1.])
+
+
+def test_predictor_subset_keeps_canonical_order_and_scales():
+    c = cfg(predictors=['rate2', 'constant'])
+    assert c['predictors'] == ['constant', 'rate2']
+    np.testing.assert_allclose(ab.predictors(np.array([20.]), c), [[1., 400.]])
+    np.testing.assert_allclose(ab.rate_scales(c), [1., 100.])
+
+
+def test_prior_variances_follow_ufo():
+    c = cfg()
+    state = {
+        'big': {'coef': [0., 0., 0.], 'analysis_variance': [0.01, 1e-4, 1e-6], 'n_obs': 50},
+        'small': {'coef': [0., 0., 0.], 'analysis_variance': [0.01, 1e-4, 1e-6], 'n_obs': 20},
+        'huge': {'coef': [0., 0., 0.], 'analysis_variance': [100., 100., 100.], 'n_obs': 50},
+    }
+    V, A = ab.prior_variances(state, ['big', 'small', 'huge', 'new'], c)
+    # > 20 obs last time: V = 1.1 A + 1e-6, A unchanged
+    np.testing.assert_allclose(V[0], [0.011001, 1.11e-4, 2.1e-6])
+    np.testing.assert_allclose(A[0], [0.01, 1e-4, 1e-6])
+    # <= 20: A = 2 A + 1e-6 and V = A
+    np.testing.assert_allclose(V[1], [0.020001, 2.01e-4, 3e-6])
+    np.testing.assert_allclose(A[1], V[1])
+    # V capped at 10
+    np.testing.assert_allclose(V[2], [10., 10., 10.])
+    # new: A = 1e4 -> x2 -> capped 1e4; V capped 10
+    np.testing.assert_allclose(V[3], [10., 10., 10.])
+    np.testing.assert_allclose(A[3], [1e4, 1e4, 1e4])
+
+
+def test_build_window_tables():
+    c = cfg(minimal_required_obs_number=2)
+    # one slot, 6 points: tail A x3 (one climbing at 35 m/s), tail B x1, a
+    # point with no tail, and an unusable A point
+    tail = np.array([['A', 'A', 'A', 'B', '', 'A']], dtype=object)
+    rate = np.array([[0., 10., 35., 0., 0., 0.]])
+    usable = np.array([[True, True, True, True, True, False]])
+    error = np.full((1, 6), 2.)
+    state = {'A': {'coef': [0.5, 0.01, 0.0], 'analysis_variance': [0.1, 0.1, 0.1], 'n_obs': 30, 'n_updates': 3}}
+    w = ab.build_window(state, c, tail, rate, usable, error)
+    assert w['tails'] == ['A', 'B']
+    assert w['tail_idx'].tolist() == [[0, 0, 0, 1, -1, 0]]
+    assert w['n_obs'].tolist() == [3, 1]
+    assert w['update'].tolist() == [True, False]  # B: 1 <= 2 obs
+    np.testing.assert_allclose(w['beta_prior'], [[0.5, 0.01, 0.0], [0., 0., 0.]])
+    np.testing.assert_allclose(w['error_factor'], [[1., 1., 1.5, 1., 1., 1.]])
+    # A's Hessian: errors 2, 2, 3 (x1.5); predictors [1,0,0], [1,10,100], [1,35,1225]
+    h = np.array([1 / 4 + 1 / 4 + 1 / 9, 100 / 4 + 35 ** 2 / 9, 100 ** 2 / 4 + 1225 ** 2 / 9])
+    np.testing.assert_allclose(w['hessian'][0], h)
+    np.testing.assert_allclose(w['hessian'][1], [1 / 4, 0., 0.])
+    v_a = 1.1 * 0.1 + 1e-6
+    np.testing.assert_allclose(w['prior_variance'][0], v_a)
+    np.testing.assert_allclose(w['analysis_variance'][0], 1. / (1. / v_a + h))
+    # B (new, not updated): carries A = 1e4, prior variance 10
+    np.testing.assert_allclose(w['prior_variance'][1], 10.)
+    np.testing.assert_allclose(w['analysis_variance'][1], 1e4)
+
+
+def test_hessian_factor_scales_the_data_term():
+    c1, c05 = cfg(minimal_required_obs_number=0), cfg(minimal_required_obs_number=0, hessian_factor=0.5)
+    args = (np.array([['A', 'A']], dtype=object), np.zeros((1, 2)), np.ones((1, 2), bool), np.ones((1, 2)))
+    w1, w05 = ab.build_window({}, c1, *args), ab.build_window({}, c05, *args)
+    np.testing.assert_allclose(w05['hessian'], 0.5 * w1['hessian'])
+    np.testing.assert_allclose(w05['analysis_variance'][0, 0], 1. / (1. / 10. + 1.))
+    # rate predictors are 0 here: H = 0 -> the largest analysis variance
+    np.testing.assert_allclose(w05['analysis_variance'][0, 1:], 1e4)
+
+
+def test_unusable_points_do_not_create_or_count_tails():
+    c = cfg(minimal_required_obs_number=0)
+    w = ab.build_window({}, c, np.array([['A', 'B']], dtype=object), np.zeros((1, 2)),
+                        np.array([[True, False]]), np.ones((1, 2)))
+    assert w['tails'] == ['A']
+    assert w['tail_idx'].tolist() == [[0, -1]]
+
+
+def test_update_state_and_roundtrip(tmp_path):
+    c = cfg(minimal_required_obs_number=2)
+    window = {'tails': ['A', 'B'], 'n_obs': np.array([5, 1]), 'update': np.array([True, False]),
+              'analysis_variance': np.array([[0.1, 0.2, 0.3], [9., 9., 9.]])}
+    state = {'B': {'coef': [0.2, 0., 0.], 'analysis_variance': [1., 1., 1.], 'n_updates': 1,
+                   'last_update': '2015-01-01T00', 'n_obs': 9}}
+    new = ab.update_state(state, window, np.array([[0.3, -0.1, 0.05], [7., 7., 7.]]), '2015-01-01T06')
+    assert new['A'] == {'coef': [0.3, -0.1, 0.05], 'analysis_variance': [0.1, 0.2, 0.3], 'n_updates': 1,
+                        'last_update': '2015-01-01T06', 'n_obs': 5}
+    # B was not updated: keeps its coefficients and update count, takes the
+    # carried (inflated) variance and this window's count
+    assert new['B']['coef'] == [0.2, 0., 0.] and new['B']['n_updates'] == 1
+    assert new['B']['analysis_variance'] == [9., 9., 9.] and new['B']['n_obs'] == 1
+    assert state['B']['n_obs'] == 9  # input not mutated
+    path = str(tmp_path / 'bias.json')
+    ab.save_state(path, new, c, '2015-01-01T06')
+    assert ab.load_state(path, c) == new
+    with pytest.raises(ValueError, match='predictors'):
+        ab.load_state(path, cfg(predictors=['constant']))
+
+
+def test_load_state_rejects_other_formats(tmp_path):
+    path = tmp_path / 'old.json'
+    path.write_text('{"predictors": ["constant", "rate", "rate2"], "tails": {}}')
+    with pytest.raises(ValueError, match='format'):
+        ab.load_state(str(path), cfg())
+
+
+def test_initial_state_order(tmp_path):
+    c = cfg()
+    restart = str(tmp_path / 'restart.json')
+    init = str(tmp_path / 'init.json')
+    entry = {'coef': [1., 0., 0.], 'analysis_variance': [1., 1., 1.], 'n_updates': 1}
+    ab.save_state(restart, {'R': entry}, c, 'x')
+    ab.save_state(init, {'I': entry}, c, 'x')
+    assert set(ab.initial_state(cfg(init_file=init), restart)) == {'R'}
+    assert set(ab.initial_state(cfg(init_file=init), str(tmp_path / 'missing.json'))) == {'I'}
+    assert ab.initial_state(c, None) == {}
+    with pytest.raises(FileNotFoundError):
+        ab.initial_state(cfg(init_file=str(tmp_path / 'missing.json')), None)
+
+
+def test_validate_config_defaults_match_gdasapp():
+    c = ab.validate_config(None)
+    assert c['enabled'] is False
+    assert c['minimal_required_obs_number'] == 20 and c['variance_range'] == [1e-6, 10.]
+    assert c['inflation_ratio'] == 1.1 and c['inflation_ratio_small'] == 2.0
+    assert c['new_record_variance'] == c['largest_analysis_variance'] == 1e4
+    assert c['hessian_factor'] is None  # resolved by load_config (overlap correction)
+    with pytest.raises(ValueError, match='unknown keys'):
+        ab.validate_config({'prior_std': 1.})
+
+
+@pytest.mark.parametrize('hours, dt_init, cycling, expected', [
+    ([120.], 6., True, 0.05),
+    ([72.], 6., True, 1 / 12),
+    ([72.], 12., True, 1 / 6),
+    ([6.], 6., True, 1.),           # no overlap
+    ([6.], 12., True, 1.),          # gaps between windows: capped at 1
+    ([24., 120.], 6., True, 1 / 24),  # two windows per cycle: 4 + 20
+    ([120.], 6., False, 1.),
+    ([24., 120.], 6., False, 0.5),
+])
+def test_overlap_hessian_factor(hours, dt_init, cycling, expected):
+    assert ab.overlap_hessian_factor(hours, dt_init, cycling) == pytest.approx(expected)
+
+
+def test_overlap_hessian_factor_rejects_bad_input():
+    with pytest.raises(ValueError, match='window lengths'):
+        ab.overlap_hessian_factor([0.], 6., True)
+    with pytest.raises(ValueError, match='dt_init'):
+        ab.overlap_hessian_factor([120.], 0., True)

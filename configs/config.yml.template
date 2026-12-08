@@ -355,6 +355,35 @@ exp:
       # point's nearest model level) in each obs slot and variable, rescaled
       # so the weights sum to the number of used aircraft obs.
       #obs_density_box_deg: 5.
+      # bias_correction: per-tail VarBC of aircraft TEMPERATURE as JEDI UFO /
+      # GDASApp (aircraft.yaml.j2; src/aircraft_bias.py and docs/
+      # integrate_multiple_parquetobs.md). Off unless enabled: True. Bias =
+      # sum_k beta_k p_k per record (the PREPBUFR SID), predictors
+      # [1, r, r^2] of the altitude rate r (m/s, uncapped); beta is
+      # optimized with the latent increment, penalized by
+      # (beta - previous beta)^2 / V with UFO's per-tail prior variance V
+      # (previous analysis variance x inflation_ratio, capped by
+      # variance_range; new tails start at the largest variance). Error
+      # x rate_error_factor where r >= rate_error_threshold_ms (GDASApp).
+      # Coefficients/variances are written per cycle to
+      # <date>_aircraft_bias_<window>h<suffix>_<n>it.json; a restart reads
+      # the previous cycle's file from rpath (ic_suffix naming).
+      #bias_correction:
+      #  enabled: False
+      #  predictors: [constant, rate, rate2]
+      #  rate_error_threshold_ms: 30.
+      #  rate_error_factor: 1.5
+      #  minimal_required_obs_number: 20  # <= this many usable t obs in the window: applied, not updated
+      #  variance_range: [1.0e-6, 10.]    # prior variance limits (raw units)
+      #  largest_analysis_variance: 1.0e4
+      #  new_record_variance: null        # null: largest_analysis_variance
+      #  inflation_ratio: 1.1
+      #  inflation_ratio_small: 2.0       # tail with <= minimal_required_obs_number obs last time
+      #  hessian_factor: null             # not in UFO. null: overlap correction dt_init / window length
+      #                                   # (computed, e.g. 6/120 = 0.05; 1 without overlap); a number overrides (1 = plain UFO)
+      #  rate_scale_ms: 10.               # optimizer-internal rescaling only (results unchanged)
+      #  learn_rate: 0.01                 # AdamW rate for the scaled beta (~max change per epoch)
+      #  init_file: null                  # coefficient JSON to start from (default: zeros)
   ic_suffix: '96h_100it' # pkl file info for restart
   sdate: '2015-01-01T00' # experiment start date; if restart, use date in pkl filename
   n_init: 24 # number of DA cycles

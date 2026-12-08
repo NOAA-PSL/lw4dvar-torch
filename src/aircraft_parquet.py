@@ -37,6 +37,7 @@ Archive facts this reader relies on (checked against the real archive,
 
 import numpy as np
 
+import aircraft_bias
 import prepbufr_parquet_common as common
 
 
@@ -114,6 +115,10 @@ _VALUE_COLUMNS = {
 }
 _REPORT_COLUMNS = ['report_id', 'station_id', 'aircraft_id', 'latitude', 'longitude', 'time_offset_hours', 'report_type']
 _LEVEL_COLUMNS = ['report_id', 'level_index', 'pressure_mb', 'drift_longitude', 'drift_latitude', 'drift_time_hours']
+# Optional (read only where the archive has it): the climb/descent rate,
+# the VarBC predictor (src/aircraft_bias.py). Missing on 3xx single-level
+# reports and in older archives -> NaN.
+_RATE_COLUMN = 'instantaneous_altitude_rate_ms'
 # Each cycle file holds its synoptic hour +/- 3h with BOTH ends present
 # (offsets reach exactly -3 and +3), so an observation exactly on the
 # boundary can sit in two neighboring files. Keep [-3h, +3h) per file -- the
@@ -191,7 +196,11 @@ def _read_cycle_class(cycle, prepbufr_class, variables):
     level_columns = list(_LEVEL_COLUMNS)
     for base in variables:
         level_columns.extend(_VALUE_COLUMNS[base])
-    levels = common.read_partition(common.class_file(cycle, 'levels', prepbufr_class), list(dict.fromkeys(level_columns)))
+    levels_file = common.class_file(cycle, 'levels', prepbufr_class)
+    has_rate = _RATE_COLUMN in common.available_columns(levels_file)
+    if has_rate:
+        level_columns.append(_RATE_COLUMN)
+    levels = common.read_partition(levels_file, list(dict.fromkeys(level_columns)))
     if levels.num_rows == 0 or reports.num_rows == 0:
         return None
 
@@ -225,6 +234,9 @@ def _read_cycle_class(cycle, prepbufr_class, variables):
         'level_lon': common.column(levels, 'drift_longitude'),
         'level_hours': common.column(levels, 'drift_time_hours'),
         'station_id': identity,
+        'raw_station_id': station_id,
+        'altitude_rate': (common.column(levels, _RATE_COLUMN) if has_rate
+                          else np.full(levels.num_rows, np.nan)),
     }
     for base in variables:
         value_column, quality_column = _VALUE_COLUMNS[base]
@@ -266,7 +278,9 @@ def load_aircraft_parquet(
       'lat', 'lon' (0-360), 'pressure' (hPa), 'report_type', 'obs_type_t'
       (UFO 1xx), 'obs_type_w' (UFO 2xx), 'time_offset_hours' (relative to
       the slot's verification time), 'station_id' (object: aircraft_id, or
-      station_id where that is empty), and per variable `values_<b>`,
+      station_id where that is empty), 'altitude_rate' (m/s, NaN where the
+      archive has none), 'bias_tail' (object: UFO's VarBC record key, the
+      raw SID, see aircraft_bias.tail_keys), and per variable `values_<b>`,
       `mask_<b>` (available AND passed every read-time check -- usable),
       `available_<b>` (a finite observed value), `error_<b>` (UFO error,
       NaN where none), `qc_flag_<b>` (read-time QC bits, 0 where not
@@ -320,6 +334,8 @@ def load_aircraft_parquet(
                 'pressure': data['pressure'][rows],
                 'report_type': data['report_type'][rows].astype(np.int32),
                 'station_id': data['station_id'][rows],
+                'raw_station_id': data['raw_station_id'][rows],
+                'altitude_rate': data['altitude_rate'][rows],
             }
             values = {}
             for base in variables:
@@ -396,6 +412,10 @@ def load_aircraft_parquet(
         'obs_type_w': (obs_type_w, np.int32),
         'time_offset_hours': (cat('dt_hours', np.float64), np.float32),
         'station_id': (cat('station_id', object), object),
+        # VarBC (src/aircraft_bias.py): climb/descent rate (m/s, NaN where
+        # missing) and UFO's per-record key, the raw SID ('' = none).
+        'altitude_rate': (cat('altitude_rate', np.float64), np.float32),
+        'bias_tail': (aircraft_bias.tail_keys(cat('raw_station_id', object)), object),
     }
     for base in variables:
         fields['values_'+base] = (np.where(available[base], value[base], 0.), np.float32)

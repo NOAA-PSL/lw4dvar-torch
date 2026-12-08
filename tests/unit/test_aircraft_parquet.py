@@ -32,12 +32,17 @@ LEVEL_TYPES = {
 }
 
 
-def write_cycle(root, cycle_time, reports, levels, prepbufr_class='AIRCAR'):
+def write_cycle(root, cycle_time, reports, levels, prepbufr_class='AIRCAR', rates=None):
+    # rates: per-level instantaneous_altitude_rate_ms (None entries = missing);
+    # omitted -> the archive has no such column, like older archives
     cycle_dir = root / f'{cycle_time:%Y-%m-%d}' / f'{cycle_time:%H}'
     for name, types, rows in (('reports', REPORT_TYPES, reports), ('levels', LEVEL_TYPES, levels)):
         path = cycle_dir / name / prepbufr_class / 'part-00000.parquet'
         path.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table({c: pa.array([r[c] for r in rows], type=t) for c, t in types.items()}), path)
+        columns = {c: pa.array([r[c] for r in rows], type=t) for c, t in types.items()}
+        if name == 'levels' and rates is not None:
+            columns['instantaneous_altitude_rate_ms'] = pa.array(rates, type=pa.float64())
+        pq.write_table(pa.table(columns), path)
     path = cycle_dir / 'events' / prepbufr_class / 'part-00000.parquet'
     path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table({
@@ -305,3 +310,91 @@ def test_get_aircraft_rejects_humidity_for_total_water_checkpoint():
 
 def test_get_aircraft_disabled_returns_none():
     assert utils.get_aircraft({}, None, None, None, None) is None
+
+
+# --- VarBC (src/aircraft_bias.py) inputs and get_aircraft setup ----------------
+
+def test_altitude_rate_and_bias_tail(tmp_path):
+    write_cycle(tmp_path, T0,
+                [report(1, 433, station_id='N123', aircraft_id='EXLB'),
+                 report(2, 333, station_id='ACARS', aircraft_id='TAILB', lon=261.),
+                 report(3, 330, station_id='FLT9', aircraft_id='', lon=262.),
+                 report(4, 333, station_id='MASKSTID', aircraft_id='', lon=263.)],
+                [level(1, p=500.), level(2, p=510.), level(3, p=520.), level(4, p=530.)],
+                rates=[12.5, None, None, None])
+    out = load(tmp_path, variables=('t',))
+    by_rt = {int(rt): i for i, rt in enumerate(out['report_type'][0])}
+    # UFO: the raw SID is the record key -- no ACID swap, no shared KX130
+    assert out['bias_tail'][0][by_rt[433]] == 'N123'
+    assert out['bias_tail'][0][by_rt[330]] == 'FLT9'
+    assert sorted(out['bias_tail'][0][out['report_type'][0] == 333].tolist()) == ['ACARS', 'MASKSTID']
+    assert out['altitude_rate'][0][by_rt[433]] == pytest.approx(12.5)
+    assert np.isnan(out['altitude_rate'][0][by_rt[330]])
+
+
+def test_missing_altitude_rate_column_reads_as_nan(tmp_path):
+    write_cycle(tmp_path, T0, [report(1, 433)], [level(1)])
+    out = load(tmp_path, variables=('t',))
+    assert np.isnan(out['altitude_rate'][0]).all()
+
+
+def _bias_exp(tmp_path, **bc):
+    import aircraft_bias
+    return _aircraft_exp(tmp_path, aircraft_variables=['temperature'], aircraft_bias_correction=
+                         aircraft_bias.validate_config({'enabled': True, 'minimal_required_obs_number': 0, **bc}))
+
+
+def test_get_aircraft_bias_correction_off_installs_nothing(tmp_path):
+    write_cycle(tmp_path, T0, [report(1, 433)], [level(1)], rates=[5.])
+    exp = _aircraft_exp(tmp_path, aircraft_variables=['temperature'])
+    traj = utils.get_aircraft(exp, _FakeModel(), utils.get_logger(), _NearestGrid([260.]),
+                              {'step_lo': [0], 'alpha': [0.], 'n_steps': 1})
+    assert 'bias_t' not in traj and '_aircraft_bias_state' not in exp
+
+
+def test_get_aircraft_bias_correction_tables_and_corrected_innovation(tmp_path):
+    """Cold start: the bias is 0 and only a climb at >= 30 m/s has its error
+    x1.5 (GDASApp). With coefficients (raw UFO units) the innovation is
+    O - bias - H(x), bias = c0 + c1 r + c2 r^2, r uncapped."""
+    write_cycle(tmp_path, T0,
+                [report(1, 433, station_id='A', lon=10.), report(2, 533, station_id='B', lon=10.)],
+                [level(1, p=500., t=-20.), level(2, p=520., t=-20.)], rates=[35., -40.])
+    run = lambda exp: utils.get_aircraft(exp, _FakeModel(), utils.get_logger(), _NearestGrid([10.]),
+                                         {'step_lo': [0], 'alpha': [0.], 'n_steps': 1})
+    plain = run(_aircraft_exp(tmp_path, aircraft_variables=['temperature']))
+    exp = _bias_exp(tmp_path)
+    traj = run(exp)
+    assert exp['_aircraft_bias_state'] == {}
+    order = [traj['meta']['bias_tail'][0][i] for i in range(2)]
+    factor = {'A': 1.5, 'B': 1.0}  # A climbs at 35 m/s; B's descent is not inflated
+    np.testing.assert_allclose(traj['error_t'][0].numpy(), plain['error_t'][0].numpy() * [factor[t] for t in order],
+                               rtol=1e-6)
+    decoded = {'t': torch.full((5, 1), 250.)}
+    innov0 = utils._compute_aircraft_observation_diagnostics_at_time(None, decoded, traj, None, 0)['t'][0]
+    np.testing.assert_allclose(innov0.numpy(), 253.15 - 250., atol=1e-4)  # float32
+    # new tails: prior variance = the largest variance (10) for every predictor,
+    # held in the optimizer's scaled units (x rate_scale^2k)
+    np.testing.assert_allclose(traj['bias_t']['window']['prior_variance'], 10.)
+    np.testing.assert_allclose(traj['bias_t']['prior_variance'][0].numpy(), [10., 1e3, 1e5], rtol=1e-6)
+
+    exp = _bias_exp(tmp_path)
+    entry = {'coef': [0.5, 0.02, 0.001], 'analysis_variance': [0.01, 1e-4, 1e-6], 'n_obs': 50, 'n_updates': 1}
+    exp['_aircraft_bias_state'] = {'A': dict(entry), 'B': dict(entry)}
+    traj = run(exp)
+    expected_bias = {'A': 0.5 + 0.02 * 35. + 0.001 * 35. ** 2, 'B': 0.5 + 0.02 * -40. + 0.001 * 40. ** 2}
+    innov = utils._compute_aircraft_observation_diagnostics_at_time(None, decoded, traj, None, 0)['t'][0]
+    order = [traj['meta']['bias_tail'][0][i] for i in range(2)]
+    np.testing.assert_allclose(innov.numpy(), [3.15 - expected_bias[t] for t in order], atol=1e-4)
+    # carried tails (50 > 20 obs last time): V = 1.1 A + 1e-6
+    np.testing.assert_allclose(traj['bias_t']['window']['prior_variance'][0],
+                               [1.1 * 0.01 + 1e-6, 1.1 * 1e-4 + 1e-6, 1.1 * 1e-6 + 1e-6])
+    # the bias is differentiable in beta: d innovation / d beta = -predictors
+    beta = traj['bias_t']['beta'].clone().requires_grad_(True)
+    traj['bias_t']['beta'] = beta
+    utils._compute_aircraft_observation_diagnostics_at_time(None, decoded, traj, None, 0)['t'][0].sum().backward()
+    pred = traj['bias_t']['predictors'][0].numpy()
+    idx = traj['bias_t']['tail_idx'][0].numpy()
+    expected = np.zeros_like(beta.detach().numpy())
+    for i in range(2):
+        expected[idx[i]] -= pred[i]
+    np.testing.assert_allclose(beta.grad.numpy(), expected, rtol=1e-6)
