@@ -432,26 +432,17 @@ def test_observations_aircraft_resolved_to_flat_keys(tmp_path):
     assert exp['aircraft_quality_mark_max'] == {'t': 3, 'u': 3, 'v': 3, 'q': 9}
     assert exp['aircraft_report_types'] == [333]
     assert exp['aircraft_frozen_qc'] is True
-    # default qc_reference gdasapp: no WindDirAngleDiff
-    assert exp['aircraft_qc_reference'] == 'gdasapp'
-    assert exp['aircraft_wind_direction_check'] is None
-
-
-def test_observations_aircraft_ufo_gfs_qc_reference(tmp_path):
-    exp, _ = utils.load_config(_aircraft_config(tmp_path, qc_reference='ufo_gfs_qc'))
-    assert exp['aircraft_qc_reference'] == 'ufo_gfs_qc'
-    assert exp['aircraft_wind_direction_check'] == utils.AIRCRAFT_WIND_DIRECTION_CHECK
-    # an explicit check is kept under either reference
-    exp, _ = utils.load_config(_aircraft_config(tmp_path, wind_direction_check={'max_angle_deg': 40.0}))
-    assert exp['aircraft_wind_direction_check'] == {'max_angle_deg': 40.0, 'minimum_uv': 3.5}
+    # GDASApp defaults resolved in full
+    assert exp['aircraft_error_std']['t'][130][800.] == 1.7 and exp['aircraft_error_std']['u'][235] == 3.0
+    assert exp['aircraft_error_inflation']['t_climb'] == {'min_rate_ms': 30., 'factor': 1.5}
+    assert exp['aircraft_wind_gross_check']['cgross'][233] == 7.5
 
 
 def test_observations_aircraft_scalar_and_null_quality_mark(tmp_path):
     exp, _ = utils.load_config(_aircraft_config(tmp_path, quality_mark_max=None))
     assert exp['aircraft_quality_mark_max'] == {'t': None, 'u': None, 'v': None, 'q': None}
-    exp, _ = utils.load_config(_aircraft_config(tmp_path, quality_mark_max=5, wind_direction_check=None))
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, quality_mark_max=5))
     assert exp['aircraft_quality_mark_max'] == {'t': 5, 'u': 5, 'v': 5, 'q': 5}
-    assert exp['aircraft_wind_direction_check'] is None
 
 
 def test_observations_aircraft_disabled_by_default(tmp_path):
@@ -465,14 +456,23 @@ def test_observations_aircraft_disabled_by_default(tmp_path):
     ({'path': './psobs'}, 'aifs', 'acft_profiles parquet archive, not the psobs'),
     ({'variables': ['pressure']}, 'aifs', 'subset of'),
     ({'variables': []}, 'aifs', 'non-empty'),
-    ({'qc_reference': 'gsi'}, 'aifs', 'qc_reference must be one of'),
+    # removed 2026-12-09 with UFO aircraft_gfs_qc.yaml's QC: now unknown keys
+    ({'qc_reference': 'gdasapp'}, 'aifs', 'unknown keys'),
+    ({'wind_direction_check': None}, 'aifs', 'unknown keys'),
     ({'quality_mark_max': {'w': 3}}, 'aifs', 'quality_mark_max keys'),
     ({'quality_mark_max': -1}, 'aifs', 'non-negative integer'),
     ({'bg_check': {'t': {'absolute': 5.}}}, 'aifs', "'threshold' key"),
     ({'bg_check': {'u': {'threshold': 6., 'limit': 1.}}}, 'aifs', 'unknown keys'),
-    ({'physical_bounds': {'t': [300., 200.]}}, 'aifs', 'min < max'),
-    ({'wind_direction_check': {'max_angle_deg': 270.}}, 'aifs', r'\(0, 180\]'),
-    ({'wind_min_pressure_hpa': -1.}, 'aifs', 'positive and finite'),
+    ({'physical_bounds': {'t': [195., 327.]}}, 'aifs', 'unknown keys'),
+    ({'error_std': {'t': {230: 1.0}}}, 'aifs', 'ObsType integer in 100-199'),
+    ({'error_std': {'w': {230: 1.0}}}, 'aifs', 'error_std keys'),
+    ({'error_inflation': {'t_climb': {'min_rate_ms': 30.}}}, 'aifs', 'exactly the keys'),
+    ({'error_inflation': {'quality_mark': {'marks': [3], 'factor': 0.}}}, 'aifs', 'factor must be a positive'),
+    ({'bg_check': {'t': {'threshold': 7., 'quality_marks': 3}}}, 'aifs', 'list of integer quality marks'),
+    ({'wind_gross_check': {'cgross': {130: 6.}}}, 'aifs', 'wind ObsTypes'),
+    ({'wind_gross_check': {'error_min': 7.}}, 'aifs', 'error_min must not exceed error_max'),
+    ({'wind_gross_check': {'bogus': 1}}, 'aifs', 'wind_gross_check has unknown keys'),
+    ({'time_tolerance_hours': -1.}, 'aifs', 'positive and finite'),
     ({'bogus': 1}, 'aifs', 'unknown keys'),
     ({'vertical_interpolation': 'linear'}, 'aifs', "'exact', 'nearest', or 'log-linear'"),
     ({'pressure_match_tolerance_hpa': 0.}, 'aifs', 'pressure_match_tolerance_hpa must be positive'),
@@ -515,7 +515,7 @@ def test_observations_aircraft_bias_correction_resolved(tmp_path):
     assert bc['minimal_required_obs_number'] == 20 and bc['variance_range'] == [1.0e-6, 10.0]
     assert bc['inflation_ratio'] == 1.1 and bc['inflation_ratio_small'] == 2.0
     assert bc['largest_analysis_variance'] == 1.0e4 and bc['new_record_variance'] == 1.0e4
-    assert bc['rate_error_threshold_ms'] == 30.0 and bc['rate_error_factor'] == 1.5
+    assert 'rate_error_threshold_ms' not in bc  # moved to error_inflation.t_climb
     assert bc['learn_rate'] == 0.01
     # one 24 h window (n_verif 4 x 6 h), no cycling: each ob in one window
     assert bc['hessian_factor'] == 1.0 and bc['hessian_factor_source'].startswith('overlap: no cycling')

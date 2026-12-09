@@ -294,41 +294,30 @@ exp:
 
     # aircraft (AIRCAR/AIRCFT temperature/wind/humidity) -- omit this block
     # or leave `enabled: False` to skip aircraft entirely. Same supported
-    # backends as raobs. QC and observation errors follow one of two JEDI
-    # references, `qc_reference` (see src/aircraft_parquet.py and
+    # backends as raobs. QC and observation errors follow the operational
+    # GDASApp aircraft.yaml.j2 (see src/aircraft_parquet.py and
     # docs/integrate_multiple_parquetobs.md):
-    # 'gdasapp' (default) -- the operational GDASApp aircraft.yaml.j2:
-    #   errors: t pressure tables for ObsType 130 / 131,133,135 / 132 / 134;
-    #     u/v 230: 3.6, 231: 3.0, 233: 2.5, 234/235: 3.0 m/s, a table for
-    #     232 (other types: no error, rejected); q as 'ufo_gfs_qc' below
-    #   inflations: QM 3/7 x1.2; t x1.2 at p <= 100 hPa, x10 for 130 at
-    #     p >= 500 hPa, x1.5 where the altitude rate >= 30 m/s (VarBC on or
-    #     off; bias_correction.rate_error_*); u/v x1.2 at p <= 50 hPa
-    #   read-time: no bounds checks
-    #   vs. the model: |O-B| > 7 (t, bias-corrected) or 8 (q) x error, x0.7
-    #     for QM 3 (t) / 3,7 (q); winds WindsSPDBCheck: vector O-B >
+    #   errors (error_std): t pressure tables for ObsType 130 / 131,133,135
+    #     / 132 / 134; u/v 230: 3.6, 231: 3.0, 233: 2.5, 234/235: 3.0 m/s, a
+    #     table for 232 (other types: no error, rejected); q ObsType 133
+    #     only, relative (table x observed q, UFO aircraft_gfs_qc.yaml's)
+    #   inflations (error_inflation): QM 3/7 x1.2; t x1.2 at p <= 100 hPa,
+    #     x10 for 130 at p >= 500 hPa, x1.5 where the altitude rate >= 30
+    #     m/s (VarBC on or off); u/v x1.2 at p <= 50 hPa
+    #   read-time: PREPBUFR quality mark <= quality_mark_max (default 3;
+    #     GDASApp itself accepts wind/q QM 4-8); no bounds checks
+    #   vs. the model (bg_check, wind_gross_check): |O-B| > 7 (t,
+    #     bias-corrected) or 8 (q) x error, x0.7 for QM 3 (t) / 3,7 (q);
+    #     winds WindsSPDBCheck: vector O-B >
     #     cgross x error clamped to [1.4, 6.1] m/s, cgross 6.0/6.5/7.0/7.5/
     #     7.5/7.5 for 230-235, x0.7 for QM 3
     #   not implemented: ObsErrorFactorPressureCheck, SurfaceWindScaling-
     #     Pressure, the AIREP 'KX130' VarBC record
-    # 'ufo_gfs_qc' -- JEDI UFO's test config test/testinput/instrumentTests/
-    #   Aircraft_obs/aircraft_gfs_qc.yaml (the acftexp1-7 runs of 2026-12):
-    #   errors: t 2.0 K, with pressure tables for ObsType 130 / 131,133 / 132;
-    #     u/v a pressure table, then 230: 3.6, 231: 3.0, 233: 2.5 m/s and a
-    #     table for 232; q only for 133, relative (table x observed q)
-    #   read-time: t 195-327 K, q 1e-7-0.035 kg/kg, |u|,|v| <= 130 m/s,
-    #     speed <= 130 m/s, winds rejected above 126 hPa
-    #   vs. the model: |O-B| > 7 (t), 6 or 19 m/s (u/v), 8 (q) x error;
-    #     wind direction differing from the model's by > 50 degrees
-    #   the altitude-rate x1.5 only with bias_correction enabled
-    # Both: PREPBUFR quality marks above quality_mark_max (default 3) are
-    # rejected (GDASApp itself accepts wind/q QM 4-8).
     # Every archive level is its own point observation at its own drift
     # position/time/pressure; the forward operator interpolates the model
     # horizontally there and log-linearly in pressure (JEDI VertInterp).
     aircraft:
       enabled: False
-      #qc_reference: gdasapp  # or ufo_gfs_qc
       # path (required when enabled): root of the SEPARATE acft_profiles
       # PREPBUFR parquet archive (prepbufr_acft_profiles_parquet) -- NOT the
       # psobs/raobs archive, whose own AIRCAR/AIRCFT classes hold the same
@@ -344,28 +333,75 @@ exp:
       #time_tolerance_hours: null # default dt_obs/2 (tiles the window, like raobs)
       # quality_mark_max: max accepted PREPBUFR quality mark -- one integer
       # for every variable, or per variable {t, u, v, q}; null disables the
-      # check (aircraft_gfs_qc.yaml itself has no quality-mark filter).
-      # Default 3 (GSI/GDAS use QM <= 3 too). Note: almost all aircraft
+      # check. Default 3 for every variable (GSI's limit; GDASApp agrees for
+      # t but rejects only QM 9-15 for u/v/q). Note: almost all aircraft
       # humidity in the 2015 archive has QM 9 (monitored only in GSI), so
       # with the default no humidity is assimilated; {q: 9} turns it on.
       #quality_mark_max: 3
-      # The next five keys default to the qc_reference preset; setting one
-      # overrides it. Read-time checks ('ufo_gfs_qc' values shown; 'gdasapp'
-      # has none -- physical_bounds there adds checks for the listed vars):
-      #physical_bounds: {t: [195., 327.], q: [1.e-7, 0.034999999], u: [-130., 130.], v: [-130., 130.]}
-      #wind_min_pressure_hpa: 126. # null disables
-      #wind_speed_max: 130. # null disables
-      # Background check per variable: reject |O-B| > min(absolute,
-      # threshold * error); a variable set to null disables its check
-      # ('ufo_gfs_qc' values shown; 'gdasapp': {t: {threshold: 7.0}, u: null,
-      # v: null, q: {threshold: 8.0}}, with its QM-3 x0.7 and WindsSPDBCheck
-      # for winds, neither configurable).
-      #bg_check: {t: {threshold: 7.0}, u: {threshold: 6.0, absolute: 19.0}, v: {threshold: 6.0, absolute: 19.0}, q: {threshold: 8.0}}
-      # UFO WindDirAngleDiff check (null disables; 'ufo_gfs_qc' default,
-      # 'gdasapp' null): reject u and v where observed and model wind
-      # directions differ by more than max_angle_deg, unless both observed
-      # components are < minimum_uv.
-      #wind_direction_check: {max_angle_deg: 50.0, minimum_uv: 3.5}
+      # Observation errors (GDASApp aircraft.yaml.j2 values; the values shown
+      # below are the code defaults). Per variable,
+      # per UFO ObsType (t/q: 100 + report_type % 100, u/v: 200 + ...): a
+      # constant, or a {hPa: error} table, LINEAR in pressure (UFO
+      # ObsErrorModelStepwiseLinear; raobs tables are ln p), held at the
+      # ends. Setting a variable replaces its whole dict; a type left out
+      # gets no error and is not used. q values are fractions of the
+      # observed q (only ObsType 133).
+      #error_std:
+      #  t:
+      #    130: {1000: 2.5, 950: 2.3, 900: 2.1, 850: 1.9, 800: 1.7}       # AIREP/PIREP
+      #    131: &amdar_t_err {1000: 1.4706, 950: 1.3529, 900: 1.2353, 850: 1.1176, 800: 1.0}  # AMDAR
+      #    132: {1100: 1.2, 1000: 1.2, 950: 1.1, 900: 0.9, 850: 0.8, 350: 0.8, 300: 0.9,
+      #          250: 1.2, 200: 1.2, 150: 1.0, 100: 0.8, 75: 0.8, 50: 0.9, 40: 0.95,
+      #          30: 1.0, 20: 1.25, 10: 1.5}                               # RECON
+      #    133: *amdar_t_err                                               # MDCRS
+      #    134: {1000: 1.5, 950: 1.35, 900: 1.25, 850: 1.10, 800: 1.0, 600: 1.3,
+      #          400: 1.7, 75: 1.e+9}                                      # TAMDAR
+      #    135: *amdar_t_err                                               # Canadian AMDAR
+      #  u: &acft_wind_err
+      #    230: 3.6
+      #    231: 3.0
+      #    232: {1100: 2.4, 700: 2.4, 650: 2.5, 600: 2.6, 550: 2.7, 500: 2.8, 450: 2.95,
+      #          400: 3.1, 350: 3.25, 300: 3.4, 250: 3.175, 200: 2.95, 150: 2.725,
+      #          100: 2.5, 75: 2.6, 50: 2.7}
+      #    233: 2.5
+      #    234: 3.0
+      #    235: 3.0
+      #  v: *acft_wind_err
+      #  q:
+      #    133: {1100: .19455, 1050: .19062, 1000: .18488, 950: .17877, 900: .17342,
+      #          850: .16976, 800: .16777, 750: .16696, 700: .16605, 650: .16522,
+      #          600: .16637, 550: .17086, 500: .17791, 450: .18492, 400: .18996,
+      #          350: .19294, 300: .19447, 250: .19597, 200: .19748, 150: .19866,
+      #          100: .19941, 75: .19979, 50: .19994, 40: .19999, 30: .2}
+      # Error inflations (GDASApp): each entry multiplies the error where its
+      # condition holds (bounds inclusive); null disables it, a set entry
+      # needs all of its keys.
+      #error_inflation:
+      #  quality_mark: {marks: [3, 7], factor: 1.2}                  # t/u/v/q
+      #  t_upper: {max_pressure_hpa: 100., factor: 1.2}              # t at p <= 100 hPa
+      #  wind_upper: {max_pressure_hpa: 50., factor: 1.2}            # u/v at p <= 50 hPa
+      #  t_low_level_types: {obs_types: [130], min_pressure_hpa: 500., factor: 10.}  # AIREP t at p >= 500 hPa
+      #  t_climb: {min_rate_ms: 30., factor: 1.5}                    # t where the altitude rate >= 30 m/s
+      # Background check per variable (GDASApp): reject |O-B| > min(absolute,
+      # threshold x f x error), f = quality_mark_factor for the listed
+      # quality marks; t tests the bias-corrected O-B. null disables a
+      # variable; winds use wind_gross_check instead.
+      #bg_check:
+      #  t: {threshold: 7.0, quality_marks: [3], quality_mark_factor: 0.7}
+      #  u: null
+      #  v: null
+      #  q: {threshold: 8.0, quality_marks: [3, 7], quality_mark_factor: 0.7}
+      # GDASApp wind gross check (UFO WindsSPDBCheck): reject u (v) where the
+      # vector O-B > c x clamp(error, error_min, error_max) (and its own O-B
+      # is not 0), c = cgross[wind ObsType] x quality_mark_factor for the
+      # listed quality marks; types not listed are not checked. null
+      # disables it; set keys replace the default's.
+      #wind_gross_check:
+      #  cgross: {230: 6.0, 231: 6.5, 232: 7.0, 233: 7.5, 234: 7.5, 235: 7.5}
+      #  error_min: 1.4
+      #  error_max: 6.1
+      #  quality_marks: [3]
+      #  quality_mark_factor: 0.7
       #capacity: null # per-slot point padding; default the largest slot
       #frozen_qc: False # same meaning as observations.raobs.frozen_qc
       # vertical_interpolation: 'log-linear' (default; JEDI VertInterp, as
@@ -391,16 +427,14 @@ exp:
       # (beta - previous beta)^2 / V with UFO's per-tail prior variance V
       # (previous analysis variance x inflation_ratio, capped by
       # variance_range; new tails start at the largest variance). Error
-      # x rate_error_factor where r >= rate_error_threshold_ms (GDASApp;
-      # with qc_reference gdasapp applied whether or not VarBC is enabled).
+      # x1.5 where r >= 30 m/s (GDASApp) is error_inflation.t_climb above,
+      # applied whether or not VarBC is enabled.
       # Coefficients/variances are written per cycle to
       # <date>_aircraft_bias_<window>h<suffix>_<n>it.json; a restart reads
       # the previous cycle's file from rpath (ic_suffix naming).
       #bias_correction:
       #  enabled: False
       #  predictors: [constant, rate, rate2]
-      #  rate_error_threshold_ms: 30.
-      #  rate_error_factor: 1.5
       #  minimal_required_obs_number: 20  # <= this many usable t obs in the window: applied, not updated
       #  variance_range: [1.0e-6, 10.]    # prior variance limits (raw units)
       #  largest_analysis_variance: 1.0e4

@@ -1,8 +1,7 @@
 """_compute_aircraft_observation_diagnostics_at_time: the aircraft forward
-operator's QC (UFO aircraft_gfs_qc.yaml's Background Check and
-WindDirAngleDiff; GDASApp's QM-3 thresholds and WindsSPDBCheck), frozen QC,
-and the gradient of the aircraft Jo term -- on hand-built single-level
-trajectories, so every O-B is known exactly."""
+operator's QC (GDASApp's Background Check with its QM-3 thresholds and
+WindsSPDBCheck), frozen QC, and the gradient of the aircraft Jo term -- on
+hand-built single-level trajectories, so every O-B is known exactly."""
 
 import math
 
@@ -51,36 +50,6 @@ def test_background_check_uses_min_of_absolute_and_relative_limit():
 def test_temperature_check_has_no_absolute_limit():
     traj = _traj({'t': [6.9, 7.1]}, {'t': 1.}, bg_check_threshold_t=7.0)
     assert _run(traj, {'t': torch.zeros(1, 2, dtype=torch.float64)})['t'][3].tolist() == [True, False]
-
-
-def test_wind_direction_difference_matches_ufo_formula():
-    deg = 180. / math.pi
-    u_o, v_o, u_m, v_m = 3., -4., -1., 2.
-    expected = abs(math.atan2(-u_o, -v_o) * deg - math.atan2(-u_m, -v_m) * deg)
-    expected = min(expected, abs(expected - 360.), abs(expected + 360.))
-    got = utils._wind_direction_difference_deg(*(torch.tensor([x]) for x in (u_o, v_o, u_m, v_m)), 3.5)
-    assert got.item() == pytest.approx(expected, abs=1e-4)
-    # 170 deg apart either way round the circle -> 20 deg
-    a, b = math.radians(170.), math.radians(-170.)
-    got = utils._wind_direction_difference_deg(
-        torch.tensor([-10. * math.sin(a)]), torch.tensor([-10. * math.cos(a)]),
-        torch.tensor([-10. * math.sin(b)]), torch.tensor([-10. * math.cos(b)]), 3.5)
-    assert got.item() == pytest.approx(20., abs=1e-3)
-
-
-def test_wind_direction_check_rejects_both_components_and_spares_calm_winds():
-    # point 0: obs from the south, model from the north (180 deg) -> both rejected
-    # point 1: same directions but both observed components < 3.5 -> difference 0, kept
-    # point 2: 30 deg apart -> kept
-    rot = math.radians(30.)
-    obs = {'u': [0., 3., 10. * math.sin(rot)], 'v': [10., -3., 10. * math.cos(rot)]}
-    traj = _traj(obs, {'u': 3., 'v': 3.}, bases=('u', 'v'),
-                 wind_direction_check={'max_angle_deg': 50.0, 'minimum_uv': 3.5})
-    decoded = {'u': torch.tensor([[0., 3., 0.]], dtype=torch.float64),
-               'v': torch.tensor([[-10., 3., 10.]], dtype=torch.float64)}
-    results = _run(traj, decoded)
-    assert results['u'][3].tolist() == [False, True, True]
-    assert results['v'][3].tolist() == [False, True, True]
 
 
 def test_background_check_scale_tightens_per_point():

@@ -26,11 +26,6 @@ def test_predictors_raw_uncapped_and_missing_rate():
     np.testing.assert_allclose(pred, np.stack([np.ones(4), r, r * r], axis=-1))
 
 
-def test_rate_error_factor_climbs_only():
-    rate = np.array([np.nan, 29.9, 30., 50., -50.])
-    np.testing.assert_allclose(ab.rate_error_factor(rate, cfg()), [1., 1., 1.5, 1.5, 1.])
-
-
 def test_predictor_subset_keeps_canonical_order_and_scales():
     c = cfg(predictors=['rate2', 'constant'])
     assert c['predictors'] == ['constant', 'rate2']
@@ -66,7 +61,8 @@ def test_build_window_tables():
     tail = np.array([['A', 'A', 'A', 'B', '', 'A']], dtype=object)
     rate = np.array([[0., 10., 35., 0., 0., 0.]])
     usable = np.array([[True, True, True, True, True, False]])
-    error = np.full((1, 6), 2.)
+    # errors as the reader hands them over: 2 K, already x1.5 for the climb
+    error = np.array([[2., 2., 3., 2., 2., 2.]])
     state = {'A': {'coef': [0.5, 0.01, 0.0], 'analysis_variance': [0.1, 0.1, 0.1], 'n_obs': 30, 'n_updates': 3}}
     w = ab.build_window(state, c, tail, rate, usable, error)
     assert w['tails'] == ['A', 'B']
@@ -74,8 +70,8 @@ def test_build_window_tables():
     assert w['n_obs'].tolist() == [3, 1]
     assert w['update'].tolist() == [True, False]  # B: 1 <= 2 obs
     np.testing.assert_allclose(w['beta_prior'], [[0.5, 0.01, 0.0], [0., 0., 0.]])
-    np.testing.assert_allclose(w['error_factor'], [[1., 1., 1.5, 1., 1., 1.]])
-    # A's Hessian: errors 2, 2, 3 (x1.5); predictors [1,0,0], [1,10,100], [1,35,1225]
+    # A's Hessian uses the errors as given (not inflated again): 2, 2, 3;
+    # predictors [1,0,0], [1,10,100], [1,35,1225]
     h = np.array([1 / 4 + 1 / 4 + 1 / 9, 100 / 4 + 35 ** 2 / 9, 100 ** 2 / 4 + 1225 ** 2 / 9])
     np.testing.assert_allclose(w['hessian'][0], h)
     np.testing.assert_allclose(w['hessian'][1], [1 / 4, 0., 0.])

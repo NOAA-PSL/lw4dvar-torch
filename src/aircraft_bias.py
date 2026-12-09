@@ -30,12 +30,9 @@ The prior variance V is UFO's `ObsBiasCovariance`, per tail and predictor:
     is frozen (UFO sets V to the smallest variance) and keeps A; otherwise
     A = 1 / (1/V + H), H = sum of p_k^2 / error^2 over its usable t obs
     (the diagonal of H^T R^-1 H), or largest_analysis_variance if H = 0.
-  - the GDASApp error filter: error x1.5 where r >= 30 m/s (climbs only).
-    With observations.aircraft.qc_reference 'gdasapp' (default) it is
-    applied at read time, VarBC on or off (aircraft_parquet.
-    gdasapp_error_inflation, using rate_error_threshold_ms /
-    rate_error_factor from this block); with 'ufo_gfs_qc' only here, with
-    VarBC on.
+  - H uses the t errors as the reader gives them, with every inflation
+    (observations.aircraft.error_inflation, incl. GDASApp's x1.5 where
+    r >= 30 m/s, `t_climb` -- applied VarBC on or off, as in GDASApp).
 
 Coefficients and variances are kept in UFO's raw units (K, K/(m/s),
 K/(m/s)^2). Internally the optimizer works on beta scaled by rate_scale_ms
@@ -77,9 +74,6 @@ STATE_FORMAT = 'ufo-varbc-1'
 DEFAULTS = {
     'enabled': False,
     'predictors': list(PREDICTORS),
-    # GDASApp error filter: error x rate_error_factor where rate >= threshold
-    'rate_error_threshold_ms': 30.0,
-    'rate_error_factor': 1.5,
     # UFO `obs bias.covariance` (GDASApp aircraft values)
     'minimal_required_obs_number': 20,
     'variance_range': [1.0e-6, 10.0],
@@ -123,11 +117,11 @@ def validate_config(cfg):
             f"observations.aircraft.bias_correction.predictors must be a non-empty, duplicate-free "
             f"subset of {list(PREDICTORS)}, got {out['predictors']!r}")
     out['predictors'] = [p for p in PREDICTORS if p in predictors]  # canonical order
-    for name in ('rate_error_threshold_ms', 'largest_analysis_variance', 'rate_scale_ms', 'learn_rate'):
+    for name in ('largest_analysis_variance', 'rate_scale_ms', 'learn_rate'):
         _positive(out, name)
     if out['hessian_factor'] is not None:
         _positive(out, 'hessian_factor')
-    for name in ('rate_error_factor', 'inflation_ratio', 'inflation_ratio_small'):
+    for name in ('inflation_ratio', 'inflation_ratio_small'):
         _positive(out, name, 1.0, strict=False)
     if out['new_record_variance'] is None:
         out['new_record_variance'] = out['largest_analysis_variance']
@@ -187,14 +181,6 @@ def predictors(rate, cfg):
     r = np.where(np.isfinite(rate), np.asarray(rate, dtype=np.float64), 0.0)
     columns = {'constant': np.ones_like(r), 'rate': r, 'rate2': r * r}
     return np.stack([columns[p] for p in cfg['predictors']], axis=-1)
-
-
-def rate_error_factor(rate, cfg):
-    """GDASApp's error inflation: x rate_error_factor where rate >=
-    rate_error_threshold_ms (a climb; descents are not inflated)."""
-    rate = np.asarray(rate, dtype=np.float64)
-    hit = np.isfinite(rate) & (rate >= cfg['rate_error_threshold_ms'])
-    return np.where(hit, cfg['rate_error_factor'], 1.0)
 
 
 def empty_state():
@@ -274,18 +260,15 @@ def prior_variances(state, tails, cfg):
     return V, A
 
 
-def build_window(state, cfg, tail, rate, usable_t, error_t, error_includes_rate_factor=False):
+def build_window(state, cfg, tail, rate, usable_t, error_t):
     """Per-window tables, all numpy. Inputs are (n_slots, capacity) arrays:
     `tail` (object, '' = none), `rate` (m/s, NaN = missing), `usable_t`
-    (read-time-usable t points) and `error_t` (the t ob errors before the
-    rate inflation, which this function returns as `error_factor`; with
-    `error_includes_rate_factor`, the errors already inflated -- qc_reference
-    'gdasapp' inflates at read time -- so H does not apply it again).
+    (read-time-usable t points) and `error_t` (the t ob errors, with every
+    inflation already applied by the reader).
 
     Returns a dict:
       'tails' (list of str); 'tail_idx' (n_slots, capacity) int, -1 where not
       corrected; 'predictors' (n_slots, capacity, n_pred) raw;
-      'error_factor' (n_slots, capacity) GDASApp rate inflation;
       'n_obs' (n_tail,) usable t obs this window; 'update' (n_tail,) bool;
       'beta_prior', 'prior_variance', 'carried_variance', 'analysis_variance'
       (n_tail, n_pred) raw units; 'hessian' (n_tail, n_pred)."""
@@ -298,13 +281,10 @@ def build_window(state, cfg, tail, rate, usable_t, error_t, error_includes_rate_
     for pos in zip(*np.nonzero(has_id)):
         tail_idx[pos] = index.get(tail[pos], -1)
     pred = predictors(rate, cfg)
-    error_factor = rate_error_factor(rate, cfg)
     n_pred = pred.shape[-1]
     used = (tail_idx >= 0) & usable_t
     n_obs = np.bincount(tail_idx[used], minlength=len(tails))
     err = np.asarray(error_t, dtype=np.float64)[used]
-    if not error_includes_rate_factor:
-        err = err * error_factor[used]
     hessian = np.zeros((len(tails), n_pred))
     np.add.at(hessian, tail_idx[used], pred[used] ** 2 / (err ** 2)[:, None])
     # None only where load_config did not resolve it (direct callers/tests)
@@ -324,7 +304,6 @@ def build_window(state, cfg, tail, rate, usable_t, error_t, error_includes_rate_
         'tails': tails,
         'tail_idx': tail_idx,
         'predictors': pred,
-        'error_factor': error_factor,
         'n_obs': n_obs,
         'update': update,
         'beta_prior': beta_prior,

@@ -2,26 +2,24 @@
 PREPBUFR parquet archive (`prepbufr_acft_profiles_parquet`) -- temperature,
 horizontal wind and specific humidity, as flat per-slot point sets.
 
-The read-time QC and observation errors follow one of two JEDI references,
-chosen by `qc_reference` (observations.aircraft.qc_reference):
+The observation errors are configurable (observations.aircraft.error_std
+and .error_inflation, like raobs's error_std) and default to the
+operational GDASApp/jcb-gdas `aircraft.yaml.j2`: its error assignments per
+ObsType (AIRCRAFT_ERROR_STD; no default error: every type 130-135 /
+230-235 has its own rule) and its error inflations
+(AIRCRAFT_ERROR_INFLATION: QM 3/7 x1.2; t x1.2 at p <= 100 hPa, x10 for
+AIREP (130) at p >= 500 hPa, x1.5 where the altitude rate >= 30 m/s; winds
+x1.2 at p <= 50 hPa). Like
+GDASApp there are no read-time bounds checks; the only read-time QC is the
+PREPBUFR quality-mark limit (ours: QM <= 3, as GSI; GDASApp rejects only QM
+9-15 for winds and humidity).
 
-- 'gdasapp' (default): the operational GDASApp/jcb-gdas
-  `parm/atm/obs/config/aircraft.yaml.j2` -- its error assignments per
-  ObsType (no default error: every type 130-135 has its own rule) and its
-  error inflations (QM 3/7 x1.2; t x1.2 at p <= 100 hPa, x10 for AIREP (130)
-  at p >= 500 hPa, x1.5 where the altitude rate >= 30 m/s; winds x1.2 at
-  p <= 50 hPa). It has no read-time bounds checks.
-- 'ufo_gfs_qc': JEDI UFO's test config
-  `test/testinput/instrumentTests/Aircraft_obs/aircraft_gfs_qc.yaml` -- a 2.0
-  K / wind pressure-table default error, the Bounds Checks (t, q, u/v,
-  speed, winds above 126 hPa) and no inflations.
-
-Humidity errors are the same in both (aircraft_gfs_qc.yaml's: ObsType 133
-only, relative to the observed q); GDASApp's humidity errors are relative
-to the model's saturation q via ObsErrorFactorPressureCheck, not
-implemented (no aircraft humidity passes the quality-mark check in the
-2015 archive). The background-dependent checks need H(x) and live in the
-forward operator (`_compute_aircraft_observation_diagnostics_at_time`,
+Humidity errors are JEDI UFO's aircraft_gfs_qc.yaml ones (ObsType 133 only,
+relative to the observed q); GDASApp's are relative to the model's
+saturation q via ObsErrorFactorPressureCheck, not implemented (no aircraft
+humidity passes the quality-mark check in the 2015 archive). The
+background-dependent checks need H(x) and live in the forward operator
+(`_compute_aircraft_observation_diagnostics_at_time`,
 long_window_4dvar_utils.py). See docs/integrate_multiple_parquetobs.md.
 
 Archive facts this reader relies on (checked against the real archive,
@@ -59,102 +57,152 @@ import prepbufr_parquet_common as common
 DEFAULT_AIRCRAFT_CLASSES = ('AIRCAR', 'AIRCFT')
 
 # Read-time QC bit masks (per variable, per point). Zero means the available
-# observation passed every read-time check.
+# observation passed every read-time check. Bits 2, 4 and 8 held UFO
+# aircraft_gfs_qc.yaml's bounds / wind-pressure / wind-speed checks (removed
+# 2026-12-09) and stay unused, so the remaining bits keep their meaning in
+# older diagnostics files.
 QC_QUALITY_MARK = 1
-QC_PHYSICAL_BOUNDS = 2
-QC_WIND_PRESSURE = 4
-QC_WIND_SPEED = 8
 QC_NO_ERROR = 16
 # Set by get_aircraft, not this reader: with observations.aircraft.
 # vertical_interpolation 'exact', the point is farther than
 # pressure_match_tolerance_hpa from every model level.
 QC_PRESSURE_MATCH = 32
 QC_FLAG_MASKS = np.array(
-    [QC_QUALITY_MARK, QC_PHYSICAL_BOUNDS, QC_WIND_PRESSURE, QC_WIND_SPEED, QC_NO_ERROR, QC_PRESSURE_MATCH],
+    [QC_QUALITY_MARK, QC_NO_ERROR, QC_PRESSURE_MATCH],
     dtype=np.int16,
 )
-QC_FLAG_MEANINGS = ('quality_mark physical_bounds wind_pressure wind_speed no_observation_error '
-                    'pressure_match')
+QC_FLAG_MEANINGS = 'quality_mark no_observation_error pressure_match'
 
-QC_REFERENCES = ('gdasapp', 'ufo_gfs_qc')
-DEFAULT_QC_REFERENCE = 'gdasapp'
-
-# UFO aircraft_gfs_qc.yaml Bounds Checks (model units: K, kg/kg, m/s); the
-# 'ufo_gfs_qc' default (GDASApp has none).
-AIRCRAFT_PHYSICAL_BOUNDS = {
-    't': (195., 327.),
-    'q': (1.e-7, 0.034999999),
-    'u': (-130., 130.),
-    'v': (-130., 130.),
+# Observation errors (observations.aircraft.error_std; defaults: GDASApp
+# aircraft.yaml.j2's Perform Action / assign error filters). Per variable,
+# per UFO ObsType: a constant, or a {pressure_hPa: error} table -- UFO's
+# ObsErrorModelStepwiseLinear: linear in pressure (NOT ln p, unlike raobs's
+# tables), held at the end values beyond the table. A type not listed gets
+# no error and is not used (QC_NO_ERROR), as in GDASApp (no default rule).
+# q is RELATIVE: the value is a fraction of the observed q (UFO
+# aircraft_gfs_qc.yaml's `scale_factor_var: ObsValue/specificHumidity`;
+# GDASApp's q errors need ObsErrorFactorPressureCheck, not implemented).
+_AMDAR_T_ERROR = {1000.: 1.4706, 950.: 1.3529, 900.: 1.2353, 850.: 1.1176, 800.: 1.0}
+_RECON_WIND_ERROR = {1100.: 2.4, 700.: 2.4, 650.: 2.5, 600.: 2.6, 550.: 2.7, 500.: 2.8, 450.: 2.95,
+                     400.: 3.1, 350.: 3.25, 300.: 3.4, 250.: 3.175, 200.: 2.95, 150.: 2.725,
+                     100.: 2.5, 75.: 2.6, 50.: 2.7}
+AIRCRAFT_ERROR_STD = {
+    't': {
+        130: {1000.: 2.5, 950.: 2.3, 900.: 2.1, 850.: 1.9, 800.: 1.7},   # AIREP/PIREP
+        131: dict(_AMDAR_T_ERROR),                                       # AMDAR
+        132: {1100.: 1.2, 1000.: 1.2, 950.: 1.1, 900.: 0.9, 850.: 0.8, 350.: 0.8, 300.: 0.9,
+              250.: 1.2, 200.: 1.2, 150.: 1.0, 100.: 0.8, 75.: 0.8, 50.: 0.9, 40.: 0.95,
+              30.: 1.0, 20.: 1.25, 10.: 1.5},                            # RECON
+        133: dict(_AMDAR_T_ERROR),                                       # MDCRS
+        134: {1000.: 1.5, 950.: 1.35, 900.: 1.25, 850.: 1.10, 800.: 1.0, 600.: 1.3,
+              400.: 1.7, 75.: 1.e9},                                     # TAMDAR
+        135: dict(_AMDAR_T_ERROR),                                       # Canadian AMDAR
+    },
+    'u': {230: 3.6, 231: 3.0, 232: dict(_RECON_WIND_ERROR), 233: 2.5, 234: 3.0, 235: 3.0},
+    'v': {230: 3.6, 231: 3.0, 232: dict(_RECON_WIND_ERROR), 233: 2.5, 234: 3.0, 235: 3.0},
+    'q': {
+        133: {1100.: .19455, 1050.: .19062, 1000.: .18488, 950.: .17877, 900.: .17342, 850.: .16976,
+              800.: .16777, 750.: .16696, 700.: .16605, 650.: .16522, 600.: .16637, 550.: .17086,
+              500.: .17791, 450.: .18492, 400.: .18996, 350.: .19294, 300.: .19447, 250.: .19597,
+              200.: .19748, 150.: .19866, 100.: .19941, 75.: .19979, 50.: .19994, 40.: .19999, 30.: .2},
+    },
 }
-# Winds are rejected where pressure < 12600 Pa, or speed > 130 m/s
-# (aircraft_gfs_qc.yaml's MetaData/pressure and ObsFunction/Velocity Bounds
-# Checks); 'ufo_gfs_qc' defaults (GDASApp has neither).
-AIRCRAFT_WIND_MIN_PRESSURE_HPA = 126.
-AIRCRAFT_WIND_SPEED_MAX = 130.
-# Marks a reader argument left to the qc_reference preset.
-PRESET = 'preset'
+# Error inflations (observations.aircraft.error_inflation; defaults:
+# GDASApp aircraft.yaml.j2's `inflate error` filters, whose `where`
+# minvalue/maxvalue bounds are inclusive). Each entry multiplies the error
+# where its condition holds; null disables it.
+AIRCRAFT_ERROR_INFLATION = {
+    # every variable: PREPBUFR quality mark in `marks`
+    'quality_mark': {'marks': [3, 7], 'factor': 1.2},
+    # t at p <= max_pressure_hpa (GSI read_prepbufr)
+    't_upper': {'max_pressure_hpa': 100., 'factor': 1.2},
+    # u/v at p <= max_pressure_hpa (GSI read_prepbufr)
+    'wind_upper': {'max_pressure_hpa': 50., 'factor': 1.2},
+    # t of these ObsTypes at p >= min_pressure_hpa (GSI read_prepbufr: AIREP)
+    't_low_level_types': {'obs_types': [130], 'min_pressure_hpa': 500., 'factor': 10.},
+    # t where the altitude rate >= min_rate_ms (climbs only)
+    't_climb': {'min_rate_ms': 30., 'factor': 1.5},
+}
+_INFLATION_KEYS = {
+    'quality_mark': ('marks', 'factor'),
+    't_upper': ('max_pressure_hpa', 'factor'),
+    'wind_upper': ('max_pressure_hpa', 'factor'),
+    't_low_level_types': ('obs_types', 'min_pressure_hpa', 'factor'),
+    't_climb': ('min_rate_ms', 'factor'),
+}
+_OBS_TYPE_RANGE = {'t': (100, 199), 'q': (100, 199), 'u': (200, 299), 'v': (200, 299)}
 
 
-def preset_read_time_checks(qc_reference):
-    """The read-time check defaults of a qc_reference: (physical_bounds,
-    wind_min_pressure_hpa, wind_speed_max). GDASApp has none."""
-    if qc_reference == 'ufo_gfs_qc':
-        return dict(AIRCRAFT_PHYSICAL_BOUNDS), AIRCRAFT_WIND_MIN_PRESSURE_HPA, AIRCRAFT_WIND_SPEED_MAX
-    return {}, None, None
+def _is_number(x):
+    return isinstance(x, (int, float, np.integer, np.floating)) and not isinstance(x, bool) and np.isfinite(x)
 
-# Observation errors: the reference's Perform Action / assign error
-# filters, applied in the same order (a later rule overwrites an earlier
-# one). Pressures in hPa (the yaml's Pa / 100). A table is UFO's
-# ObsErrorModelStepwiseLinear: linear in pressure (not ln p), held at the
-# end values beyond the table.
-# aircraft_gfs_qc.yaml ('ufo_gfs_qc'):
-_WIND_ERROR_RULES = (
-    (None, ((1000., 950., 800., 650., 600., 550., 500., 450., 400., 350., 300., 250., 200., 150., 100.),
-            (1.4, 1.5, 1.6, 1.8, 1.9, 2.0, 2.1, 2.3, 2.6, 2.8, 3.0, 3.2, 2.7, 2.4, 2.1))),
-    ((230,), 3.6),
-    ((231,), 3.0),
-    ((233,), 2.5),
-    ((232,), ((700., 650., 600., 550., 500., 450., 400., 350., 300., 250., 200., 150., 100., 75., 50.),
-              (2.4, 2.5, 2.6, 2.7, 2.8, 2.95, 3.1, 3.25, 3.4, 3.175, 2.95, 2.725, 2.5, 2.6, 2.7))),
-)
-_T_ERROR_RULES = (
-    (None, 2.0),
-    ((130,), ((1000., 950., 900., 850., 800.), (2.5, 2.3, 2.1, 1.9, 1.7))),
-    ((131, 133), ((1000., 950., 900., 850., 800.), (1.4706, 1.3529, 1.2353, 1.1176, 1.0))),
-    ((132,), ((1000., 950., 900., 850., 350., 300., 250., 200., 150., 100., 75., 50., 40., 32., 20., 10.),
-              (1.2, 1.1, 0.9, 0.8, 0.8, 0.9, 1.2, 1.2, 1.0, 0.8, 0.8, 0.9, 0.95, 1.0, 1.25, 1.5))),
-)
-# GDASApp aircraft.yaml.j2 ('gdasapp'): no default rule (a type outside
-# 130-135 / 230-235 gets no error and is rejected); Canadian AMDAR (135)
-# shares AMDAR's t table, TAMDAR/Canadian AMDAR winds (234/235) get 3.0.
-_WIND_ERROR_RULES_GDASAPP = (
-    ((230,), 3.6),
-    ((231,), 3.0),
-    ((233,), 2.5),
-    ((234, 235), 3.0),
-    ((232,), ((1100., 700., 650., 600., 550., 500., 450., 400., 350., 300., 250., 200., 150., 100., 75., 50.),
-              (2.4, 2.4, 2.5, 2.6, 2.7, 2.8, 2.95, 3.1, 3.25, 3.4, 3.175, 2.95, 2.725, 2.5, 2.6, 2.7))),
-)
-_T_ERROR_RULES_GDASAPP = (
-    ((130,), ((1000., 950., 900., 850., 800.), (2.5, 2.3, 2.1, 1.9, 1.7))),
-    ((131, 133), ((1000., 950., 900., 850., 800.), (1.4706, 1.3529, 1.2353, 1.1176, 1.0))),
-    ((132,), ((1100., 1000., 950., 900., 850., 350., 300., 250., 200., 150., 100., 75., 50., 40., 30., 20., 10.),
-              (1.2, 1.2, 1.1, 0.9, 0.8, 0.8, 0.9, 1.2, 1.2, 1.0, 0.8, 0.8, 0.9, 0.95, 1.0, 1.25, 1.5))),
-    ((134,), ((1000., 950., 900., 850., 800., 600., 400., 75.), (1.5, 1.35, 1.25, 1.10, 1.0, 1.3, 1.7, 1.e9))),
-    ((135,), ((1000., 950., 900., 850., 800.), (1.4706, 1.3529, 1.2353, 1.1176, 1.0))),
-)
-# specificHumidity: only ObsType 133 gets an error, and it is RELATIVE
-# (`scale_factor_var: ObsValue/specificHumidity` multiplies the table value
-# by the observed q). Other types keep the input file's own error in UFO;
-# this archive has none for humidity, so they get no error (QC_NO_ERROR).
-_Q_ERROR_RULES = (
-    ((133,), ((1100., 1050., 1000., 950., 900., 850., 800., 750., 700., 650., 600., 550.,
-               500., 450., 400., 350., 300., 250., 200., 150., 100., 75., 50., 40., 30.),
-              (.19455, .19062, .18488, .17877, .17342, .16976, .16777, .16696, .16605, .16522, .16637, .17086,
-               .17791, .18492, .18996, .19294, .19447, .19597, .19748, .19866, .19941, .19979, .19994, .19999, .2))),
-)
-_Q_ERROR_RELATIVE = True
+
+def resolve_error_std(error_std):
+    """Validate `observations.aircraft.error_std` and merge it over
+    AIRCRAFT_ERROR_STD: each listed variable REPLACES that variable's whole
+    per-type dict (a type left out gets no error). Returns the full dict."""
+    out = {b: dict(v) for b, v in AIRCRAFT_ERROR_STD.items()}
+    if error_std is None:
+        return out
+    if not isinstance(error_std, dict):
+        raise ValueError(f'observations.aircraft.error_std must be a dict, got {error_std!r}')
+    for base, per_type in error_std.items():
+        if base not in _OBS_TYPE_RANGE:
+            raise ValueError(f"observations.aircraft.error_std keys must be among ('t', 'u', 'v', 'q'), got {base!r}")
+        if not isinstance(per_type, dict):
+            raise ValueError(f'observations.aircraft.error_std[{base!r}] must be a dict {{ObsType: error}}, '
+                             f'got {per_type!r}')
+        lo, hi = _OBS_TYPE_RANGE[base]
+        for obs_type, value in per_type.items():
+            name = f'observations.aircraft.error_std[{base!r}][{obs_type!r}]'
+            if isinstance(obs_type, bool) or not isinstance(obs_type, (int, np.integer)) or not lo <= obs_type <= hi:
+                raise ValueError(f'{name}: the key must be a UFO ObsType integer in {lo}-{hi}')
+            if isinstance(value, dict):
+                if not value:
+                    raise ValueError(f'{name} must not be an empty table')
+                for p, e in value.items():
+                    if not (_is_number(p) and p > 0 and _is_number(e) and e > 0):
+                        raise ValueError(f'{name} must map pressures (hPa) > 0 to errors > 0, got {p!r}: {e!r}')
+            elif not (_is_number(value) and value > 0):
+                raise ValueError(f'{name} must be a positive number or a {{hPa: error}} table, got {value!r}')
+        out[base] = dict(per_type)
+    return out
+
+
+def resolve_error_inflation(error_inflation):
+    """Validate `observations.aircraft.error_inflation` and merge it over
+    AIRCRAFT_ERROR_INFLATION: each listed entry REPLACES the default entry
+    (all of its keys are required), null disables it. Returns the full
+    dict (disabled entries are None)."""
+    out = {k: dict(v) for k, v in AIRCRAFT_ERROR_INFLATION.items()}
+    if error_inflation is None:
+        return out
+    if not isinstance(error_inflation, dict):
+        raise ValueError(f'observations.aircraft.error_inflation must be a dict, got {error_inflation!r}')
+    for key, entry in error_inflation.items():
+        if key not in _INFLATION_KEYS:
+            raise ValueError(f'observations.aircraft.error_inflation has unknown entry {key!r} '
+                             f'(known: {sorted(_INFLATION_KEYS)})')
+        name = f'observations.aircraft.error_inflation.{key}'
+        if entry is None:
+            out[key] = None
+            continue
+        if not isinstance(entry, dict) or set(entry) != set(_INFLATION_KEYS[key]):
+            raise ValueError(f'{name} must be null or a dict with exactly the keys {list(_INFLATION_KEYS[key])}, '
+                             f'got {entry!r}')
+        for field, value in entry.items():
+            if field in ('marks', 'obs_types'):
+                if not (isinstance(value, (list, tuple)) and value
+                        and all(isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in value)):
+                    raise ValueError(f'{name}.{field} must be a non-empty list of integers, got {value!r}')
+            elif field == 'factor':
+                if not (_is_number(value) and value > 0):
+                    raise ValueError(f'{name}.factor must be a positive number, got {value!r}')
+            elif not (_is_number(value) and value >= 0):
+                raise ValueError(f'{name}.{field} must be a number >= 0, got {value!r}')
+        out[key] = dict(entry)
+    return out
+
 
 _VALUE_COLUMNS = {
     't': ('temperature_c', 'temperature_quality'),
@@ -187,61 +235,54 @@ def stepwise_linear(pressure_hpa, xvals, errors):
     return np.where(np.isfinite(pressure_hpa), out, np.nan)
 
 
-def _apply_error_rules(rules, obs_type, pressure_hpa):
-    """Apply (types, value) rules in order; a later matching rule
-    overwrites an earlier one. `types=None` matches everything; `value` is a
-    flat number or an (xvals, errors) stepwise table. Unmatched -> NaN."""
-    error = np.full(obs_type.shape, np.nan)
-    for types, value in rules:
-        hit = np.ones(obs_type.shape, bool) if types is None else np.isin(obs_type, types)
+def observation_errors(base, obs_type, pressure_hpa, value, error_std=None):
+    """The assigned observation error (before any inflation) for model
+    variable `base` ('t'/'u'/'v'/'q'), given UFO ObsType (1xx for t/q, 2xx
+    for u/v), pressure (hPa) and the observed value (model units), from
+    `error_std` (the resolve_error_std layout; default AIRCRAFT_ERROR_STD).
+    NaN for a type with no entry. q's entries are fractions of `value`."""
+    if base not in _OBS_TYPE_RANGE:
+        raise ValueError(f'unsupported aircraft variable {base!r}')
+    per_type = (AIRCRAFT_ERROR_STD if error_std is None else error_std)[base]
+    error = np.full(np.shape(obs_type), np.nan)
+    for type_code, spec in per_type.items():
+        hit = obs_type == type_code
         if not hit.any():
             continue
-        if isinstance(value, tuple):
-            error[hit] = stepwise_linear(pressure_hpa[hit], *value)
+        if isinstance(spec, dict):
+            error[hit] = stepwise_linear(pressure_hpa[hit], list(spec), list(spec.values()))
         else:
-            error[hit] = float(value)
-    return error
+            error[hit] = float(spec)
+    return error * value if base == 'q' else error
 
 
-def observation_errors(base, obs_type, pressure_hpa, value, qc_reference=DEFAULT_QC_REFERENCE):
-    """The reference's assigned observation error (before any inflation)
-    for model variable `base` ('t'/'u'/'v'/'q'), given UFO ObsType (1xx for
-    t/q, 2xx for u/v), pressure (hPa) and the observed value (model
-    units)."""
-    if qc_reference not in QC_REFERENCES:
-        raise ValueError(f'qc_reference must be one of {QC_REFERENCES}, got {qc_reference!r}')
-    gdasapp = qc_reference == 'gdasapp'
-    if base in ('u', 'v'):
-        return _apply_error_rules(_WIND_ERROR_RULES_GDASAPP if gdasapp else _WIND_ERROR_RULES, obs_type, pressure_hpa)
-    if base == 't':
-        return _apply_error_rules(_T_ERROR_RULES_GDASAPP if gdasapp else _T_ERROR_RULES, obs_type, pressure_hpa)
-    if base == 'q':
-        error = _apply_error_rules(_Q_ERROR_RULES, obs_type, pressure_hpa)
-        return error * value if _Q_ERROR_RELATIVE else error
-    raise ValueError(f'unsupported aircraft variable {base!r}')
-
-
-def gdasapp_error_inflation(base, obs_type, pressure_hpa, quality, altitude_rate,
-                            rate_threshold_ms=30., rate_factor=1.5):
-    """GDASApp aircraft.yaml.j2's `inflate error` filters for `base`, as one
-    multiplicative factor per point (UFO `where` minvalue/maxvalue bounds
-    are inclusive):
-      - every variable: x1.2 where the PREPBUFR quality mark is 3 or 7;
-      - t: x1.2 at p <= 100 hPa (GSI read_prepbufr), x10 for AIREP/PIREP
-        (ObsType 130) at p >= 500 hPa, and x`rate_factor` (1.5) where the
-        altitude rate >= `rate_threshold_ms` (30 m/s, climbs only);
-      - u/v: x1.2 at p <= 50 hPa.
-    (ObsErrorFactorPressureCheck, GDASApp's background-dependent inflation,
-    is not included.)"""
-    factor = np.where(np.isin(quality, (3., 7.)), 1.2, 1.0)
-    if base == 't':
-        factor = factor * np.where(pressure_hpa <= 100., 1.2, 1.0)
-        factor = factor * np.where((obs_type == 130) & (pressure_hpa >= 500.), 10.0, 1.0)
-        with np.errstate(invalid='ignore'):
-            climb = np.isfinite(altitude_rate) & (altitude_rate >= rate_threshold_ms)
-        factor = factor * np.where(climb, rate_factor, 1.0)
-    elif base in ('u', 'v'):
-        factor = factor * np.where(pressure_hpa <= 50., 1.2, 1.0)
+def error_inflation_factor(base, obs_type, pressure_hpa, quality, altitude_rate, error_inflation=None):
+    """The product of the `error_inflation` entries (resolve_error_inflation
+    layout; default AIRCRAFT_ERROR_INFLATION, GDASApp's) that apply to
+    `base`, one factor per point. (GDASApp's background-dependent
+    ObsErrorFactorPressureCheck is not included.)"""
+    cfg = AIRCRAFT_ERROR_INFLATION if error_inflation is None else error_inflation
+    factor = np.ones(np.shape(obs_type))
+    entry = cfg.get('quality_mark')
+    if entry:
+        factor = factor * np.where(np.isin(quality, entry['marks']), entry['factor'], 1.0)
+    with np.errstate(invalid='ignore'):
+        if base == 't':
+            entry = cfg.get('t_upper')
+            if entry:
+                factor = factor * np.where(pressure_hpa <= entry['max_pressure_hpa'], entry['factor'], 1.0)
+            entry = cfg.get('t_low_level_types')
+            if entry:
+                hit = np.isin(obs_type, entry['obs_types']) & (pressure_hpa >= entry['min_pressure_hpa'])
+                factor = factor * np.where(hit, entry['factor'], 1.0)
+            entry = cfg.get('t_climb')
+            if entry:
+                climb = np.isfinite(altitude_rate) & (altitude_rate >= entry['min_rate_ms'])
+                factor = factor * np.where(climb, entry['factor'], 1.0)
+        elif base in ('u', 'v'):
+            entry = cfg.get('wind_upper')
+            if entry:
+                factor = factor * np.where(pressure_hpa <= entry['max_pressure_hpa'], entry['factor'], 1.0)
     return factor
 
 
@@ -330,12 +371,8 @@ def load_aircraft_parquet(
     prepbufr_classes=DEFAULT_AIRCRAFT_CLASSES,
     report_types=None,
     quality_mark_max=None,
-    physical_bounds=PRESET,
-    wind_min_pressure_hpa=PRESET,
-    wind_speed_max=PRESET,
-    qc_reference=DEFAULT_QC_REFERENCE,
-    rate_error_threshold_ms=30.,
-    rate_error_factor=1.5,
+    error_std=None,
+    error_inflation=None,
     logger=None,
 ):
     """Read aircraft observations into flat per-slot point sets.
@@ -343,15 +380,10 @@ def load_aircraft_parquet(
     `variables`: model base names, a subset of ('t', 'u', 'v', 'q').
     `quality_mark_max`: {base: int or None} -- a point's variable is QC-
     flagged where its PREPBUFR quality mark exceeds this (None disables the
-    check for that variable; a missing key means 3). `qc_reference`:
-    'gdasapp' or 'ufo_gfs_qc' (see the module docstring) -- picks the error
-    rules, whether GDASApp's error inflations apply ('gdasapp' only; the
-    altitude-rate one uses `rate_error_threshold_ms`/`rate_error_factor`),
-    and the defaults of the three read-time checks below. `physical_bounds`:
-    {base: (min, max)} added to the preset's (AIRCRAFT_PHYSICAL_BOUNDS for
-    'ufo_gfs_qc', none for 'gdasapp'). `wind_min_pressure_hpa` /
-    `wind_speed_max`: None disables (preset: 126 / 130 for 'ufo_gfs_qc',
-    None for 'gdasapp').
+    check for that variable; a missing key means 3). `error_std` /
+    `error_inflation`: the observation errors and their inflations, as
+    observations.aircraft.error_std / .error_inflation (merged over the
+    GDASApp defaults by resolve_error_std / resolve_error_inflation here).
     `report_types`: archive report types (3xx/4xx/5xx) to keep; None keeps all.
 
     Each level row is assigned to the verification time nearest its own
@@ -369,25 +401,19 @@ def load_aircraft_parquet(
       raw SID, see aircraft_bias.tail_keys), and per variable `values_<b>`,
       `mask_<b>` (available AND passed every read-time check -- usable),
       `available_<b>` (a finite observed value), `error_<b>` (the
-      reference's error, inflated for 'gdasapp'; NaN where none),
+      GDASApp error with its inflations; NaN where none),
       `quality_<b>` (the PREPBUFR quality mark, NaN where missing),
       `qc_flag_<b>` (read-time QC bits, 0 where not available). Points with
       no available variable at all are dropped.
       Plus 'counts': {base: total usable points}.
     """
     variables = tuple(variables)
+    error_std = resolve_error_std(error_std)
+    error_inflation = resolve_error_inflation(error_inflation)
     unsupported = set(variables) - set(_VALUE_COLUMNS)
     if unsupported:
         raise ValueError('Unsupported aircraft variables: '+str(sorted(unsupported)))
     prepbufr_classes = tuple(str(c).upper() for c in prepbufr_classes)
-    if qc_reference not in QC_REFERENCES:
-        raise ValueError(f'qc_reference must be one of {QC_REFERENCES}, got {qc_reference!r}')
-    preset_bounds, preset_wind_pressure, preset_wind_speed = preset_read_time_checks(qc_reference)
-    bounds = {**preset_bounds, **(physical_bounds if physical_bounds not in (PRESET, None) else {})}
-    if wind_min_pressure_hpa == PRESET:
-        wind_min_pressure_hpa = preset_wind_pressure
-    if wind_speed_max == PRESET:
-        wind_speed_max = preset_wind_speed
     qm_max = {base: 3 for base in variables}
     qm_max.update(quality_mark_max or {})
 
@@ -463,39 +489,16 @@ def load_aircraft_parquet(
     value = {base: cat('value_'+base, np.float64) for base in variables}
     quality = {base: cat('quality_'+base, np.float64) for base in variables}
 
-    wind_flags = np.zeros(slot.size, np.int16)
-    if wind_min_pressure_hpa is not None:
-        wind_flags |= np.where(pressure < float(wind_min_pressure_hpa), QC_WIND_PRESSURE, 0).astype(np.int16)
-    if wind_speed_max is not None and 'u' in value and 'v' in value:
-        speed = np.hypot(value['u'], value['v'])
-        wind_flags |= np.where(speed > float(wind_speed_max), QC_WIND_SPEED, 0).astype(np.int16)
-    # UFO's u/v Bounds Check rejects BOTH components where either fails.
-    uv_bounds_fail = np.zeros(slot.size, bool)
-    for base in ('u', 'v'):
-        if base in value and base in bounds:
-            lo, hi = bounds[base]
-            uv_bounds_fail |= np.isfinite(value[base]) & ((value[base] < lo) | (value[base] > hi))
-
     available, mask, error, qc_flag, n_inflated = {}, {}, {}, {}, {}
     for base in variables:
         available[base] = np.isfinite(value[base])
         flags = np.zeros(slot.size, np.int16)
         flags |= np.where(~_quality_ok(quality[base], qm_max.get(base, 3)), QC_QUALITY_MARK, 0).astype(np.int16)
-        if base in ('u', 'v'):
-            flags |= np.where(uv_bounds_fail, QC_PHYSICAL_BOUNDS, 0).astype(np.int16)
-            flags |= wind_flags
-            obs_type = obs_type_w
-        else:
-            if base in bounds:
-                lo, hi = bounds[base]
-                flags |= np.where((value[base] < lo) | (value[base] > hi), QC_PHYSICAL_BOUNDS, 0).astype(np.int16)
-            obs_type = obs_type_t
-        error[base] = observation_errors(base, obs_type, pressure, value[base], qc_reference)
-        if qc_reference == 'gdasapp':
-            factor = gdasapp_error_inflation(base, obs_type, pressure, quality[base], altitude_rate,
-                                             rate_error_threshold_ms, rate_error_factor)
-            error[base] = error[base] * factor
-            n_inflated[base] = factor > 1.
+        obs_type = obs_type_w if base in ('u', 'v') else obs_type_t
+        error[base] = observation_errors(base, obs_type, pressure, value[base], error_std)
+        factor = error_inflation_factor(base, obs_type, pressure, quality[base], altitude_rate, error_inflation)
+        error[base] = error[base] * factor
+        n_inflated[base] = factor > 1.
         flags |= np.where(~(np.isfinite(error[base]) & (error[base] > 0)), QC_NO_ERROR, 0).astype(np.int16)
         flags = np.where(available[base], flags, 0).astype(np.int16)
         qc_flag[base] = flags
@@ -539,11 +542,10 @@ def load_aircraft_parquet(
     if logger is not None:
         n_points = sum(arr.size for arr in result['lat'])
         logger.info(
-            f'aircraft ({qc_reference}): {n_points} points in {n_slots} slots; usable after read-time QC: '
+            f'aircraft: {n_points} points in {n_slots} slots; usable after read-time QC: '
             + ', '.join(f'{b}={result["counts"][b]}' for b in variables)
         )
-        if n_inflated:
-            in_slots = (slot >= 0) & (slot < n_slots) & any_available
-            logger.info('aircraft (gdasapp): usable points with an inflated error: ' + ', '.join(
-                f'{b}={int((n_inflated[b] & mask[b] & in_slots).sum())}' for b in variables))
+        in_slots = (slot >= 0) & (slot < n_slots) & any_available
+        logger.info('aircraft: usable points with an inflated error: ' + ', '.join(
+            f'{b}={int((n_inflated[b] & mask[b] & in_slots).sum())}' for b in variables))
     return result

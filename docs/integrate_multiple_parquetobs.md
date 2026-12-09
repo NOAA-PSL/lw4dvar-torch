@@ -241,29 +241,25 @@ balance. With every ob on one level it reduces exactly to the ps weights.
 
 ## Aircraft (`observations.aircraft`, `src/aircraft_parquet.py`)
 
-Reference: `observations.aircraft.qc_reference` picks one of two JEDI
-configs for the QC filters and observation errors (forward operator,
-quality-mark limit and VarBC are the same for both):
-- `gdasapp` (**default since 2026-12-09**): GDASApp's operational
-  `parm/jcb-gdas/observations/atmosphere/aircraft.yaml.j2` (NOAA-EMC
-  GDASApp develop, read 2026-12-09) -- the reference for aircraft from now
-  on, since the VarBC already follows it. Not implemented from it:
-  `ObsErrorFactorPressureCheck` (t x8, u/v x4, q x8 inflation of obs below
-  the model surface / outside its vertical range; needs the model's surface
-  height), `SurfaceWindScalingPressure` (H(x) wind scaling near the
-  surface), its humidity errors (relative to the model's saturation q,
-  via that pressure check), the `KX130` VarBC record for AIREP (see VarBC
-  below) and its wind/q QM rule (rejects only QM 9-15; we keep QM <= 3,
-  as GSI, by choice).
-- `ufo_gfs_qc`: JEDI UFO's test config
-  `test/testinput/instrumentTests/Aircraft_obs/aircraft_gfs_qc.yaml`, which
-  the acftexp1-7 runs used (their configs spell its values out, so re-running
-  them as they were also needs `qc_reference: ufo_gfs_qc`, otherwise they
-  would get GDASApp's errors with the gfs_qc checks).
+Reference: GDASApp's operational
+`parm/jcb-gdas/observations/atmosphere/aircraft.yaml.j2` (NOAA-EMC GDASApp
+develop, read 2026-12-09) for the QC filters, observation errors and VarBC.
+Not implemented from it: `ObsErrorFactorPressureCheck` (t x8, u/v x4, q x8
+inflation of obs below the model surface / outside its vertical range;
+needs the model's surface height), `SurfaceWindScalingPressure` (H(x) wind
+scaling near the surface), its humidity errors (relative to the model's
+saturation q, via that pressure check), the `KX130` VarBC record for AIREP
+(see VarBC below) and its wind/q QM rule (rejects only QM 9-15; we keep QM
+<= 3, as GSI, by choice).
 
-The explicit keys `physical_bounds`, `wind_min_pressure_hpa`,
-`wind_speed_max`, `bg_check` and `wind_direction_check` default to the
-preset and override it when set.
+History: until 2026-12-09 the read-time QC and errors followed JEDI UFO's
+test config `test/testinput/instrumentTests/Aircraft_obs/aircraft_gfs_qc.yaml`
+instead (a 2.0 K / wind pressure-table default error; Bounds Checks on t, q,
+u/v, wind speed and winds above 126 hPa; a 6-sigma / 19 m/s wind
+background check and WindDirAngleDiff 50 deg; no inflations, the
+altitude-rate x1.5 only with VarBC on). The acftexp1-7 runs used that, at
+commit `19fdbce`; it was briefly kept as `qc_reference: ufo_gfs_qc`
+(`5e398bc`) and then removed. Their configs (local) now carry only a note.
 
 **Archive.** `prepbufr_acft_profiles_parquet`, a separate archive with the
 same `<root>/<YYYY-MM-DD>/<HH>/{reports,levels,events}/<CLASS>/` layout
@@ -318,56 +314,58 @@ radiosondes, aircraft do not report at the model's levels, so `'exact'`
 keeps few points: with ACE2's 13 derived levels, about 2% at 0.05 hPa
 (mostly FL340 = 250 hPa) and 17% at 5 hPa (2015-01-04T12 window).
 
-**Observation error** (UFO `ObsErrorModelStepwiseLinear`: linear in
-pressure, NOT ln(p), held at the end values; later rules overwrite earlier):
-- `gdasapp`:
-  - t: ObsType 130 1000->800 hPa 2.5->1.7; 131, 133 and 135 1.4706->1.0;
-    132 and 134 their own tables. No default: another type has no error
-    and is not used (`QC_NO_ERROR`).
-  - u/v: 230: 3.6, 231: 3.0, 233: 2.5, 234/235: 3.0 m/s, 232 its own table;
-    no default.
-  - inflations (`aircraft_parquet.gdasapp_error_inflation`, `where`
-    bounds inclusive): x1.2 for quality mark 3 or 7 (all variables); t
-    x1.2 at p <= 100 hPa, x10 for ObsType 130 at p >= 500 hPa, x1.5 where
-    the altitude rate >= 30 m/s (climbs only; VarBC on or off -- it is a
-    plain error filter in GDASApp; threshold/factor are
-    `bias_correction.rate_error_threshold_ms`/`rate_error_factor`); u/v
-    x1.2 at p <= 50 hPa.
-- `ufo_gfs_qc`:
-  - t: 2.0 K; ObsType 130 1000->800 hPa 2.5->1.7; 131/133 1.4706->1.0;
-    132 its own table.
-  - u/v: a pressure table (1.4 at 1000 hPa ... 3.2 at 250 ... 2.1 at 100)
-    for every type, then 230: 3.6, 231: 3.0, 233: 2.5 m/s, 232 its own table.
-  - no inflations (the altitude-rate x1.5 only with VarBC on, see VarBC).
-- q (both): ObsType 133 only, RELATIVE (`scale_factor_var: ObsValue/
+**Configuration.** Like raobs's `error_std`, the aircraft errors and QC
+thresholds are config keys, `observations.aircraft.error_std`,
+`.error_inflation`, `.bg_check` and `.wind_gross_check`, whose defaults
+(`aircraft_parquet.AIRCRAFT_ERROR_STD`/`AIRCRAFT_ERROR_INFLATION`,
+`AIRCRAFT_BG_CHECK`/`AIRCRAFT_WIND_GROSS_CHECK` in
+`long_window_4dvar_utils.py`) are the GDASApp values below; acftexp8/9 and
+`configs/config.yml.template` spell them out in full. Override rules:
+`error_std` -- a listed variable replaces that variable's whole
+{ObsType: error} dict (a type left out gets no error); `error_inflation`
+-- a listed entry replaces the default entry (all its keys required),
+`null` disables it; `bg_check` -- a listed variable replaces its entry,
+`null` disables it; `wind_gross_check` -- listed keys replace the
+default's (`cgross` as a whole), `null` disables the check.
+
+**Observation error** (`error_std`: per variable, per UFO ObsType, a
+constant or a {hPa: error} table -- UFO `ObsErrorModelStepwiseLinear`:
+linear in pressure, NOT ln(p) as raobs's tables, held at the end values):
+- t: ObsType 130 1000->800 hPa 2.5->1.7; 131, 133 and 135 1.4706->1.0;
+  132 and 134 their own tables. No default: another type has no error and
+  is not used (`QC_NO_ERROR`).
+- u/v: 230: 3.6, 231: 3.0, 233: 2.5, 234/235: 3.0 m/s, 232 its own table;
+  no default.
+- inflations (`error_inflation`, `aircraft_parquet.error_inflation_factor`;
+  `where` bounds inclusive): `quality_mark` x1.2 for quality mark 3 or 7
+  (all variables); `t_upper` t x1.2 at p <= 100 hPa; `t_low_level_types`
+  x10 for ObsType 130 t at p >= 500 hPa; `t_climb` x1.5 where the altitude
+  rate >= 30 m/s (climbs only; VarBC on or off -- it is a plain error
+  filter in GDASApp; it was `bias_correction.rate_error_threshold_ms`/
+  `rate_error_factor` until 2026-12-09); `wind_upper` u/v x1.2 at p <= 50
+  hPa.
+- q: ObsType 133 only (UFO aircraft_gfs_qc.yaml's rule), RELATIVE (`scale_factor_var: ObsValue/
   specificHumidity`: table value ~0.17-0.20 x observed q). Other types
   have no error in this archive and are not used (`QC_NO_ERROR`).
 
 **QC.** Read time (`aircraft_parquet.py`, bits in `<base>_qc_flag`; the
 quality mark itself is in the diagnostics' `<base>_quality_mark`): quality
 mark <= `quality_mark_max` (default 3 for every variable -- GSI's `lim_qm`;
-GDASApp agrees for t but rejects only QM 9-15 for u/v/q, and
-aircraft_gfs_qc.yaml has no quality-mark filter, `null` reproduces that).
-`ufo_gfs_qc` adds t 195-327 K, q 1e-7-0.035 kg/kg, |u|,|v| <= 130 m/s
-(failing either rejects both), speed <= 130 m/s and pressure >= 126 hPa
-for winds; `gdasapp` has no read-time checks. In the forward operator,
-from the current (or, with `frozen_qc`, the background) state:
-- `gdasapp`: Background Check |O-B| > threshold x error (UFO
-  `BackgroundCheck.cc`): t 7 on the bias-corrected H(x) (`HofXBc`), q 8,
-  x0.7 (4.9, 5.6) for quality mark 3 (t) / 3, 7 (q). Winds: GDASApp's
-  gross check, a Background Check with `function absolute threshold:
-  WindsSPDBCheck` (UFO `WindsSPDBCheck.cc`): reject u where |u_o - u_b| >
-  cgross x clamp(error, 1.4, 6.1) x |u_o - u_b| / |V_o - V_b| -- i.e. the
-  vector O-B exceeds cgross x clamp(error), unless u's own O-B is 0 --
-  and v likewise; cgross 6.0/6.5/7.0/7.5/7.5/7.5 for 230-235, x0.7 (QM 3).
-  No direction check.
-- `ufo_gfs_qc`: Background Check |O-B| > min(absolute, threshold x error):
-  t 7, u/v 6 with 19 m/s absolute, q 8, each variable independently;
-  WindDirAngleDiff -- both components rejected where the observed and
-  model wind directions (atan2(-u, -v)) differ by more than 50 degrees,
-  difference 0 where both observed components are below 3.5 m/s.
+GDASApp agrees for t but rejects only QM 9-15 for u/v/q; `null` disables
+it). No bounds checks (bits 2/4/8 of `<base>_qc_flag`, the old gfs_qc
+checks, are unused). In the forward operator, from the current (or, with
+`frozen_qc`, the background) state: Background Check |O-B| > threshold x
+error (UFO `BackgroundCheck.cc`; `bg_check`: `threshold`, optional
+`absolute`, and `quality_mark_factor` for the `quality_marks`): t 7 on the
+bias-corrected H(x) (`HofXBc`), q 8, x0.7 (4.9, 5.6) for quality mark 3
+(t) / 3, 7 (q). Winds (`wind_gross_check`): GDASApp's gross check, a Background Check with
+`function absolute threshold: WindsSPDBCheck` (UFO `WindsSPDBCheck.cc`):
+reject u where |u_o - u_b| > cgross x clamp(error, 1.4, 6.1) x |u_o - u_b|
+/ |V_o - V_b| -- i.e. the vector O-B exceeds cgross x clamp(error), unless
+u's own O-B is 0 -- and v likewise; cgross 6.0/6.5/7.0/7.5/7.5/7.5 for
+230-235, x0.7 (QM 3). No direction check.
 
-**gdasapp vs. ufo_gfs_qc on 2015 data** (reader on the 2015-01-05 00-05Z
+**GDASApp vs. the old aircraft_gfs_qc QC on 2015 data** (reader on the 2015-01-05 00-05Z
 window; wind QC on exp6's real background O-B, 2015-01-03/05/07 cycles,
 leads 0-5 h): the read-time side is nearly identical -- same 136k usable t
 and 141k winds; 66 t errors differ (10 AIREP x10 at p >= 500 hPa, 56
@@ -548,11 +546,11 @@ observations:
   contributes nothing, i.e. r = 0, as UFO's `ObsBiasOperator` skips a
   missing predictor term.
 - **Background check** tests the corrected innovation.
-- **Error**: x1.5 where r >= 30 m/s (GDASApp's filter; climbs only). With
-  `qc_reference: gdasapp` it is applied at read time whether or not the
-  switch is on (as in GDASApp, where it is not part of VarBC), and VarBC's
-  H uses that inflated error as is; with `ufo_gfs_qc` it is applied only
-  with the switch on, here. No new-tail inflation (that is GSI).
+- **Error**: x1.5 where r >= 30 m/s (GDASApp's filter; climbs only),
+  applied at read time whether or not the switch is on (as in GDASApp,
+  where it is not part of VarBC); VarBC's H uses that inflated error as
+  is. (acftexp5/7 applied it here, with the switch only.) No new-tail
+  inflation (that is GSI).
 - **Prior variance V** (UFO `ObsBiasCovariance` constructor), per tail
   and predictor, from the tail's carried analysis variance A and its obs
   count n in the last window that saw it:
@@ -596,8 +594,6 @@ two sooner).
 |---|---|---|
 | `enabled` | `False` | the switch |
 | `predictors` | `[constant, rate, rate2]` | any non-empty subset, kept in this order |
-| `rate_error_threshold_ms` | 30 | error x `rate_error_factor` where rate >= this (GDASApp) |
-| `rate_error_factor` | 1.5 | |
 | `minimal_required_obs_number` | 20 | <= this many usable t obs in the window: applied, not updated (UFO) |
 | `variance_range` | `[1.0e-6, 10.]` | [smallest added, largest allowed] prior variance (UFO) |
 | `largest_analysis_variance` | 1.0e4 | cap of A, and A where H = 0 (UFO) |
@@ -941,8 +937,8 @@ in sign). VarBC's 0.5-2% differences need a longer exp4/exp5 pair.
    3-4 week exp4/exp5 pair.
 4. **Error inflations.** GDASApp's read-time ones (x1.2 for QM 3/7, t x1.2
    at p <= 100 hPa, x10 for ObsType 130 at p >= 500 hPa, x1.5 for altitude
-   rate >= 30 m/s, winds x1.2 at p <= 50 hPa) are implemented with
-   `qc_reference: gdasapp` (2026-12-09). Still missing from GDASApp:
+   rate >= 30 m/s, winds x1.2 at p <= 50 hPa) are implemented
+   (2026-12-09). Still missing from GDASApp:
    `ObsErrorFactorPressureCheck` (needs the model's surface height; mainly
    low-level ascent/descent obs over terrain) and `SurfaceWindScalingPressure`
    for winds. From GSI (not in GDASApp): `errormod_aircraft` (`qcmod.f90`;
@@ -960,8 +956,8 @@ in sign). VarBC's 0.5-2% differences need a longer exp4/exp5 pair.
    `exact` (5 hPa) only aircraft near 300/250/200/150 hPa are kept (50 hPa
    apart at cruise level), so ~84% of the points fail the pressure match.
    Still open: the same set on a 37-level AIFS model (to be added); a 3-4
-   week run of the exact set; the log-linear set again with `qc_reference:
-   gdasapp` (the JEDI operator and the GDASApp QC -- the first trial that
+   week run of the exact set; the log-linear set again with the GDASApp QC
+   (acftexp8/9 = acftexp6/7 + GDASApp QC; the JEDI operator and QC -- the first trial that
    follows GDASApp throughout; acftexp3/6/7's loglin deficit may come from
    the ~6x larger obs count on 14 levels rather than the operator); aircraft q with
    `quality_mark_max: {q: 9}` plus a ~2.4x q error inflation (needs item 4);
