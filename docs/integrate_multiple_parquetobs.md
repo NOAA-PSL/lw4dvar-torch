@@ -241,15 +241,29 @@ balance. With every ob on one level it reduces exactly to the ps weights.
 
 ## Aircraft (`observations.aircraft`, `src/aircraft_parquet.py`)
 
-Reference: JEDI UFO's
-`test/testinput/instrumentTests/Aircraft_obs/aircraft_gfs_qc.yaml` -- the
-QC filters, observation errors and forward operator below are that file's,
-except for the quality-mark limit (see below). GDASApp's operational
-`parm/jcb-gdas/observations/atmosphere/aircraft.yaml.j2` differs in places
-(no Bounds Checks; per-type `WindsSPDBCheck` instead of the wind background
-check; error inflation by quality mark, pressure, ObsType 130 and altitude
-rate; `ObsErrorFactorPressureCheck`; per-tail VarBC) -- none of that is
-implemented yet.
+Reference: `observations.aircraft.qc_reference` picks one of two JEDI
+configs for the QC filters and observation errors (forward operator,
+quality-mark limit and VarBC are the same for both):
+- `gdasapp` (**default since 2026-12-09**): GDASApp's operational
+  `parm/jcb-gdas/observations/atmosphere/aircraft.yaml.j2` (NOAA-EMC
+  GDASApp develop, read 2026-12-09) -- the reference for aircraft from now
+  on, since the VarBC already follows it. Not implemented from it:
+  `ObsErrorFactorPressureCheck` (t x8, u/v x4, q x8 inflation of obs below
+  the model surface / outside its vertical range; needs the model's surface
+  height), `SurfaceWindScalingPressure` (H(x) wind scaling near the
+  surface), its humidity errors (relative to the model's saturation q,
+  via that pressure check), the `KX130` VarBC record for AIREP (see VarBC
+  below) and its wind/q QM rule (rejects only QM 9-15; we keep QM <= 3,
+  as GSI, by choice).
+- `ufo_gfs_qc`: JEDI UFO's test config
+  `test/testinput/instrumentTests/Aircraft_obs/aircraft_gfs_qc.yaml`, which
+  the acftexp1-7 runs used (their configs spell its values out, so re-running
+  them as they were also needs `qc_reference: ufo_gfs_qc`, otherwise they
+  would get GDASApp's errors with the gfs_qc checks).
+
+The explicit keys `physical_bounds`, `wind_min_pressure_hpa`,
+`wind_speed_max`, `bg_check` and `wind_direction_check` default to the
+preset and override it when set.
 
 **Archive.** `prepbufr_acft_profiles_parquet`, a separate archive with the
 same `<root>/<YYYY-MM-DD>/<HH>/{reports,levels,events}/<CLASS>/` layout
@@ -306,27 +320,63 @@ keeps few points: with ACE2's 13 derived levels, about 2% at 0.05 hPa
 
 **Observation error** (UFO `ObsErrorModelStepwiseLinear`: linear in
 pressure, NOT ln(p), held at the end values; later rules overwrite earlier):
-- t: 2.0 K; ObsType 130 1000->800 hPa 2.5->1.7; 131/133 1.4706->1.0;
-  132 its own table.
-- u/v: a pressure table (1.4 at 1000 hPa ... 3.2 at 250 ... 2.1 at 100)
-  for every type, then 230: 3.6, 231: 3.0, 233: 2.5 m/s, 232 its own table.
-- q: ObsType 133 only, RELATIVE (`scale_factor_var: ObsValue/
+- `gdasapp`:
+  - t: ObsType 130 1000->800 hPa 2.5->1.7; 131, 133 and 135 1.4706->1.0;
+    132 and 134 their own tables. No default: another type has no error
+    and is not used (`QC_NO_ERROR`).
+  - u/v: 230: 3.6, 231: 3.0, 233: 2.5, 234/235: 3.0 m/s, 232 its own table;
+    no default.
+  - inflations (`aircraft_parquet.gdasapp_error_inflation`, `where`
+    bounds inclusive): x1.2 for quality mark 3 or 7 (all variables); t
+    x1.2 at p <= 100 hPa, x10 for ObsType 130 at p >= 500 hPa, x1.5 where
+    the altitude rate >= 30 m/s (climbs only; VarBC on or off -- it is a
+    plain error filter in GDASApp; threshold/factor are
+    `bias_correction.rate_error_threshold_ms`/`rate_error_factor`); u/v
+    x1.2 at p <= 50 hPa.
+- `ufo_gfs_qc`:
+  - t: 2.0 K; ObsType 130 1000->800 hPa 2.5->1.7; 131/133 1.4706->1.0;
+    132 its own table.
+  - u/v: a pressure table (1.4 at 1000 hPa ... 3.2 at 250 ... 2.1 at 100)
+    for every type, then 230: 3.6, 231: 3.0, 233: 2.5 m/s, 232 its own table.
+  - no inflations (the altitude-rate x1.5 only with VarBC on, see VarBC).
+- q (both): ObsType 133 only, RELATIVE (`scale_factor_var: ObsValue/
   specificHumidity`: table value ~0.17-0.20 x observed q). Other types
   have no error in this archive and are not used (`QC_NO_ERROR`).
 
-**QC.** Read time (`aircraft_parquet.py`, bits in `<base>_qc_flag`):
-quality mark <= `quality_mark_max` (default 3 for every variable --
-GSI's `lim_qm` and GDASApp agree; aircraft_gfs_qc.yaml itself has no
-quality-mark filter, `null` reproduces that); t 195-327 K, q
-1e-7-0.035 kg/kg, |u|,|v| <= 130 m/s (failing either rejects both);
-speed <= 130 m/s and pressure >= 126 hPa for winds. In the forward
-operator, from the current (or, with `frozen_qc`, the background) state:
-Background Check |O-B| > min(absolute, threshold x error) (UFO
-`BackgroundCheck.cc`; t 7, u/v 6 with 19 m/s absolute, q 8), each
-variable independently; WindDirAngleDiff -- both components rejected
-where the observed and model wind directions (atan2(-u, -v)) differ by
-more than 50 degrees, difference 0 where both observed components are
-below 3.5 m/s.
+**QC.** Read time (`aircraft_parquet.py`, bits in `<base>_qc_flag`; the
+quality mark itself is in the diagnostics' `<base>_quality_mark`): quality
+mark <= `quality_mark_max` (default 3 for every variable -- GSI's `lim_qm`;
+GDASApp agrees for t but rejects only QM 9-15 for u/v/q, and
+aircraft_gfs_qc.yaml has no quality-mark filter, `null` reproduces that).
+`ufo_gfs_qc` adds t 195-327 K, q 1e-7-0.035 kg/kg, |u|,|v| <= 130 m/s
+(failing either rejects both), speed <= 130 m/s and pressure >= 126 hPa
+for winds; `gdasapp` has no read-time checks. In the forward operator,
+from the current (or, with `frozen_qc`, the background) state:
+- `gdasapp`: Background Check |O-B| > threshold x error (UFO
+  `BackgroundCheck.cc`): t 7 on the bias-corrected H(x) (`HofXBc`), q 8,
+  x0.7 (4.9, 5.6) for quality mark 3 (t) / 3, 7 (q). Winds: GDASApp's
+  gross check, a Background Check with `function absolute threshold:
+  WindsSPDBCheck` (UFO `WindsSPDBCheck.cc`): reject u where |u_o - u_b| >
+  cgross x clamp(error, 1.4, 6.1) x |u_o - u_b| / |V_o - V_b| -- i.e. the
+  vector O-B exceeds cgross x clamp(error), unless u's own O-B is 0 --
+  and v likewise; cgross 6.0/6.5/7.0/7.5/7.5/7.5 for 230-235, x0.7 (QM 3).
+  No direction check.
+- `ufo_gfs_qc`: Background Check |O-B| > min(absolute, threshold x error):
+  t 7, u/v 6 with 19 m/s absolute, q 8, each variable independently;
+  WindDirAngleDiff -- both components rejected where the observed and
+  model wind directions (atan2(-u, -v)) differ by more than 50 degrees,
+  difference 0 where both observed components are below 3.5 m/s.
+
+**gdasapp vs. ufo_gfs_qc on 2015 data** (reader on the 2015-01-05 00-05Z
+window; wind QC on exp6's real background O-B, 2015-01-03/05/07 cycles,
+leads 0-5 h): the read-time side is nearly identical -- same 136k usable t
+and 141k winds; 66 t errors differ (10 AIREP x10 at p >= 500 hPa, 56
+climbs x1.5); no QM 3/7, nothing above 100 hPa, and every 135/235 ob is QM
+9/13 (rejected by both, so the 135 error rules don't matter for 2015). The
+change is the wind QC: GDASApp keeps 99.98% of the usable winds vs. 98.3-
+98.8% for gfs_qc, i.e. 1.6-2.6k more per 6 h, almost all rejected by
+WindDirAngleDiff before -- light winds (median |V_o| 5 m/s) near 850 hPa
+with O-B ~6 m/s; the 6-sigma check rejects only ~20-40 in either.
 
 **Humidity.** In the 2015 archive, 93% of aircraft humidity has quality
 mark 9 (set by program code 4), the rest 13/14; none has QM <= 3. GSI
@@ -485,16 +535,24 @@ observations:
 - **Record** = `stationIdentification`, i.e. the raw PREPBUFR SID (UFO
   `bc by record: true`). Not the reader's `station_id`, which prefers
   `aircraft_id`. Every aircraft t ob with a non-empty SID is corrected,
-  all ObsTypes included. GSI's ACARS->ACID swap and pooled `KX130` tail
-  are not used, so AIREP (130) flight numbers are tails of their own.
+  all ObsTypes included. GSI's ACARS->ACID swap is not used. AIREP (130)
+  flight numbers are tails of their own: GDASApp does reassign ObsType-130
+  `stationIdentification` to `KX130` (a pre-filter, as GSI pools them), but
+  UFO's `ObsBias` takes its records from the `obsgrouping` built when the
+  obs space is read (`ObsBias.cc`, before any filter), so whether that
+  reassignment actually pools AIREP in UFO VarBC is unverified (needs a UFO
+  run); not implemented. ~1.5k t obs per 6 h, ~700 flight numbers.
 - **Predictors**: `obsMetadataPredictor` on `instantaneousAltitudeRate`
   (`instantaneous_altitude_rate_ms`, m/s), orders 1 and 2, uncapped. A
   missing rate (3xx single-level reports; archives without the column)
   contributes nothing, i.e. r = 0, as UFO's `ObsBiasOperator` skips a
   missing predictor term.
 - **Background check** tests the corrected innovation.
-- **Error**: x1.5 where r >= 30 m/s (GDASApp's filter; climbs only),
-  applied only with the switch on. No new-tail inflation (that is GSI).
+- **Error**: x1.5 where r >= 30 m/s (GDASApp's filter; climbs only). With
+  `qc_reference: gdasapp` it is applied at read time whether or not the
+  switch is on (as in GDASApp, where it is not part of VarBC), and VarBC's
+  H uses that inflated error as is; with `ufo_gfs_qc` it is applied only
+  with the switch on, here. No new-tail inflation (that is GSI).
 - **Prior variance V** (UFO `ObsBiasCovariance` constructor), per tail
   and predictor, from the tail's carried analysis variance A and its obs
   count n in the last window that saw it:
@@ -718,6 +776,101 @@ best, 3.8 vs 4.6 m/s). t2 beats t1 consistently, but exact matching also
 drops ~85% of the aircraft points, so better vertical matching and less
 aircraft weight in J are not separated; t3 changes raobs weighting too.
 
+### acftexp1-7: AIFS-1.0deg vs. ACE2 (2026-12-09)
+
+Seven experiments per backend, identical except for the aircraft setup
+(`exp_name` `...-acftexp<N>-...`, `aifs2-1.0deg-v1.0` and `ace2`, 5-day
+window, hourly slots, 100 iterations, ps + raobs in all):
+1 no aircraft; 2/3 + aircraft u/v, `exact` (5 hPa) / `log-linear`;
+4/6 + aircraft t/u/v(/q), exact / log-linear; 5/7 as 4/6 with VarBC.
+Scored over the 29 cycles all 14 runs share (2015-01-01T00 to 01-08T00),
+analysis at 24 h lead vs. ERA5, and as O-B/O-A against raobs. The scripts
+live outside the repo, in the sibling `add-parquet-acft-dev/plots/`:
+`multivar_err_ts_4x4_panel_compare.py` (now 4 x 6: Z500, Z250, T500,
+T250, Q850, 250 hPa wind) and `raobs_tuvq_profile_aifs1deg_acftexp_byregion.py`.
+
+**No humidity is assimilated.** The "tuvq" AIFS runs (4-7) use no
+aircraft q (`q_used` is 0 everywhere: every 2015 aircraft q is QM 9 or 13,
+see "Humidity" above), and QC also rejects nearly all raobs q (2015-01-05T00:
+~100 of ~3,300 at 1000 hPa, none above 925 hPa; O-B itself looks normal,
+~1 g/kg RMS at 850 hPa). So 4-7 are effectively t/u/v runs, like ACE2's.
+
+**AIFS beats ACE2 everywhere, and only AIFS gains from aircraft.** Global
+24 h analysis RMSE, no aircraft: Z500 6.9 vs. 9.8 m, T500 0.78 vs. 0.94 K,
+WIND250 3.3 vs. 4.7 m/s. ACE2 also has biases AIFS lacks (250 hPa wind
+-1.8 m/s, T500 -0.3 K, tropical Z500 +3.4 m). Every ACE2 aircraft run
+degrades Z500/T500 (best, exp4: 11.4 vs. 9.8 m; SH up to ~21 m with
+log-linear); the AIFS exact runs are neutral to better on every variable.
+That points at ACE2-specific problems (8 layers, aircraft Jo dominance; see
+t1), not the reader or QC.
+
+**`exact` beats `log-linear` for the mass field.** Z500 is worse with
+log-linear in all 24 pairs (2 backends x 3 pairs x 4 regions; AIFS
++0.35-0.6 m global, ACE2 +3.4-4.1 m), with a growing positive Z500 bias
+(tropics: AIFS +2.3, ACE2 +6.7 m); T500 nearly always worse. 250 hPa wind
+is mixed (log-linear often slightly better). The AIFS follow-up uses
+exact only.
+
+**AIFS, exact: the impact is an NH 250 hPa effect.** ~94% of the aircraft
+t/u/v obs used are north of 20N (86% of those over North America; tropics
+2.5%, SH 3.7%), i.e. ~30x the NH density elsewhere. ERA5, 24 h lead, NH:
+
+| NH RMSE | no aircraft | +uv | +tuv | +tuv VarBC |
+|---|---|---|---|---|
+| Z250 (m) | 10.02 | 9.01 | 9.14 | 8.92 |
+| T250 (K) | 0.898 | 0.852 | 0.833 | 0.829 |
+| WIND250 (m/s) | 3.02 | 2.62 | 2.60 | 2.59 |
+| Z500 (m) | 7.46 | 7.37 | 7.31 | 7.35 |
+
+Raobs O-B (cycles 11+, all leads) agree: NH t at 250 hPa 1.184 / 1.174 /
+1.148 / 1.141 K, u/v at 250 hPa ~5% better with aircraft. Globally Z250
+improves 3.5-5%, T250 ~4%, Z500 ~1%. That's expected: aircraft are mostly at
+cruise level, and Z500 depends on the column below 500 hPa. The
+tropics/SH gain little; tropical Z250 gets worse with aircraft t (5.83 ->
+6.12 m) from only ~4k cruise-level obs per window.
+
+**Aircraft temperature brings a warm bias at 200-300 hPa.** The analysis
+gets warmer against both references: T250 bias vs. ERA5 0.00 -> +0.08 K,
+Z250 bias -0.1 -> +2.0 m (global), raobs t O-B bias at 250 hPa -0.13 ->
+-0.23 K (model warmer). Without VarBC, adding aircraft t to u/v makes NH
+Z250 slightly worse (9.01 -> 9.14 m). Z250 bias drifts upward in every
+run, even without aircraft (about -2.5 to +2.5 m over the week);
+aircraft add to that drift. Aircraft t O-B (leads 0-24 h, NH) changes sign
+at ~200 hPa: +0.15 K at 200-350 hPa, -0.18 K above 200 hPa; both are mostly
+level flight. Compared with raobs O-B in the same layers (rough, different
+leads and places), the 200-350 hPa aircraft look ~0.3 K warmer than
+raobs (an obs bias), while above 200 hPa they roughly agree with raobs (so
+there the departure is model bias).
+
+**VarBC (exp5 vs. 4): a small gain at 250 hPa, none at 500 hPa.** NH Z250
+-2.4%, T250 -0.5%, wind unchanged; raobs t O-B bias at 250 hPa -0.26 ->
+-0.21 K; it consistently lowers the Z500 bias (~0.1 m) but not the Z500/T500
+RMSE (SH slightly worse in both periods). Band means of the applied
+correction (NH, leads 0-24 h): +0.03 K at 200-350 hPa (against a +0.15 K
+departure), -0.15 K above 200 hPa (where the departure looks like model
+bias). The coefficient histories (`*_aircraft_bias_*.json`, 5,515 tails,
+~2,600 updated per cycle) show:
+- **Real per-tail bias, learned fast:** spread of the constant across tails
+  0.30 -> 0.58 K within ~4 cycles, then flat; tail constant at 01-04T12
+  vs. 01-08T00 correlated 0.85; constant vs. the tail's mean O-B 0.88.
+  The first-cycle spread (0.30 K) is below the 0.45 K O-B spread measured
+  on ACE2 (item 3 below). The constants spin up in about a day, not weeks.
+- **A common-mode drift that follows the model:** the median constant
+  falls steadily, +0.16 -> +0.01 K over the week (obs-weighted mean +0.01
+  -> -0.05 K), much as the model's NH T250 bias grows. Uncorrected raobs
+  are the only anchor and are outnumbered ~10:1 by cruise-level aircraft t
+  (by count), and in a 5-day window the model's own bias can't be absorbed
+  by the initial state, so part of it goes into the coefficients.
+- **The pressure dependence is weak per tail:** tails flying mostly at
+  200-350 hPa average +0.056 K, mostly above 200 hPa -0.061 K, small next to
+  the 0.58 K spread (correlation with the fraction above 200 hPa -0.10).
+- Rate terms are small (+0.006 K/(m/s), +0.0007 K/(m/s)^2; ~+0.13 K at
+  10 m/s).
+
+Caveats: one week; ERA5 assimilated these aircraft and the raobs are
+assimilated in every run, so neither reference is independent (they agree
+in sign). VarBC's 0.5-2% differences need a longer exp4/exp5 pair.
+
 ### Remaining work
 
 1. **Evaluate t2 and t3** -- done, see "t2 and t3" above.
@@ -774,21 +927,45 @@ aircraft weight in J are not separated; t3 changes raobs weighting too.
    "Aircraft temperature bias correction" above. Next: t2 + VarBC vs. t2
    (nothing else changed), against ps_raobs-t6, plus the per-tail O-B
    spread before/after.
-4. **Error inflations** (none implemented, except GDASApp's x1.5 for
-   altitude rate >= 30 m/s, applied with the VarBC switch): GSI `errormod_aircraft`
-   (`qcmod.f90`; within an ascent/descent, inflate levels closer than about
-   half a model layer, ignoring neighbours > 60 km away) and its `sqrt(dup)`
-   duplicate inflation (`setupt.f90`); GDASApp's x1.2 for QM 3/7, x1.2
-   above 100 hPa, x10 for ObsType 130 below 500 hPa, x1.5 for altitude rate
-   >= 30 m/s, `ObsErrorFactorPressureCheck`; `ObsErrorFactorConventional`;
-   `SurfaceWindScalingPressure` for winds.
+
+   **Status (2026-12-09):** evaluated on AIFS (acftexp5 vs. 4, see
+   "acftexp1-7" above): it captures a real, persistent per-tail bias, but
+   its common mode drifts with the model and it barely corrects the 200-350
+   hPa warm departure. Next, cheapest first: (i) a fixed -0.15 to -0.3 K
+   on aircraft t at 200-350 hPa in exp4 (no VarBC), to check whether the
+   Z250/T250 warm bias goes away; (ii) remove the cross-tail mean from the
+   coefficients each cycle (keeping the per-tail spread, stopping the
+   drift); (iii) a pressure-dependent term (layer predictor or per-layer
+   coefficients); (iv) compare with offline constants from aircraft-raobs
+   collocations or ERA5, which separates obs bias from model bias; (v) a
+   3-4 week exp4/exp5 pair.
+4. **Error inflations.** GDASApp's read-time ones (x1.2 for QM 3/7, t x1.2
+   at p <= 100 hPa, x10 for ObsType 130 at p >= 500 hPa, x1.5 for altitude
+   rate >= 30 m/s, winds x1.2 at p <= 50 hPa) are implemented with
+   `qc_reference: gdasapp` (2026-12-09). Still missing from GDASApp:
+   `ObsErrorFactorPressureCheck` (needs the model's surface height; mainly
+   low-level ascent/descent obs over terrain) and `SurfaceWindScalingPressure`
+   for winds. From GSI (not in GDASApp): `errormod_aircraft` (`qcmod.f90`;
+   within an ascent/descent, inflate levels closer than about half a model
+   layer, ignoring neighbours > 60 km away) and its `sqrt(dup)` duplicate
+   inflation (`setupt.f90`); `ObsErrorFactorConventional`.
 5. **Thinning: deferred.** Neither GSI global (`global_convinfo.txt`:
    aircraft t `ithin=0`; uv 230/231/233 `ithin=20`, outside
    `read_prepbufr.F90`'s `0 < ithin < 5` thinning branch) nor GDASApp nor
    the UFO aircraft test yamls thin aircraft. ACE2's 8 native layers make
-   the density issue acute; revisit after the AIFS (37 pressure levels)
-   aircraft tests.
-6. **AIFS aircraft tests** (37 levels): the same t1-t3 comparison.
+   the density issue acute; revisit after the AIFS aircraft tests,
+   including a 37-pressure-level AIFS model (to be added).
+6. **AIFS aircraft tests** (aifs2-1.0deg-v1.0: 14 pressure levels,
+   1000-10 hPa, 13 for q, top 50 hPa): done as acftexp1-7, see above. With
+   `exact` (5 hPa) only aircraft near 300/250/200/150 hPa are kept (50 hPa
+   apart at cruise level), so ~84% of the points fail the pressure match.
+   Still open: the same set on a 37-level AIFS model (to be added); a 3-4
+   week run of the exact set; the log-linear set again with `qc_reference:
+   gdasapp` (the JEDI operator and the GDASApp QC -- the first trial that
+   follows GDASApp throughout; acftexp3/6/7's loglin deficit may come from
+   the ~6x larger obs count on 14 levels rather than the operator); aircraft q with
+   `quality_mark_max: {q: 9}` plus a ~2.4x q error inflation (needs item 4);
+   why the tropics get worse with aircraft t.
 7. **Housekeeping:** shrink the aircraft diagnostics (used points only,
    float16, or an option to skip the file); an aircraft fixture in the
    mini-ACE2 test (`tests/make_fixtures.py`).

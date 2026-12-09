@@ -428,10 +428,14 @@ _RAOBS_BASE_UNITS = {'t': 'K', 'u': 'm s-1', 'v': 'm s-1', 'q': 'kg kg-1'}
 
 # aircraft (AIRCAR/AIRCFT, the separate `acft_profiles` parquet archive --
 # see src/aircraft_parquet.py). Same variable names, model base names and
-# supported backends as raobs. QC and observation errors follow JEDI UFO's
-# aircraft_gfs_qc.yaml (read-time parts in aircraft_parquet.py; the
-# background-dependent parts below, in the forward operator).
+# supported backends as raobs. QC and observation errors follow one of two
+# JEDI references, `observations.aircraft.qc_reference`: 'gdasapp' (default;
+# the operational GDASApp aircraft.yaml.j2) or 'ufo_gfs_qc' (JEDI UFO's
+# test config aircraft_gfs_qc.yaml). Read-time parts in aircraft_parquet.py;
+# the background-dependent parts below, in the forward operator.
 AIRCRAFT_SUPPORTED_BACKENDS = RAOBS_SUPPORTED_BACKENDS
+AIRCRAFT_QC_REFERENCES = ('gdasapp', 'ufo_gfs_qc')
+AIRCRAFT_DEFAULT_QC_REFERENCE = 'gdasapp'
 # aircraft_gfs_qc.yaml's Background Checks: reject |O-B| > min(absolute,
 # threshold * error) (UFO BackgroundCheck.cc), each variable independently.
 AIRCRAFT_BG_CHECK = {
@@ -440,10 +444,34 @@ AIRCRAFT_BG_CHECK = {
     'v': {'threshold': 6.0, 'absolute': 19.0},
     'q': {'threshold': 8.0},
 }
+# GDASApp's Background Checks: t 7 (on the bias-corrected H(x)), q 8, no
+# absolute limit; winds use the WindsSPDBCheck gross check below instead.
+AIRCRAFT_BG_CHECK_GDASAPP = {
+    't': {'threshold': 7.0},
+    'u': None,
+    'v': None,
+    'q': {'threshold': 8.0},
+}
+# GDASApp: the background-check threshold x0.7 (t 4.9, q 5.6, wind cgross
+# 4.2-5.25) for these PREPBUFR quality marks.
+AIRCRAFT_GDASAPP_TIGHT_QC_MARKS = {'t': (3,), 'q': (3, 7), 'u': (3,), 'v': (3,)}
+AIRCRAFT_GDASAPP_TIGHT_QC_FACTOR = 0.7
+# GDASApp's wind gross check, Background Check with `function absolute
+# threshold: ObsFunction/WindsSPDBCheck` (UFO WindsSPDBCheck.cc): for a
+# wind ObsType listed in `cgross`, reject u where |u_o - u_b| >
+# cgross * clamp(error, error_min, error_max) * |u_o - u_b| / |V_o - V_b|
+# -- i.e. where the vector O-B exceeds cgross * clamp(error) and u's own
+# O-B is not 0 -- and likewise v. Types not listed are not checked.
+AIRCRAFT_WIND_GROSS_CHECK_GDASAPP = {
+    'cgross': {230: 6.0, 231: 6.5, 232: 7.0, 233: 7.5, 234: 7.5, 235: 7.5},
+    'error_min': 1.4,
+    'error_max': 6.1,
+}
 # aircraft_gfs_qc.yaml's Bounds Check on ObsFunction/WindDirAngleDiff:
 # reject both wind components where the observed and model wind directions
 # differ by more than `max_angle_deg`; the difference is 0 (never rejected)
 # where both observed components are below `minimum_uv` m/s in magnitude.
+# 'ufo_gfs_qc' default only (GDASApp has no direction check).
 AIRCRAFT_WIND_DIRECTION_CHECK = {'max_angle_deg': 50.0, 'minimum_uv': 3.5}
 AIRCRAFT_DEFAULT_QUALITY_MARK_MAX = 3
 # observations.aircraft.pressure_match_tolerance_hpa default ('exact' mode
@@ -452,6 +480,7 @@ AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA = 0.05
 
 _AIRCRAFT_CONFIG_KEYS = {
     'path': 'aircraft_path',
+    'qc_reference': 'aircraft_qc_reference',
     'variables': 'aircraft_variables',
     'prepbufr_classes': 'aircraft_prepbufr_classes',
     'report_types': 'aircraft_report_types',
@@ -585,6 +614,11 @@ def _validate_aircraft_config(exp, backend):
         raise ValueError(f"observations.aircraft.variables must not contain duplicates, got {list(variables)}")
     exp['aircraft_variables'] = list(variables)
     bases = ('t', 'u', 'v', 'q')
+    qc_reference = exp.get('aircraft_qc_reference') or AIRCRAFT_DEFAULT_QC_REFERENCE
+    if qc_reference not in AIRCRAFT_QC_REFERENCES:
+        raise ValueError(
+            f"observations.aircraft.qc_reference must be one of {AIRCRAFT_QC_REFERENCES}, got {qc_reference!r}")
+    exp['aircraft_qc_reference'] = qc_reference
 
     def _check_qm(value, name):
         if value is not None and not (isinstance(value, (int, np.integer)) and not isinstance(value, bool) and value >= 0):
@@ -644,7 +678,8 @@ def _validate_aircraft_config(exp, backend):
         if value is not None and not (np.isfinite(value) and value > 0):
             raise ValueError(f"observations.aircraft.{name} must be positive and finite (or null), got {value!r}")
 
-    wind_direction_check = exp.get('aircraft_wind_direction_check', AIRCRAFT_WIND_DIRECTION_CHECK)
+    wind_direction_check = exp.get('aircraft_wind_direction_check',
+                                   AIRCRAFT_WIND_DIRECTION_CHECK if qc_reference == 'ufo_gfs_qc' else None)
     if wind_direction_check is not None:
         if not isinstance(wind_direction_check, dict):
             raise ValueError(
@@ -2071,7 +2106,8 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
     """
     if not exp.get('aircraft_enabled', False):
         return None
-    from aircraft_parquet import load_aircraft_parquet, AIRCRAFT_PHYSICAL_BOUNDS, QC_PRESSURE_MATCH
+    import aircraft_bias
+    from aircraft_parquet import load_aircraft_parquet, PRESET, QC_PRESSURE_MATCH
 
     variables = exp['aircraft_variables']
     bases = [RAOBS_VARIABLE_MODEL_BASE[v] for v in variables]
@@ -2092,6 +2128,12 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
         vdate = add_hours(vdate, dt_obs)
 
     quality_mark_max = exp.get('aircraft_quality_mark_max') or {}
+    qc_reference = exp.get('aircraft_qc_reference') or AIRCRAFT_DEFAULT_QC_REFERENCE
+    gdasapp = qc_reference == 'gdasapp'
+    # GDASApp's altitude-rate error inflation is a plain error filter, applied
+    # whether or not VarBC is on; its threshold/factor are the
+    # bias_correction block's (src/aircraft_bias.py).
+    rate_cfg = exp.get('aircraft_bias_correction') or aircraft_bias.DEFAULTS
     data = load_aircraft_parquet(
         exp['aircraft_path'],
         verification_times,
@@ -2100,9 +2142,12 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
         prepbufr_classes=exp.get('aircraft_prepbufr_classes', ('AIRCAR', 'AIRCFT')),
         report_types=exp.get('aircraft_report_types'),
         quality_mark_max={b: quality_mark_max.get(b, AIRCRAFT_DEFAULT_QUALITY_MARK_MAX) for b in bases},
-        physical_bounds={**AIRCRAFT_PHYSICAL_BOUNDS, **(exp.get('aircraft_physical_bounds') or {})},
-        wind_min_pressure_hpa=exp.get('aircraft_wind_min_pressure_hpa', 126.),
-        wind_speed_max=exp.get('aircraft_wind_speed_max', 130.),
+        physical_bounds=exp.get('aircraft_physical_bounds') or PRESET,
+        wind_min_pressure_hpa=exp.get('aircraft_wind_min_pressure_hpa', PRESET),
+        wind_speed_max=exp.get('aircraft_wind_speed_max', PRESET),
+        qc_reference=qc_reference,
+        rate_error_threshold_ms=rate_cfg['rate_error_threshold_ms'],
+        rate_error_factor=rate_cfg['rate_error_factor'],
         logger=logger,
     )
 
@@ -2147,7 +2192,8 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
     traj['interp_idx'] = torch.stack(idx_list, dim=0)
     traj['interp_wts'] = torch.stack(wts_list, dim=0).to(torch.float32)
 
-    bg_check = {**AIRCRAFT_BG_CHECK, **(exp.get('aircraft_bg_check') or {})}
+    bg_check = {**(AIRCRAFT_BG_CHECK_GDASAPP if gdasapp else AIRCRAFT_BG_CHECK), **(exp.get('aircraft_bg_check') or {})}
+    traj['qc_reference'] = qc_reference
     vertical_interpolation = exp.get('aircraft_vertical_interpolation') or 'log-linear'
     tolerance = exp.get('aircraft_pressure_match_tolerance_hpa') or AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA
     traj['vertical_interpolation'] = vertical_interpolation
@@ -2181,11 +2227,37 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
         traj['error_'+base] = torch.as_tensor(padded('error_'+base, np.float32, np.nan), device=device)
         traj['meta']['available_'+base] = padded('available_'+base, bool, False)
         traj['meta']['qc_flag_'+base] = qc_flag
+        quality = padded('quality_'+base, np.float32, np.nan)
+        traj['meta']['quality_'+base] = quality
         if bg_check.get(base) is not None:
             traj['bg_check_threshold_'+base] = float(bg_check[base]['threshold'])
             if bg_check[base].get('absolute') is not None:
                 traj['bg_check_absolute_'+base] = float(bg_check[base]['absolute'])
-    wind_direction_check = exp.get('aircraft_wind_direction_check', AIRCRAFT_WIND_DIRECTION_CHECK)
+            if gdasapp:
+                # GDASApp: threshold x0.7 for quality marks 3 (t) / 3, 7 (q)
+                tight = np.isin(quality, AIRCRAFT_GDASAPP_TIGHT_QC_MARKS[base])
+                traj['bg_check_scale_'+base] = torch.as_tensor(
+                    np.where(tight, AIRCRAFT_GDASAPP_TIGHT_QC_FACTOR, 1.0).astype(np.float32), device=device)
+    if gdasapp and ('u' in bases or 'v' in bases):
+        # WindsSPDBCheck (needs both components' O-B, so only with both)
+        if 'u' in bases and 'v' in bases:
+            gross = AIRCRAFT_WIND_GROSS_CHECK_GDASAPP
+            obs_type_w = padded('obs_type_w', np.int32, -1)
+            cgross = np.full(obs_type_w.shape, np.nan, dtype=np.float32)
+            for wind_type, value in gross['cgross'].items():
+                cgross[obs_type_w == wind_type] = value
+            for base in ('u', 'v'):
+                tight = np.isin(traj['meta']['quality_'+base], AIRCRAFT_GDASAPP_TIGHT_QC_MARKS[base])
+                traj['wind_gross_cgross_'+base] = torch.as_tensor(
+                    np.where(tight, AIRCRAFT_GDASAPP_TIGHT_QC_FACTOR, 1.0).astype(np.float32) * cgross,
+                    device=device)
+            traj['wind_gross_check'] = {'error_min': float(gross['error_min']),
+                                        'error_max': float(gross['error_max'])}
+        elif logger is not None:
+            logger.warning('aircraft (gdasapp): only one wind component assimilated -- '
+                           'the WindsSPDBCheck gross check needs both and is skipped')
+    wind_direction_check = exp.get('aircraft_wind_direction_check',
+                                   AIRCRAFT_WIND_DIRECTION_CHECK if not gdasapp else None)
     if wind_direction_check is not None and 'u' in bases and 'v' in bases:
         traj['wind_direction_check'] = {**AIRCRAFT_WIND_DIRECTION_CHECK, **wind_direction_check}
 
@@ -2197,9 +2269,10 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
 
 
 def _setup_aircraft_bias(exp, traj, bias_cfg, tail, rate, logger):
-    """Install the VarBC tables (`traj['bias_t']`) for this window and apply
-    GDASApp's altitude-rate error inflation to `error_t` (src/aircraft_
-    bias.py, JEDI UFO VarBC). The coefficient state is carried in
+    """Install the VarBC tables (`traj['bias_t']`) for this window (src/
+    aircraft_bias.py, JEDI UFO VarBC); with qc_reference 'ufo_gfs_qc' also
+    apply GDASApp's altitude-rate error inflation to `error_t` ('gdasapp'
+    applies it at read time, VarBC on or off). The coefficient state is carried in
     `exp['_aircraft_bias_state']`, started on the first window from the
     restart file / init_file / zeros.
 
@@ -2214,10 +2287,17 @@ def _setup_aircraft_bias(exp, traj, bias_cfg, tail, rate, logger):
     device = traj['values_t'].device
     dtype = traj['values_t'].dtype
     usable_t = traj['mask_t'].detach().cpu().numpy()
+    # 'gdasapp' already applied the altitude-rate inflation at read time
+    # (aircraft_parquet.gdasapp_error_inflation, with or without VarBC);
+    # 'ufo_gfs_qc' (aircraft_gfs_qc.yaml has none) applies it here, with VarBC
+    # only, as before.
+    rate_inflation_here = (exp.get('aircraft_qc_reference') or AIRCRAFT_DEFAULT_QC_REFERENCE) == 'ufo_gfs_qc'
     window = aircraft_bias.build_window(exp['_aircraft_bias_state'], bias_cfg, tail, rate, usable_t,
-                                        traj['error_t'].detach().cpu().numpy())
-    traj['error_t'] = traj['error_t'] * torch.as_tensor(window['error_factor'], dtype=traj['error_t'].dtype,
-                                                        device=device)
+                                        traj['error_t'].detach().cpu().numpy(),
+                                        error_includes_rate_factor=not rate_inflation_here)
+    if rate_inflation_here:
+        traj['error_t'] = traj['error_t'] * torch.as_tensor(window['error_factor'], dtype=traj['error_t'].dtype,
+                                                            device=device)
     scales = aircraft_bias.rate_scales(bias_cfg)
     beta_prior = torch.as_tensor(window['beta_prior'] * scales, dtype=dtype, device=device)
     traj['bias_t'] = {
@@ -2239,7 +2319,8 @@ def _setup_aircraft_bias(exp, traj, bias_cfg, tail, rate, logger):
                     f"{int(window['update'].sum())} to update (> {bias_cfg['minimal_required_obs_number']} t obs), "
                     f"{n_corrected} of {int(usable_t.sum())} usable t obs on a tail, "
                     f"{n_inflated} with error x{bias_cfg['rate_error_factor']:g} "
-                    f"(rate >= {bias_cfg['rate_error_threshold_ms']:g} m/s), hessian_factor "
+                    f"(rate >= {bias_cfg['rate_error_threshold_ms']:g} m/s; "
+                    f"{'applied here' if rate_inflation_here else 'already applied at read time'}), hessian_factor "
                     f"{bias_cfg['hessian_factor'] if bias_cfg['hessian_factor'] is not None else 1.0:.4g} "
                     f"({bias_cfg.get('hessian_factor_source', 'unresolved: 1')})")
 
@@ -2627,16 +2708,23 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
     all from `get_aircraft`). JEDI UFO VertInterp's log-linear method,
     including its clamp to the edge level outside the model's range.
 
-    QC (UFO aircraft_gfs_qc.yaml): the read-time checks already folded into
-    `mask_<base>`, then, evaluated at the current state --
+    QC: the read-time checks already folded into `mask_<base>`, then,
+    evaluated at the current state, whichever of these `get_aircraft`
+    installed for the configured qc_reference --
       - Background Check per variable: reject |O-B| > min(absolute,
-        threshold * error) (AIRCRAFT_BG_CHECK / observations.aircraft.
-        bg_check; t 7, u/v 6 with absolute 19 m/s, q 8);
-      - WindDirAngleDiff (if u and v are both assimilated): reject BOTH
-        components where observed and model wind directions differ by
-        more than `max_angle_deg` (50), unless both observed components
-        are below `minimum_uv` (3.5 m/s).
-    `frozen_qc`: use `aircraft_traj['bg_used'][base][oind]` (both checks
+        threshold * scale * error) (`bg_check_threshold_<base>`,
+        `bg_check_absolute_<base>`, per-point `bg_check_scale_<base>`;
+        'gdasapp': t 7, q 8, x0.7 for quality marks 3 (t) / 3, 7 (q);
+        'ufo_gfs_qc': t 7, u/v 6 with absolute 19 m/s, q 8);
+      - 'gdasapp' winds: WindsSPDBCheck (`wind_gross_check`, per-point
+        `wind_gross_cgross_<base>`, NaN = type not checked): reject u where
+        |u_o - u_b| > cgross * clamp(error_u, error_min, error_max) *
+        |u_o - u_b| / |V_o - V_b|, and likewise v;
+      - 'ufo_gfs_qc' winds: WindDirAngleDiff (`wind_direction_check`):
+        reject BOTH components where observed and model wind directions
+        differ by more than `max_angle_deg` (50), unless both observed
+        components are below `minimum_uv` (3.5 m/s).
+    `frozen_qc`: use `aircraft_traj['bg_used'][base][oind]` (all checks
     resolved once against the background in `compute_optimal`) instead of
     recomputing them. `used` always also requires a finite H(x) and a
     finite, positive error.
@@ -2674,11 +2762,28 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
             threshold = aircraft_traj.get('bg_check_threshold_'+base)
             if threshold:
                 limit = float(threshold) * effective_error
+                scale = aircraft_traj.get('bg_check_scale_'+base)
+                if scale is not None:
+                    limit = limit * scale[oind].to(limit.dtype)
                 absolute = aircraft_traj.get('bg_check_absolute_'+base)
                 if absolute is not None:
                     limit = torch.clamp(limit, max=float(absolute))
                 used = used & (innovation.abs() <= limit).detach()
         results[base] = [innovation, safe_model_obspace, effective_error, used]
+
+    gross = aircraft_traj.get('wind_gross_check')
+    if gross is not None and not frozen_qc:
+        du = results['u'][0].detach()
+        dv = results['v'][0].detach()
+        residual = torch.sqrt(du * du + dv * dv)
+        for base, own in (('u', du), ('v', dv)):
+            cgross = aircraft_traj['wind_gross_cgross_'+base][oind].to(own.dtype)
+            error = torch.clamp(results[base][2].to(own.dtype), min=gross['error_min'], max=gross['error_max'])
+            # UFO: |own| > cgross * error * |own| / residual (no check where
+            # cgross is NaN; never rejected where own == 0)
+            limit = cgross * error * own.abs() / torch.where(residual > 0, residual, torch.ones_like(residual))
+            fails = torch.isfinite(cgross) & (own.abs() > limit)
+            results[base][3] = results[base][3] & ~fails
 
     check = aircraft_traj.get('wind_direction_check')
     if check is not None and not frozen_qc:
@@ -4208,7 +4313,9 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
     loss. With VarBC on, temperature also gets the bias with the prior
     (`t_bias_background`) and analysis (`t_bias_analysis`) coefficients and
     the bias-corrected O-B / O-A (`t_omb_bc`, `t_oma_bc`); `t_omb`/`t_oma`
-    stay uncorrected, and `t_error_std` includes VarBC's inflations."""
+    stay uncorrected. `<var>_error_std` includes every error inflation
+    (GDASApp's read-time ones; for 'ufo_gfs_qc' with VarBC, the
+    altitude-rate one)."""
     from aircraft_parquet import QC_FLAG_MASKS as AIRCRAFT_QC_FLAG_MASKS, QC_FLAG_MEANINGS as AIRCRAFT_QC_FLAG_MEANINGS
     meta = aircraft_traj['meta']
     n_obs, capacity = aircraft_traj['lat'].shape
@@ -4231,7 +4338,10 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
             'horizontal interpolation at the point position, value at the nearest model level (vertical_'
             'interpolation ' + str(aircraft_traj['vertical_interpolation']) + ')',
             'obs_density_box_deg': float(exp.get('aircraft_obs_density_box_deg') or 0.0),
-            'quality_control_reference': 'JEDI UFO aircraft_gfs_qc.yaml',
+            'quality_control_reference': (
+                'JEDI UFO aircraft_gfs_qc.yaml' if aircraft_traj.get('qc_reference') == 'ufo_gfs_qc' else
+                'GDASApp aircraft.yaml.j2 (no ObsErrorFactorPressureCheck, no SurfaceWindScalingPressure; '
+                'PREPBUFR quality marks above observations.aircraft.quality_mark_max rejected)'),
             'history': 'Created by long_window_4dvar.py',
         },
     )
@@ -4279,6 +4389,9 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
         ):
             ds[base+'_'+suffix] = (dims, values.astype(np.int8))
             ds[base+'_'+suffix].attrs.update({'long_name': long_name+' '+desc, **flag})
+        if 'quality_'+base in meta:
+            ds[base+'_quality_mark'] = (dims, np.where(available, meta['quality_'+base], np.nan).astype(np.float32))
+            ds[base+'_quality_mark'].attrs.update({'long_name': long_name+' PREPBUFR quality mark'})
         ds[base+'_qc_flag'] = (dims, meta['qc_flag_'+base].astype(np.int16))
         ds[base+'_qc_flag'].attrs.update({
             'long_name': long_name+' read-time quality-control bit mask',

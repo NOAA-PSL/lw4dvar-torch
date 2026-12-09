@@ -294,9 +294,25 @@ exp:
 
     # aircraft (AIRCAR/AIRCFT temperature/wind/humidity) -- omit this block
     # or leave `enabled: False` to skip aircraft entirely. Same supported
-    # backends as raobs. QC and observation errors follow JEDI UFO's
-    # test/testinput/instrumentTests/Aircraft_obs/aircraft_gfs_qc.yaml (see
-    # src/aircraft_parquet.py and docs/integrate_multiple_parquetobs.md):
+    # backends as raobs. QC and observation errors follow one of two JEDI
+    # references, `qc_reference` (see src/aircraft_parquet.py and
+    # docs/integrate_multiple_parquetobs.md):
+    # 'gdasapp' (default) -- the operational GDASApp aircraft.yaml.j2:
+    #   errors: t pressure tables for ObsType 130 / 131,133,135 / 132 / 134;
+    #     u/v 230: 3.6, 231: 3.0, 233: 2.5, 234/235: 3.0 m/s, a table for
+    #     232 (other types: no error, rejected); q as 'ufo_gfs_qc' below
+    #   inflations: QM 3/7 x1.2; t x1.2 at p <= 100 hPa, x10 for 130 at
+    #     p >= 500 hPa, x1.5 where the altitude rate >= 30 m/s (VarBC on or
+    #     off; bias_correction.rate_error_*); u/v x1.2 at p <= 50 hPa
+    #   read-time: no bounds checks
+    #   vs. the model: |O-B| > 7 (t, bias-corrected) or 8 (q) x error, x0.7
+    #     for QM 3 (t) / 3,7 (q); winds WindsSPDBCheck: vector O-B >
+    #     cgross x error clamped to [1.4, 6.1] m/s, cgross 6.0/6.5/7.0/7.5/
+    #     7.5/7.5 for 230-235, x0.7 for QM 3
+    #   not implemented: ObsErrorFactorPressureCheck, SurfaceWindScaling-
+    #     Pressure, the AIREP 'KX130' VarBC record
+    # 'ufo_gfs_qc' -- JEDI UFO's test config test/testinput/instrumentTests/
+    #   Aircraft_obs/aircraft_gfs_qc.yaml (the acftexp1-7 runs of 2026-12):
     #   errors: t 2.0 K, with pressure tables for ObsType 130 / 131,133 / 132;
     #     u/v a pressure table, then 230: 3.6, 231: 3.0, 233: 2.5 m/s and a
     #     table for 232; q only for 133, relative (table x observed q)
@@ -304,11 +320,15 @@ exp:
     #     speed <= 130 m/s, winds rejected above 126 hPa
     #   vs. the model: |O-B| > 7 (t), 6 or 19 m/s (u/v), 8 (q) x error;
     #     wind direction differing from the model's by > 50 degrees
+    #   the altitude-rate x1.5 only with bias_correction enabled
+    # Both: PREPBUFR quality marks above quality_mark_max (default 3) are
+    # rejected (GDASApp itself accepts wind/q QM 4-8).
     # Every archive level is its own point observation at its own drift
     # position/time/pressure; the forward operator interpolates the model
     # horizontally there and log-linearly in pressure (JEDI VertInterp).
     aircraft:
       enabled: False
+      #qc_reference: gdasapp  # or ufo_gfs_qc
       # path (required when enabled): root of the SEPARATE acft_profiles
       # PREPBUFR parquet archive (prepbufr_acft_profiles_parquet) -- NOT the
       # psobs/raobs archive, whose own AIRCAR/AIRCFT classes hold the same
@@ -329,15 +349,22 @@ exp:
       # humidity in the 2015 archive has QM 9 (monitored only in GSI), so
       # with the default no humidity is assimilated; {q: 9} turns it on.
       #quality_mark_max: 3
+      # The next five keys default to the qc_reference preset; setting one
+      # overrides it. Read-time checks ('ufo_gfs_qc' values shown; 'gdasapp'
+      # has none -- physical_bounds there adds checks for the listed vars):
       #physical_bounds: {t: [195., 327.], q: [1.e-7, 0.034999999], u: [-130., 130.], v: [-130., 130.]}
       #wind_min_pressure_hpa: 126. # null disables
       #wind_speed_max: 130. # null disables
       # Background check per variable: reject |O-B| > min(absolute,
-      # threshold * error); a variable set to null disables its check.
+      # threshold * error); a variable set to null disables its check
+      # ('ufo_gfs_qc' values shown; 'gdasapp': {t: {threshold: 7.0}, u: null,
+      # v: null, q: {threshold: 8.0}}, with its QM-3 x0.7 and WindsSPDBCheck
+      # for winds, neither configurable).
       #bg_check: {t: {threshold: 7.0}, u: {threshold: 6.0, absolute: 19.0}, v: {threshold: 6.0, absolute: 19.0}, q: {threshold: 8.0}}
-      # UFO WindDirAngleDiff check (null disables): reject u and v where
-      # observed and model wind directions differ by more than
-      # max_angle_deg, unless both observed components are < minimum_uv.
+      # UFO WindDirAngleDiff check (null disables; 'ufo_gfs_qc' default,
+      # 'gdasapp' null): reject u and v where observed and model wind
+      # directions differ by more than max_angle_deg, unless both observed
+      # components are < minimum_uv.
       #wind_direction_check: {max_angle_deg: 50.0, minimum_uv: 3.5}
       #capacity: null # per-slot point padding; default the largest slot
       #frozen_qc: False # same meaning as observations.raobs.frozen_qc
@@ -364,7 +391,8 @@ exp:
       # (beta - previous beta)^2 / V with UFO's per-tail prior variance V
       # (previous analysis variance x inflation_ratio, capped by
       # variance_range; new tails start at the largest variance). Error
-      # x rate_error_factor where r >= rate_error_threshold_ms (GDASApp).
+      # x rate_error_factor where r >= rate_error_threshold_ms (GDASApp;
+      # with qc_reference gdasapp applied whether or not VarBC is enabled).
       # Coefficients/variances are written per cycle to
       # <date>_aircraft_bias_<window>h<suffix>_<n>it.json; a restart reads
       # the previous cycle's file from rpath (ic_suffix naming).

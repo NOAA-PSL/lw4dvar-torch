@@ -432,7 +432,18 @@ def test_observations_aircraft_resolved_to_flat_keys(tmp_path):
     assert exp['aircraft_quality_mark_max'] == {'t': 3, 'u': 3, 'v': 3, 'q': 9}
     assert exp['aircraft_report_types'] == [333]
     assert exp['aircraft_frozen_qc'] is True
+    # default qc_reference gdasapp: no WindDirAngleDiff
+    assert exp['aircraft_qc_reference'] == 'gdasapp'
+    assert exp['aircraft_wind_direction_check'] is None
+
+
+def test_observations_aircraft_ufo_gfs_qc_reference(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, qc_reference='ufo_gfs_qc'))
+    assert exp['aircraft_qc_reference'] == 'ufo_gfs_qc'
     assert exp['aircraft_wind_direction_check'] == utils.AIRCRAFT_WIND_DIRECTION_CHECK
+    # an explicit check is kept under either reference
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, wind_direction_check={'max_angle_deg': 40.0}))
+    assert exp['aircraft_wind_direction_check'] == {'max_angle_deg': 40.0, 'minimum_uv': 3.5}
 
 
 def test_observations_aircraft_scalar_and_null_quality_mark(tmp_path):
@@ -454,6 +465,7 @@ def test_observations_aircraft_disabled_by_default(tmp_path):
     ({'path': './psobs'}, 'aifs', 'acft_profiles parquet archive, not the psobs'),
     ({'variables': ['pressure']}, 'aifs', 'subset of'),
     ({'variables': []}, 'aifs', 'non-empty'),
+    ({'qc_reference': 'gsi'}, 'aifs', 'qc_reference must be one of'),
     ({'quality_mark_max': {'w': 3}}, 'aifs', 'quality_mark_max keys'),
     ({'quality_mark_max': -1}, 'aifs', 'non-negative integer'),
     ({'bg_check': {'t': {'absolute': 5.}}}, 'aifs', "'threshold' key"),

@@ -1,8 +1,9 @@
 """load_aircraft_parquet (src/aircraft_parquet.py) and get_aircraft: the
 acft_profiles aircraft reader. Each test builds a tiny hand-crafted archive
 whose expected result is known by construction -- the observation errors are
-checked against numbers read directly off JEDI UFO's aircraft_gfs_qc.yaml,
-not against the module's own tables."""
+checked against numbers read directly off JEDI UFO's aircraft_gfs_qc.yaml
+(qc_reference 'ufo_gfs_qc') and GDASApp's aircraft.yaml.j2 ('gdasapp'), not
+against the module's own tables."""
 
 from datetime import datetime
 
@@ -90,13 +91,55 @@ def test_stepwise_linear_is_linear_in_pressure_and_held_at_ends():
 ])
 def test_report_type_mapping_and_gfs_qc_errors(tmp_path, report_type, p, expected_t, expected_w):
     write_cycle(tmp_path, T0, [report(1, report_type)], [level(1, p=p)])
-    out = load(tmp_path, variables=('t', 'u', 'v'))
+    out = load(tmp_path, variables=('t', 'u', 'v'), qc_reference='ufo_gfs_qc')
     assert out['obs_type_t'][0].tolist() == [100 + report_type % 100]
     assert out['obs_type_w'][0].tolist() == [200 + report_type % 100]
     assert out['error_t'][0][0] == pytest.approx(expected_t, rel=1e-6)
     assert out['error_u'][0][0] == pytest.approx(expected_w, rel=1e-6)
     assert out['error_v'][0][0] == pytest.approx(expected_w, rel=1e-6)
     assert out['values_t'][0][0] == pytest.approx(-20. + 273.15)
+
+
+@pytest.mark.parametrize('report_type, p, tq, wq, rate, expected_t, expected_w', [
+    # 330 -> 130/230 at 975 hPa: t table 2.4, x10 (AIREP at p >= 500 hPa); wind 3.6
+    (330, 975., 1., 1., None, 24.0, 3.6),
+    # 330 at 400 hPa: table end 1.7, no x10 above 500 hPa
+    (330, 400., 1., 1., None, 1.7, 3.6),
+    # 335 -> 135/235: Canadian AMDAR shares AMDAR's t table (500 hPa: 1.0); wind 3.0
+    (335, 500., 1., 1., None, 1.0, 3.0),
+    # 431 at 900 hPa, QM 3 for t and wind: x1.2 each; climbing at 30 m/s: t x1.5 too
+    (431, 900., 3., 3., 30., 1.2353 * 1.2 * 1.5, 3.0 * 1.2),
+    # 533 descending at -40 m/s: no rate inflation (climbs only); 100 hPa: t x1.2
+    (533, 100., 1., 1., -40., 1.0 * 1.2, 2.5),
+    # 533 at 50 hPa: t x1.2 (p <= 100), wind x1.2 (p <= 50)
+    (533, 50., 1., 1., None, 1.0 * 1.2, 2.5 * 1.2),
+    # 332 -> 132/232 (RECON) at 600 hPa: t table 0.8; wind table 2.6
+    (332, 600., 1., 1., None, 0.8, 2.6),
+])
+def test_gdasapp_errors_and_inflations(tmp_path, report_type, p, tq, wq, rate, expected_t, expected_w):
+    write_cycle(tmp_path, T0, [report(1, report_type)], [level(1, p=p, tq=tq, wq=wq)], rates=[rate])
+    out = load(tmp_path, variables=('t', 'u', 'v'), quality_mark_max={'t': 3, 'u': 3, 'v': 3})
+    assert out['error_t'][0][0] == pytest.approx(expected_t, rel=1e-6)
+    assert out['error_u'][0][0] == pytest.approx(expected_w, rel=1e-6)
+    assert out['error_v'][0][0] == pytest.approx(expected_w, rel=1e-6)
+    assert out['quality_t'][0][0] == tq and out['quality_u'][0][0] == wq
+    assert out['mask_t'][0][0] and out['mask_u'][0][0]
+
+
+def test_gdasapp_rate_inflation_uses_the_configured_threshold_and_factor(tmp_path):
+    write_cycle(tmp_path, T0, [report(1, 433)], [level(1, p=300.)], rates=[20.])
+    assert load(tmp_path, variables=('t',))['error_t'][0][0] == pytest.approx(1.0)
+    out = load(tmp_path, variables=('t',), rate_error_threshold_ms=20., rate_error_factor=2.0)
+    assert out['error_t'][0][0] == pytest.approx(2.0)
+
+
+def test_gdasapp_unknown_types_get_no_error(tmp_path):
+    # 336 -> 136/236: no GDASApp rule (no default), so no error -> not usable
+    write_cycle(tmp_path, T0, [report(1, 336)], [level(1, p=300.)])
+    out = load(tmp_path, variables=('t', 'u'))
+    assert out['qc_flag_t'][0][0] == ap.QC_NO_ERROR and out['qc_flag_u'][0][0] == ap.QC_NO_ERROR
+    out = load(tmp_path, variables=('t', 'u'), qc_reference='ufo_gfs_qc')  # its 2.0 K / table defaults
+    assert out['mask_t'][0][0] and out['mask_u'][0][0]
 
 
 def test_humidity_error_is_relative_and_only_for_type_133(tmp_path):
@@ -130,7 +173,14 @@ def test_wind_bounds_pressure_and_speed_checks(tmp_path):
         level(3, p=300., u=100., v=100.),  # speed 141 > 130: both rejected
         level(4, p=300., u=10., v=5., t=60.),  # 333 K > 327: t rejected, winds kept
     ])
+    # GDASApp has none of these checks: all four kept
     out = load(tmp_path, variables=('t', 'u', 'v'))
+    for base in ('t', 'u', 'v'):
+        assert out['mask_'+base][0].all() and not out['qc_flag_'+base][0].any()
+    # ... unless asked for: physical_bounds adds a check for the listed variables
+    out = load(tmp_path, variables=('t', 'u', 'v'), physical_bounds={'t': (195., 327.)})
+    assert (~out['mask_t'][0]).sum() == 1 and out['mask_u'][0].all()
+    out = load(tmp_path, variables=('t', 'u', 'v'), qc_reference='ufo_gfs_qc')
     assert out['lat'][0].size == 4
     p = out['pressure'][0]
     u = out['values_u'][0]
@@ -299,6 +349,38 @@ def test_get_aircraft_log_linear_is_the_default(tmp_path):
     assert traj['vert_alpha_t'][0].abs().max().item() > 0.
 
 
+def test_get_aircraft_gdasapp_installs_its_checks(tmp_path):
+    """gdasapp (default): no WindDirAngleDiff, no u/v Background Check, the
+    WindsSPDBCheck cgross per wind type (x0.7 for QM 3) and t threshold 7 x0.7
+    for QM 3; ufo_gfs_qc: the aircraft_gfs_qc.yaml checks."""
+    write_cycle(tmp_path, T0, [report(1, 333, lon=10.), report(2, 330, lon=20.)],
+                [level(1, p=300., tq=3., wq=3.), level(2, p=300.)])
+    run = lambda exp: utils.get_aircraft(exp, _FakeModel(), utils.get_logger(), _NearestGrid([10., 20.]),
+                                         {'step_lo': [0], 'alpha': [0.], 'n_steps': 1})
+    traj = run(_aircraft_exp(tmp_path))
+    assert traj['qc_reference'] == 'gdasapp'
+    assert 'wind_direction_check' not in traj and 'bg_check_threshold_u' not in traj
+    assert traj['bg_check_threshold_t'] == 7.0
+    by_type = {int(t): i for i, t in enumerate(traj['meta']['report_type'][0])}
+    i333, i330 = by_type[333], by_type[330]
+    assert traj['wind_gross_cgross_u'][0, i333].item() == pytest.approx(7.5 * 0.7)
+    assert traj['wind_gross_cgross_v'][0, i330].item() == pytest.approx(6.0)
+    assert traj['bg_check_scale_t'][0, i333].item() == pytest.approx(0.7)
+    assert traj['bg_check_scale_t'][0, i330].item() == pytest.approx(1.0)
+    # wind: O-B (30, 5) m/s, |O-B| 30.4 (error 2.5 x1.2 for QM 3) fails 5.25 x 3.0 = 15.75 m/s;
+    # the 230 point (error 3.6, cgross 6.0: 21.6 m/s) too.
+    # t O-B 6.5 K: the QM-3 point (error 1.0 x1.2) fails 4.9 x 1.2 = 5.88 K;
+    # the 130 point (error 1.7 at 300 hPa) passes 7 x 1.7 = 11.9 K
+    decoded = {'t': torch.full((5, 2), 253.15 - 6.5), 'u': torch.full((5, 2), -20.), 'v': torch.full((5, 2), 0.)}
+    results = utils._compute_aircraft_observation_diagnostics_at_time(None, decoded, traj, None, 0)
+    assert not results['u'][3][i333] and not results['v'][3][i333] and not results['u'][3][i330]
+    assert not results['t'][3][i333] and results['t'][3][i330]
+    traj = run(_aircraft_exp(tmp_path, aircraft_qc_reference='ufo_gfs_qc'))
+    assert traj['wind_direction_check'] == utils.AIRCRAFT_WIND_DIRECTION_CHECK
+    assert traj['bg_check_threshold_u'] == 6.0 and traj['bg_check_absolute_u'] == 19.0
+    assert 'wind_gross_check' not in traj and 'bg_check_scale_t' not in traj
+
+
 def test_get_aircraft_rejects_humidity_for_total_water_checkpoint():
     class FakeModel:
         humidity_family = 'specific_total_water'
@@ -361,14 +443,26 @@ def test_get_aircraft_bias_correction_tables_and_corrected_innovation(tmp_path):
                 [level(1, p=500., t=-20.), level(2, p=520., t=-20.)], rates=[35., -40.])
     run = lambda exp: utils.get_aircraft(exp, _FakeModel(), utils.get_logger(), _NearestGrid([10.]),
                                          {'step_lo': [0], 'alpha': [0.], 'n_steps': 1})
+    factor = {'A': 1.5, 'B': 1.0}  # A climbs at 35 m/s; B's descent is not inflated
+    # 'ufo_gfs_qc': the x1.5 comes with VarBC only
+    plain = run(_aircraft_exp(tmp_path, aircraft_variables=['temperature'], aircraft_qc_reference='ufo_gfs_qc'))
+    exp = _bias_exp(tmp_path)
+    exp['aircraft_qc_reference'] = 'ufo_gfs_qc'
+    traj = run(exp)
+    order = [traj['meta']['bias_tail'][0][i] for i in range(2)]
+    np.testing.assert_allclose(traj['error_t'][0].numpy(), plain['error_t'][0].numpy() * [factor[t] for t in order],
+                               rtol=1e-6)
+    # 'gdasapp' (default): applied at read time, VarBC on or off -- and not twice,
+    # neither in the error nor in VarBC's H = p^2 / error^2
     plain = run(_aircraft_exp(tmp_path, aircraft_variables=['temperature']))
+    np.testing.assert_allclose(plain['error_t'][0].numpy(), [factor[t] for t in order], rtol=1e-6)  # 1 K above 800 hPa
     exp = _bias_exp(tmp_path)
     traj = run(exp)
     assert exp['_aircraft_bias_state'] == {}
-    order = [traj['meta']['bias_tail'][0][i] for i in range(2)]
-    factor = {'A': 1.5, 'B': 1.0}  # A climbs at 35 m/s; B's descent is not inflated
-    np.testing.assert_allclose(traj['error_t'][0].numpy(), plain['error_t'][0].numpy() * [factor[t] for t in order],
-                               rtol=1e-6)
+    np.testing.assert_allclose(traj['error_t'][0].numpy(), plain['error_t'][0].numpy(), rtol=1e-6)
+    window = traj['bias_t']['window']
+    for i, t in enumerate(order):
+        np.testing.assert_allclose(window['hessian'][window['tails'].index(t), 0], 1. / factor[t] ** 2, rtol=1e-6)
     decoded = {'t': torch.full((5, 1), 250.)}
     innov0 = utils._compute_aircraft_observation_diagnostics_at_time(None, decoded, traj, None, 0)['t'][0]
     np.testing.assert_allclose(innov0.numpy(), 253.15 - 250., atol=1e-4)  # float32
