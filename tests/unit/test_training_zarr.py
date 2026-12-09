@@ -65,6 +65,21 @@ def test_join_spec_single_dataset_layout_and_unsupported_options():
         join_spec({'dataloader': {'training': {'dataset': {'join': [{'dataset': '/a', 'frequency': '12h'}]}}}})
 
 
+def test_join_spec_ignores_empty_options_and_rejects_set_ones():
+    """Real checkpoints carry `drop: []` on the join (anemoi-training writes it);
+    an option that would change the data (join- or member-level) is rejected."""
+    def cfg(dataset):
+        return {'dataloader': {'training': {'datasets': {'data': {'dataset_config': {'dataset': dataset}}}}}}
+    members = [{'dataset': '/a/sfc.zarr', 'drop': []}, '/b/pl.zarr']
+    assert join_spec(cfg({'join': members, 'drop': [], 'start': None, 'end': None})) == \
+        [('/a/sfc.zarr', None), ('/b/pl.zarr', None)]
+    for bad in ({'drop': ['2t']}, {'rescale': {'sp': [0.01, 0]}}):
+        with pytest.raises(NotImplementedError):
+            join_spec(cfg({'join': ['/a/sfc.zarr'], **bad}))
+        with pytest.raises(NotImplementedError):
+            join_spec(cfg({'join': [{'dataset': '/a/sfc.zarr', **bad}]}))
+
+
 # --- reading fields -------------------------------------------------------------
 
 def test_fields_follow_select_dates_and_last_member_wins(join):

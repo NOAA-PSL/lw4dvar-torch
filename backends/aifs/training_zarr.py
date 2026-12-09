@@ -27,6 +27,13 @@ import os
 import numpy as np
 
 
+def _set_options(options: dict) -> set:
+    """The keys of an anemoi-datasets options dict that are actually set.
+    anemoi-training writes empty defaults such as `drop: []` into every
+    checkpoint; those change nothing and must not be rejected."""
+    return {k for k, v in options.items() if v not in (None, [], {})}
+
+
 def join_spec(config: dict, dataset_name: str = "data") -> list:
     """[(path, select or None), ...] for the training dataset of `dataset_name`
     in a checkpoint's metadata `config` (anemoi-training's config, as stored
@@ -40,7 +47,7 @@ def join_spec(config: dict, dataset_name: str = "data") -> list:
     else:
         dataset = training["dataset"]
     if isinstance(dataset, dict) and "join" in dataset:
-        unknown = set(dataset) - {"join", "start", "end"}
+        unknown = _set_options(dataset) - {"join", "start", "end"}
         if unknown:
             raise NotImplementedError(f"training dataset join options {sorted(unknown)} are not supported")
         members = dataset["join"]
@@ -51,7 +58,7 @@ def join_spec(config: dict, dataset_name: str = "data") -> list:
         if isinstance(member, str):
             spec.append((member, None))
         elif isinstance(member, dict) and isinstance(member.get("dataset"), str):
-            unknown = set(member) - {"dataset", "select", "start", "end"}
+            unknown = _set_options(member) - {"dataset", "select", "start", "end"}
             if unknown:
                 raise NotImplementedError(f"training dataset member options {sorted(unknown)} are not supported")
             select = member.get("select")
