@@ -1,16 +1,5 @@
-# CPU-only environment for `make check` (CI and local). Versions follow the
-# backend envs' *-requirements.txt; torch is the CPU build of the same release.
-# jax (CPU) is for the jax_bridge math gate (tests/math/test_jax_bridge.py).
+# CPU-only environment for `make check` (CI and local): the shared packages in
+# requirements-ci-base.txt plus zarr 2, as in the aifs3 env.
 #   python -m venv .venv-ci && .venv-ci/bin/pip install -r envs/requirements-ci.txt
---extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.7.1+cpu
-numpy==2.5.3
+-r requirements-ci-base.txt
 zarr==2.18.7   # backends/aifs/training_zarr.py (tests/unit/test_training_zarr.py); same version as the aifs3 env
-scipy==1.18.1
-xarray==2026.7.0
-netCDF4==1.7.4
-pyarrow==25.0.1
-jax==0.11.1
-PyYAML==6.0.3
-pytest
-ruff
