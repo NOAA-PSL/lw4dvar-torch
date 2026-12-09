@@ -421,6 +421,10 @@ def test_get_window_rejects_bad_dt_obs(tmp_path, dt_obs):
     ({'model_backend': 'ace2', 'aifs_ic_source': 'training_zarr'}, 'model_backend: aifs only'),
     ({'reset_ocean_vars': ['siconc']}, 'set reset_skt_ocean'),
     ({'model_backend': 'fcn3', 'reset_all_vars': ['sd']}, 'aifs and aurora only'),
+    ({'model_backend': 'ace2', 'hydrostatic_rebuild_z': True}, 'hydrostatic_rebuild_z'),
+    ({'model_backend': 'fcn3', 'reset_sp_from_z': True}, 'reset_sp_from_z'),
+    ({'hydrostatic_rebuild_z': True, 'hydrostatic_p_top': 0}, 'hydrostatic_p_top'),
+    ({'hydrostatic_p_top': '100'}, 'hydrostatic_p_top'),
 ])
 def test_aifs_ic_source_validation(tmp_path, extra, match):
     with pytest.raises(ValueError, match=match):

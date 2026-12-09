@@ -586,6 +586,19 @@ exp:
   # whose snow otherwise drifts. AIFS/Aurora layout. Default: none (off).
   #reset_all_vars: [sd]
 
+  # Hydrostatic reset of each analysis (AIFS only; default off), applied
+  # after the minimization, before the analysis is saved and seeds the next
+  # cycle. Used with the 37-level T1-TEND2Z checkpoint.
+  # hydrostatic_rebuild_z: rebuild z from T and q (hypsometric equation,
+  #   Tv = T(1 + 0.608 q)) from the lowest above-ground level up to
+  #   hydrostatic_p_top; levels above are shifted by the change there.
+  # reset_sp_from_z: replace sp with the surface pressure diagnosed from z
+  #   at the model orography (log p linear in geopotential), after the
+  #   rebuild when both are set.
+  #hydrostatic_rebuild_z: True
+  #reset_sp_from_z: True
+  #hydrostatic_p_top: 100.   # hPa (default 100)
+
   # atmo_chunk_size: FCN3 ONLY (default 2, meaningless for AIFS/Aurora). How
   # many of FCN3's 13 atmospheric pressure-level groups are pushed through
   # the encoder/decoder in one call at a time, instead of all 13 at once --

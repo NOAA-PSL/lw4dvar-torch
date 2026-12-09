@@ -234,6 +234,13 @@ for k in range(exp_config['n_init']):
         analysis_state, lsave = utils.compute_optimal(
             exp_config, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj,
         )
+        # optional hydrostatic reset of the analysis before it is saved and
+        # seeds the next cycle: z rebuilt from T and q, and/or sp diagnosed
+        # from z (exp.hydrostatic_rebuild_z / exp.reset_sp_from_z).
+        analysis_state = utils.hydrostatic_adjust(
+            model, analysis_state, rebuild_z=exp_config.get('hydrostatic_rebuild_z', False),
+            reset_sp=exp_config.get('reset_sp_from_z', False),
+            p_top=exp_config.get('hydrostatic_p_top', 100.0), logger=logger)
         # save initial and final trajectory in model and observation space.
         utils.save_trajectory_diagnostics(
             exp_config, model, input_encoded, analysis_state, verif_ic, psobs_traj,
