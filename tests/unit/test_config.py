@@ -454,3 +454,28 @@ def test_get_raobs_passes_t_bias_table_to_reader(monkeypatch, table):
     with pytest.raises(Stop):
         utils.get_raobs(exp, FakeModel(), utils.get_logger(), None, {'step_lo': [0]})
     assert seen['t_bias_table'] == table
+
+
+@pytest.mark.parametrize('extra, match', [
+    ({'aifs_ic_source': 'zarr'}, "'grib' or 'training_zarr'"),
+    ({'aifs_zarr_paths': {'a.zarr': '/b/a.zarr'}}, 'only read with'),
+    ({'model_backend': 'ace2', 'aifs_ic_source': 'training_zarr'}, 'model_backend: aifs only'),
+    ({'reset_ocean_vars': ['siconc']}, 'set reset_skt_ocean'),
+    ({'model_backend': 'fcn3', 'reset_all_vars': ['sd']}, 'aifs and aurora only'),
+])
+def test_aifs_ic_source_validation(tmp_path, extra, match):
+    with pytest.raises(ValueError, match=match):
+        utils.load_config(write_config(tmp_path, **extra))
+
+
+def test_aifs_ic_reader_prefers_the_models_own_reader():
+    """AIFS3ZarrModel carries its own reader (training zarrs); AIFS3Model names
+    a module (aifs3_ic); AIFSModel neither (aifs_ic)."""
+    class WithReader:
+        ic_reader = object()
+
+    class WithModule:
+        ic_module = 'json'   # any importable module stands in for aifs3_ic
+
+    assert utils._aifs_ic_reader(WithReader()) is WithReader.ic_reader
+    assert utils._aifs_ic_reader(WithModule()).__name__ == 'json'

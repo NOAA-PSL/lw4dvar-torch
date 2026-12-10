@@ -1,0 +1,25 @@
+description: |
+  Static anemoi-inference config for the 37-level O96 AIFS checkpoints
+  (1-hPa top, 37 pressure levels; e.g. T1), trained with the multi-dataset
+  anemoi API (anemoi-models 0.19) -- loaded by aifs3_model.AIFS3ZarrModel in
+  the `aifs3` conda env (slurm/run_aifs3.sh) with
+  `exp.aifs_ic_source: training_zarr`. The checkpoint path here is a
+  placeholder: config.yml's path_model/model_name override it.
+
+  `input`/`output`/`date`/`lead_time` are placeholders required for the
+  config to load and are never exercised: initial conditions, verification
+  and the loaded forcings come from the checkpoint's training zarrs
+  (training_zarr.py), and the driver calls the TensorHandler/model directly,
+  never runner.run().
+
+checkpoint: /scratch4/BMC/gsienkf/Sergey.Frolov/eagle/long-window/EAGLE/run/aifs-r2-t1/training/outputs/checkpoint/fa3cac00bd764adf83ec79e518456601/inference-last.ckpt
+
+date: 2015-01-01T00
+lead_time: 6
+input: empty
+output:
+  grib:
+    path: /dev/null
+
+use_grib_paramid: false
+allow_nans: true

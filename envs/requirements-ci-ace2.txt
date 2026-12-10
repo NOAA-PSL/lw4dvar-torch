@@ -1,8 +1,10 @@
 # CPU environment for the mini-ACE2 smoke test (`make check-ace2`, the CI
-# job `ace2-mini` in .github/workflows/check.yml): requirements-ci.txt plus
+# job `ace2-mini` in .github/workflows/check.yml): requirements-ci-base.txt plus
 # fme and torch-harmonics at the versions the ace2 env pins
-# (ace2-requirements.txt), with the CPU build of torch.
+# (ace2-requirements.txt), with the CPU build of torch. Not requirements-ci.txt:
+# fme needs zarr >= 3 and that file pins zarr 2 (the ace2 job does not run
+# the training_zarr tests).
 #   python -m venv .venv-ci && .venv-ci/bin/pip install -r envs/requirements-ci-ace2.txt
--r requirements-ci.txt
+-r requirements-ci-base.txt
 fme==2026.5.1
 torch-harmonics==0.8.0
