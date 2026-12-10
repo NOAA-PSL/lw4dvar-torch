@@ -18,7 +18,17 @@ AVX-512 machines, and the background Jo differed between them by ~1.6e-5
 relative, enough to fail the 1e-5 check and, after 50 epochs of AdamW, the
 late-epoch ones. So the run is pinned to AVX2, which every x86-64 runner has
 (`ISA_ENV`); with it an AVX-512 machine reproduces an AVX2-only runner's
-numbers exactly. The tight checks -- background and QC exactly or to 1e-5, the first epochs to
+numbers exactly.
+
+The CPU vendor matters too, and no setting removes it: Intel and AMD runners
+start from the same background Jo but drift apart in the minimization (final
+cost ~1%), with MKL's vendor-neutral mode (MKL_CBWR=COMPATIBLE), oneDNN capped
+at SSE4.1, ATen on its generic path, or all three (probed on GitHub's runners,
+2026-12). Each vendor is bit-reproducible across its own CPU models, so there
+is one golden file per vendor (`golden_path`): mini_ace2.json for AMD,
+mini_ace2_intel.json for Intel. `make_fixtures.py golden --ace2` writes the
+current machine's; the Intel one is made on GitHub's runners by the
+`golden-intel` workflow (tests/README.md). The tight checks -- background and QC exactly or to 1e-5, the first epochs to
 1e-4 -- catch a changed setting, input or operator; the loose ones catch a
 minimization that goes somewhere else. The toy model's golden runs
 (tests/golden/) are the precise check on the minimization itself.
@@ -38,7 +48,8 @@ import yaml
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DATA = os.path.join(REPO_ROOT, 'tests', 'data', 'mini_ace2')
-GOLDEN = os.path.join(REPO_ROOT, 'tests', 'data', 'golden', 'mini_ace2.json')
+# one golden summary per CPU vendor (see the docstring)
+GOLDEN_FILES = {'AuthenticAMD': 'mini_ace2.json', 'GenuineIntel': 'mini_ace2_intel.json'}
 EPOCHS = 50
 # epochs (1-based) whose cost is checked tightly, before fp32 drift grows
 TIGHT_EPOCHS = 5
@@ -69,6 +80,26 @@ ISA_ENV = {'ATEN_CPU_CAPABILITY': 'avx2', 'MKL_CBWR': 'AVX2', 'ONEDNN_MAX_CPU_IS
 # fields of the analysis forecast summarized at each output time
 FORECAST_FIELDS = ['h500', 'TMP850', 'PRESsfc']
 
+
+
+def cpu_vendor():
+    """The CPU vendor id from /proc/cpuinfo ('GenuineIntel', 'AuthenticAMD'), or None."""
+    try:
+        with open('/proc/cpuinfo') as f:
+            for line in f:
+                if line.startswith('vendor_id'):
+                    return line.split(':', 1)[1].strip()
+    except OSError:
+        pass
+    return None
+
+
+def golden_path(vendor=None):
+    """This machine's golden summary file (one per CPU vendor; see the docstring)."""
+    vendor = vendor or cpu_vendor()
+    if vendor not in GOLDEN_FILES:
+        raise RuntimeError(f'no mini-ACE2 golden file for CPU vendor {vendor!r} (have {sorted(GOLDEN_FILES)})')
+    return os.path.join(REPO_ROOT, 'tests', 'data', 'golden', GOLDEN_FILES[vendor])
 
 def _sha256(path):
     h = hashlib.sha256()

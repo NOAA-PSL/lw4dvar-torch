@@ -11,7 +11,8 @@ manifest.json: found at $LW4DVAR_MINI_ACE2_CKPT, else in the cache directory
 Needs fme (envs/requirements-ci-ace2.txt); run with `make check-ace2`. It checks
 that the code runs end to end, that the minimization works (a large, steady
 cost drop), and that the outputs match the golden summary
-tests/data/golden/mini_ace2.json (layer 4, issue #20); not analysis quality:
+tests/data/golden/mini_ace2.json, or mini_ace2_intel.json on an Intel CPU
+(mini_ace2.golden_path; layer 4, issue #20); not analysis quality:
 this model is far too small for that (its z500 analysis gets slightly worse).
 """
 
@@ -75,7 +76,12 @@ def test_ace2_mini_window(tmp_path, checkpoint):
         for base in ('t', 'u', 'v'):
             assert int(ds[base + '_used'].sum()) > 0, f'no {base} raobs observations used'
 
-    with open(mini_ace2.GOLDEN) as f:
+    summary = mini_ace2.summarize(exp, windows, out)
+    if os.environ.get('LW4DVAR_SUMMARY_OUT'):        # CI keeps it as an artifact
+        with open(os.environ['LW4DVAR_SUMMARY_OUT'], 'w') as f:
+            json.dump(summary, f, indent=1)
+    golden_file = mini_ace2.golden_path()
+    with open(golden_file) as f:
         golden = json.load(f)
-    mismatches = compare(golden, mini_ace2.summarize(exp, windows, out), mini_ace2.tolerance)
-    assert not mismatches, report(mismatches)
+    mismatches = compare(golden, summary, mini_ace2.tolerance)
+    assert not mismatches, f'{os.path.basename(golden_file)}: ' + report(mismatches)

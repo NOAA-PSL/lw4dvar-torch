@@ -63,3 +63,13 @@ jobs:
           echo "ISA: $(grep -o -w -E 'avx2|avx512f' /proc/cpuinfo | sort -u | tr '\n' ' ')"
           python -c "import torch; print('torch', torch.__version__, 'default ATen capability', torch.backends.cpu.get_cpu_capability())"
       - run: make check-ace2
+        env:
+          LW4DVAR_SUMMARY_OUT: ${{ github.workspace }}/mini_ace2_summary.json
+      # this run's summary, to compare with the golden or to make a new one
+      # (one golden per CPU vendor: tests/README.md)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mini-ace2-summary
+          path: mini_ace2_summary.json
+          if-no-files-found: ignore
