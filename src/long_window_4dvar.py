@@ -226,8 +226,12 @@ for k in range(exp_config['n_init']):
         if is_new_analysis_time and exp_config.get('reset_skt_ocean', False):
             logger.info('resetting skt over ocean from ERA5 (reset_skt_ocean)...')
             input_encoded = utils.reset_skt_over_ocean(
-                model, input_encoded, verif_ic, lsm_threshold=exp_config.get('skt_ocean_lsm_threshold', 0.5)
+                model, input_encoded, verif_ic, lsm_threshold=exp_config.get('skt_ocean_lsm_threshold', 0.5),
+                extra_vars=exp_config.get('reset_ocean_vars', ()),
             )
+        if is_new_analysis_time and exp_config.get('reset_all_vars'):
+            logger.info(f"resetting {exp_config['reset_all_vars']} everywhere from ERA5 (reset_all_vars)...")
+            input_encoded = utils.reset_vars_from_era5(model, input_encoded, verif_ic, exp_config['reset_all_vars'])
         # get real ps observations
         logger.info('reading observations...')
         psobs_traj = utils.get_psobs(exp_config, model, logger, grid_interp)
@@ -240,6 +244,13 @@ for k in range(exp_config['n_init']):
         analysis_state, lsave = utils.compute_optimal(
             exp_config, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj,
         )
+        # optional hydrostatic reset of the analysis before it is saved and
+        # seeds the next cycle: z rebuilt from T and q, and/or sp diagnosed
+        # from z (exp.hydrostatic_rebuild_z / exp.reset_sp_from_z).
+        analysis_state = utils.hydrostatic_adjust(
+            model, analysis_state, rebuild_z=exp_config.get('hydrostatic_rebuild_z', False),
+            reset_sp=exp_config.get('reset_sp_from_z', False),
+            p_top=exp_config.get('hydrostatic_p_top', 100.0), logger=logger)
         # save initial and final trajectory in model and observation space.
         utils.save_trajectory_diagnostics(
             exp_config, model, input_encoded, analysis_state, verif_ic, psobs_traj,

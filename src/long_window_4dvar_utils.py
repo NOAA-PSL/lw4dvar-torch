@@ -503,6 +503,21 @@ def load_config(config_path='config.yml'):
             f"exp.model_backend must be 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', or 'graphcast', got {backend!r} -- "
             "this key is required (see configs/config.yml.template)"
         )
+    ic_source = exp.get('aifs_ic_source', 'grib')
+    if ic_source not in ('grib', 'training_zarr'):
+        raise ValueError(f"exp.aifs_ic_source must be 'grib' or 'training_zarr', got {ic_source!r}")
+    if backend != 'aifs' and ('aifs_ic_source' in exp or 'aifs_zarr_paths' in exp):
+        raise ValueError("exp.aifs_ic_source / exp.aifs_zarr_paths apply to model_backend: aifs only")
+    if (exp.get('reset_all_vars') or exp.get('reset_ocean_vars')) and backend not in ('aifs', 'aurora'):
+        raise ValueError("exp.reset_all_vars / exp.reset_ocean_vars are supported for model_backend aifs and aurora only")
+    if exp.get('reset_ocean_vars') and not exp.get('reset_skt_ocean', False):
+        raise ValueError("exp.reset_ocean_vars extends reset_skt_ocean: set reset_skt_ocean: True as well")
+    if (exp.get('hydrostatic_rebuild_z') or exp.get('reset_sp_from_z')) and backend != 'aifs':
+        raise ValueError("exp.hydrostatic_rebuild_z / exp.reset_sp_from_z are supported for model_backend: aifs only")
+    if not isinstance(exp.get('hydrostatic_p_top', 100.0), (int, float)) or exp.get('hydrostatic_p_top', 100.0) <= 0:
+        raise ValueError(f"exp.hydrostatic_p_top must be a positive pressure in hPa, got {exp.get('hydrostatic_p_top')!r}")
+    if 'aifs_zarr_paths' in exp and ic_source != 'training_zarr':
+        raise ValueError("exp.aifs_zarr_paths is only read with exp.aifs_ic_source: training_zarr")
     # reset_skt_ocean: AIFS and Aurora both have 'skt'/'lsm' packed-state
     # columns (Aurora's 'lsm' added specifically to support this -- see
     # aurora_model.py), so reset_skt_over_ocean works unmodified for either.
@@ -882,6 +897,18 @@ def _dry_mass_fixer_hpa(exp):
     return pdry
 
 
+def _aifs_ic_reader(model):
+    """The AIFS IC/verification reader: the model's own `ic_reader`
+    (AIFS3ZarrModel: the training zarrs), else the module it names in
+    `ic_module` (aifs3_ic for AIFS3Model), else aifs_ic. All three provide
+    build_input_state(runner, date, cache_dir, lagged) and
+    read_single_date_fields(runner, date, cache_dir)."""
+    reader = getattr(model, 'ic_reader', None)
+    if reader is not None:
+        return reader
+    return importlib.import_module(getattr(model, 'ic_module', 'aifs_ic'))
+
+
 def get_model(exp):
     backend = exp['model_backend']
     if backend == 'aifs':
@@ -891,9 +918,17 @@ def get_model(exp):
         # envs keep AIFSModel. Chosen by the installed API, since each
         # checkpoint only loads in its own env anyway.
         import importlib.util
+        kwargs = {}
         if importlib.util.find_spec('anemoi.inference.tensors') is not None:
             import aifs3_model as aifs_model
             model_class = aifs_model.AIFS3Model
+            if exp.get('aifs_ic_source', 'grib') == 'training_zarr':
+                # ICs, verification and loaded forcings from the checkpoint's
+                # own training zarrs (backends/aifs/training_zarr.py)
+                model_class = aifs_model.AIFS3ZarrModel
+                kwargs['zarr_paths'] = exp.get('aifs_zarr_paths')
+        elif exp.get('aifs_ic_source', 'grib') != 'grib':
+            raise ValueError("exp.aifs_ic_source: training_zarr needs the aifs3 env (anemoi-inference >= 0.12)")
         else:
             import aifs_model
             model_class = aifs_model.AIFSModel
@@ -904,6 +939,7 @@ def get_model(exp):
             autocast_dtype=_autocast_torch_dtype(exp, 'aifs'),
             compile_wrapper=exp.get('compile_wrapper', False),
             attention=exp.get('aifs_attention'),
+            **kwargs,
         )
         model.set_dry_mass_fixer(_dry_mass_fixer_hpa(exp))
         return model
@@ -1078,7 +1114,7 @@ def get_input(exp, model, logger):
         back_dt = _to_utc_datetime(back_date, backend)
         if backend == 'aifs':
             _ensure_backend_on_path('aifs')
-            aifs_ic = importlib.import_module(getattr(model, 'ic_module', 'aifs_ic'))  # aifs3_ic for AIFS3Model
+            aifs_ic = _aifs_ic_reader(model)
             input_state = aifs_ic.build_input_state(model.runner, back_dt, cache_dir, lagged=True)
         elif backend == 'fcn3':
             _ensure_backend_on_path('fcn3')
@@ -1143,7 +1179,7 @@ def get_verif(exp, model, logger, date_override=None):
     verif_ic = {}
     if backend == 'aifs':
         _ensure_backend_on_path('aifs')
-        aifs_ic = importlib.import_module(getattr(model, 'ic_module', 'aifs_ic'))  # aifs3_ic for AIFS3Model
+        aifs_ic = _aifs_ic_reader(model)
         raw_fields = aifs_ic.read_single_date_fields(model.runner, date_dt, cache_dir)
         # Single-date snapshot: pack directly rather than through
         # model.prepare_initial_state() (which expects a full
@@ -1253,7 +1289,7 @@ def get_verif(exp, model, logger, date_override=None):
     return verif_ic
 
 
-def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5):
+def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5, extra_vars=()):
     """AIFS and Aurora only -- never called for FCN3 (load_config rejects
     `reset_skt_ocean: True` under `model_backend: 'fcn3'` up front, since
     FCN3 has no `skt`/`lsm` decode_state field at all).
@@ -1271,9 +1307,15 @@ def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5):
     open ocean (land-sea-mask-blended upstream of this whole pipeline, not by
     any code here), so resetting `skt` at ocean points from ERA5 is the
     closest available proxy for "reset SST from ERA5 every analysis time" --
-    see the long-window-4dvar-aifsv2 repo's CLAUDE.md. No separate sea-ice handling: there's no sea-ice variable
-    in this checkpoint at all (`lsm` is a static land-sea mask, constant in
-    time, with no time-varying ice-extent field to reset).
+    see the long-window-4dvar-aifsv2 repo's CLAUDE.md. The AIFS-single
+    checkpoints have no sea-ice variable (`lsm` is a static land-sea mask,
+    constant in time, with no time-varying ice-extent field to reset).
+
+    `extra_vars` (`exp.reset_ocean_vars`): further fields reset the same way,
+    at the same ocean points, from `verif_ic` -- for checkpoints that carry
+    them as prognostics, e.g. `[siconc]` for the 37-level T1 model, whose
+    sea ice would otherwise drift from cycle to cycle. A listed field the
+    model or `verif_ic` lacks is an error.
 
     `lsm` is itself part of the packed state (constant across both time
     levels and across the whole rollout), so no extra fetch is needed for
@@ -1293,6 +1335,97 @@ def reset_skt_over_ocean(model, model_state, verif_ic, lsm_threshold=0.5):
     skt_era5 = verif_ic["skt"].to(device=state.device, dtype=state.dtype)
     skt_col = state[0, :, :, skt_idx]  # (multi_step, n_points)
     state[0, :, :, skt_idx] = torch.where(ocean_mask, skt_era5, skt_col)
+    for var in extra_vars:
+        cols = model.resolve_columns(var)
+        if len(cols) != 1 or var not in verif_ic:
+            raise ValueError(f"reset_ocean_vars: {var!r} must be a single-level model field present in the ERA5 verification")
+        values = verif_ic[var].to(device=state.device, dtype=state.dtype)
+        state[0, :, :, cols[0]] = torch.where(ocean_mask, values, state[0, :, :, cols[0]])
+    return model.wrap_state(state, model_state.date)
+
+
+def reset_vars_from_era5(model, model_state, verif_ic, variables):
+    """Overwrite the listed single-level fields (`exp.reset_all_vars`, e.g.
+    `[sd]`, snow depth) with ERA5 from `verif_ic` at every grid point and
+    both lagged time levels -- for slow land fields a checkpoint carries as
+    prognostics, which otherwise drift from cycle to cycle. Off by default.
+    A listed field the model or `verif_ic` lacks is an error."""
+    state = model_state.state.clone()
+    for var in variables:
+        cols = model.resolve_columns(var)
+        if len(cols) != 1 or var not in verif_ic:
+            raise ValueError(f"reset_all_vars: {var!r} must be a single-level model field present in the ERA5 verification")
+        state[0, :, :, cols[0]] = verif_ic[var].to(device=state.device, dtype=state.dtype)
+    return model.wrap_state(state, model_state.date)
+
+
+def hydrostatic_adjust(model, model_state, rebuild_z=False, reset_sp=False, p_top=100.0, logger=None):
+    """Hydrostatic reset of an analysis before it seeds the next cycle
+    (`exp.hydrostatic_rebuild_z` / `exp.reset_sp_from_z`; AIFS, channels_last
+    layout). Only the NEWEST time level of the packed state is changed; the
+    older ones were adjusted when they were newest.
+
+    rebuild_z: geopotential from the lowest above-ground level up to `p_top`
+      (hPa) is rebuilt from T and q with the hypsometric equation (trapezoidal
+      in ln p, Tv = T (1 + 0.608 q), q = 0 on levels without q). Levels above
+      `p_top` are shifted by the change at `p_top` (their thicknesses kept);
+      the anchor level and levels below ground are unchanged. In cycled
+      T1-TEND2Z analyses the T-derived layer thicknesses are about twice as
+      accurate as the analyses' own z differences, which carry level-to-level
+      noise.
+    reset_sp: surface pressure is replaced by the ps diagnosed from the
+      (rebuilt) z at the model orography (`get_surface_pressure`, log p
+      linear in geopotential). In cycled T1-TEND2Z-B2 analyses that ps is
+      0.94 hPa rms from ERA5, against 3.48 hPa for the model's own sp.
+    """
+    if not (rebuild_z or reset_sp):
+        return model_state
+    if getattr(model, 'state_layout', None) != 'channels_last':
+        raise NotImplementedError('hydrostatic_adjust supports the AIFS (channels_last) state layout only')
+    state = model_state.state.clone()
+    x = state[0, -1].to(torch.float64)  # (n_points, n_vars)
+    zc, tc = model.resolve_columns('z'), model.resolve_columns('t')
+    pz, pt = model.pressure_levels('z'), model.pressure_levels('t')
+    if not np.array_equal(pz, pt):
+        raise ValueError('hydrostatic_adjust needs t and z on the same pressure levels')
+    qlev = {float(p): c for p, c in zip(model.pressure_levels('q'), model.resolve_columns('q'))}
+    p = torch.as_tensor(pz.astype(np.float64), device=x.device)  # descending (surface first)
+    phi, t = x[:, zc].T, x[:, tc].T  # (L, N)
+    q = torch.stack([x[:, qlev[float(pp)]] if float(pp) in qlev else torch.zeros_like(x[:, 0]) for pp in pz])
+    spc = model.resolve_columns('sp')[0]
+    sp = x[:, spc] / 100.0  # hPa
+    if rebuild_z:
+        rd = 287.05
+        tv = t * (1 + 0.608 * q)
+        dlnp = torch.log(p[:-1] / p[1:])[:, None]
+        th = rd * 0.5 * (tv[1:] + tv[:-1]) * dlnp  # (L-1, N) geopotential thickness of each layer
+        above = p[:, None] <= sp[None, :]  # level above ground
+        k0 = torch.argmax(above.to(torch.int8), dim=0)  # lowest above-ground level (the anchor)
+        ktop = int(torch.nonzero(p >= p_top)[-1])
+        n = torch.arange(phi.shape[1], device=x.device)
+        nlev = phi.shape[0]
+        lay = torch.arange(nlev - 1, device=x.device)[:, None]
+        use = (lay >= k0[None, :]) & (lay < ktop)  # layers from the anchor up to p_top
+        cum = torch.cat([torch.zeros_like(phi[:1]), torch.cumsum(torch.where(use, th, 0.), 0)])
+        cum = cum - cum[k0, n][None, :]
+        lev = torch.arange(nlev, device=x.device)[:, None]
+        new = torch.where((lev > k0[None, :]) & (lev <= ktop), phi[k0, n][None, :] + cum, phi)
+        shift = new[ktop] - phi[ktop]
+        new = torch.where(lev > ktop, phi + shift[None, :], new)
+        if logger is not None:
+            d = (new - phi) / GRAV
+            shown = [v for v in (850, 500, 250, 100) if v in list(pz)]
+            logger.info('hydrostatic_adjust: z rebuild change rms (m) ' + ' '.join(
+                f'z{v} {float(d[list(pz).index(v)].pow(2).mean().sqrt()):.2f}' for v in shown))
+        phi = new
+        x[:, zc] = phi.T
+    if reset_sp:
+        oro = x[:, model.resolve_columns('geopotential_at_surface')[0]]
+        ps = get_surface_pressure(p.to(phi.dtype), phi, oro)  # hPa
+        if logger is not None:
+            logger.info('hydrostatic_adjust: sp reset change rms %.3f hPa', float((ps - sp).pow(2).mean().sqrt()))
+        x[:, spc] = ps * 100.0
+    state[0, -1] = x.to(state.dtype)
     return model.wrap_state(state, model_state.date)
 
 

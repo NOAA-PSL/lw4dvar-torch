@@ -1888,6 +1888,53 @@ finite gradients for every family, and the full `tests/ace2/test_ace2_mini.py`
 `docs/integrate_multiple_parquetobs.md`'s "Adding radiosonde (raobs)
 observations" section for how raobs itself was added.
 
+## 37-level T1-TEND2Z and the hydrostatic analysis reset (2026-12)
+
+T1-TEND2Z is a 37-level O96 AIFS checkpoint (1-hPa top) trained from S. Frolov's
+T1 recipe with z as a prognostic input on every level. Its only output-only
+variables are `cp`, `tp` and `q_1` ... `q_50`. It runs on `AIFS3ZarrModel`
+(`aifs_ic_source: training_zarr`) with no backend changes, in the
+`aifs3-r2t1` venv: `AIFS3_PYTHON=.../aifs3-r2t1/bin/python sbatch
+slurm/run_aifs3.sh CONFIG`. The checkpoint pickles classes from Frolov's
+anemoi-core fork.
+
+**The hydrostatic reset** (`hydrostatic_rebuild_z`, `reset_sp_from_z`,
+`hydrostatic_p_top`; `long_window_4dvar_utils.hydrostatic_adjust`) is
+applied to each analysis after the minimization, before the analysis is
+saved and seeds the next cycle. It changes only the newest time level:
+- z is rebuilt from T and q from the lowest above-ground level up to
+  `hydrostatic_p_top`, using the hypsometric equation, trapezoidal in ln p
+  with Tv = T(1 + 0.608 q), and q = 0 on levels without q. Levels above
+  `hydrostatic_p_top` are shifted by the change there.
+- sp is then diagnosed from z at the model orography
+  (`get_surface_pressure`).
+
+**Why:** in cycled T1-TEND2Z analyses, z carries level-to-level noise. The
+T-derived layer thicknesses are about twice as accurate as the analyses' own
+z differences. The model's sp drifts from its z: in TEND2Z-B2 cycling, ps
+diagnosed from z is 0.94 hPa rms from ERA5, against 3.48 hPa for the model's
+own sp.
+
+**Jan-Jun 2015 ps-only cycling** (5-day window, 6-h cycling, 50 iterations,
+`obs_density_box_deg` 10, `jc_ps_weight` 25), T1-TEND2Z with and without the
+reset:
+- Global z500 RMSE: 13.31 m without the reset, 12.78 m with it. ACE2
+  16-layer gets 12.80 m.
+- The reset removes most of TEND2Z's tropical z500 drift (-10 m bias by May)
+  but overshoots (+4.9 m in June).
+- The reset warms T250 and T50: T250 RMSE is 1.54 K with the reset and
+  1.44 K without.
+- Both runs keep their extratropical eddy amplitude, at 0.95-1.00 of ERA5.
+
+**Validation** (`configs/config_test_aifs_t1tend2z.yml`, the run's first two
+cycles; H100 against the original MI300x run):
+- Costs agree to within 1.3%: 284,813 -> 124,415 against 283,066 -> 125,189
+  in cycle 1.
+- The z rebuild and sp reset changes agree to about 0.01 m and 0.001 hPa.
+- z500 RMSE after the analysis is 10.96 / 11.47 m, against 11.00 / 11.49 m.
+- The differences are the bf16 arithmetic of the two GPUs over the 5-day
+  rollout.
+
 ## Known gaps / next steps
 
 - **`compile_wrapper: True` crashes on the second cycle of a multi-cycle
