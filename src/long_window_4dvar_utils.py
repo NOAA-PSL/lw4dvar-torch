@@ -2571,16 +2571,26 @@ def _wc_state(hours, steps, corrections, latent_scale, keep_mask, date):
             'corrections': corrections}
 
 
+def _advance_to_window_end(exp, model, input_encoded, analysis_state):
+    """`analysis_state` advanced to the window end with the corrections of `exp['wc_state']`."""
+    timestep = model.timestep.total_seconds()
+    step_start = int(round((analysis_state.date - input_encoded.date).total_seconds() / timestep))
+    n_steps = exp['n_verif'] * exp['dt_verif'] * 3600 // int(timestep)
+    return advance_with_corrections(model, analysis_state, step_start, n_steps - step_start, exp['wc_state'])
+
+
 def save_window_end_state(exp, model, input_encoded, analysis_state, logger):
     """Weak constraint: the analysis at the window end -- the analysis state
     advanced through the window WITH the corrections -- as
     `<date>_wcend_inputs_<window>h..it.pkl`. Forecasts from the window end
     must start from it: advancing `optimal_inputs` (valid at +dt_verif)
-    without the corrections would drop them."""
-    timestep = model.timestep.total_seconds()
-    step_start = int(round((analysis_state.date - input_encoded.date).total_seconds() / timestep))
-    n_steps = exp['n_verif'] * exp['dt_verif'] * 3600 // int(timestep)
-    end_state = advance_with_corrections(model, analysis_state, step_start, n_steps - step_start, exp['wc_state'])
+    without the corrections would drop them. `compute_optimal` rolls the analysis on to
+    the window end right after the analysis rollout (`exp['wc_end_state']`), so the end
+    state shares that rollout's stochastic-noise stream (FCN3); replaying here, after
+    the diagnostics have advanced the noise, would not."""
+    end_state = exp.pop('wc_end_state', None)
+    if end_state is None:
+        end_state = _advance_to_window_end(exp, model, input_encoded, analysis_state)
     ofile = (exp['path_output'] + exp['date'] + '_wcend_inputs_' + exp['window_name'] + 'h' + exp['suffix']
              + '_' + str(exp['max_epoch']) + 'it.pkl')
     with open(ofile, 'wb') as f:
@@ -3365,6 +3375,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             if steps_per_verif > 1:   # with any model-error corrections on those steps
                 analysis_state = advance_with_corrections(model, analysis_state, 1, steps_per_verif - 1,
                                                     exp['wc_state'])
+        if exp['wc_state'] is not None:
+            exp['wc_end_state'] = _advance_to_window_end(exp, model, input_encoded, analysis_state)
 
     return analysis_state, lsave
 
