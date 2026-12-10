@@ -117,10 +117,25 @@ def test_missing_file_returns_none(tmp_path):
     ({'weak_constraint': {'every_hours': 24, 'warm_handoff': True}}, r"weak_constraint.warm_handoff is gone"),
     ({'weak_constraint': {'every_hours': 24, 'bogus': 1}}, r"weak_constraint has unknown keys \['bogus'\]"),
     ({'weak_constraint': {'learn_rate_factor': 0.5}}, r"weak_constraint must be a mapping with every_hours"),
+    ({'model_backend': 'fcn3', 'weak_constraint': {'every_hours': 12}, 'control_variables': ['z']},
+     r"weak_constraint with control_variables is not supported for model_backend 'fcn3'"),
+    ({'model_backend': 'fcn3', 'weak_constraint': {'every_hours': 12}, 'control_variables': []},
+     r"weak_constraint with control_variables is not supported for model_backend 'fcn3'"),
 ])
 def test_invalid_configs_rejected(tmp_path, exp, match):
     with pytest.raises(ValueError, match=match):
         utils.load_config(write_config(tmp_path, **exp))
+
+
+@pytest.mark.parametrize('exp', [
+    {'model_backend': 'fcn3', 'weak_constraint': {'every_hours': 12}},
+    {'model_backend': 'fcn3', 'weak_constraint': {'every_hours': 12}, 'control_variables': None},
+    {'model_backend': 'fcn3', 'control_variables': ['z']},
+    {'model_backend': 'aifs', 'weak_constraint': {'every_hours': 12}, 'control_variables': ['z']},
+])
+def test_weak_constraint_control_variables_supported_combinations(tmp_path, exp):
+    loaded, _ = utils.load_config(write_config(tmp_path, **exp))
+    assert loaded['model_backend'] == exp['model_backend']
 
 
 def test_observations_psobs_resolved_to_flat_keys(tmp_path):

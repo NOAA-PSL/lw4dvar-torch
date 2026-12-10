@@ -56,7 +56,8 @@ window-start increment `δx0`; the orange arrows are the corrections `η1`,
 Allowed settings: `every_hours` must be a multiple of the model step and at
 least two steps, so that no correction lands on the first step with `δx0`.
 Backends with `increment_at_start` (the latent is the state) are not
-supported.
+supported. FCN3 cannot combine weak constraint with `control_variables`:
+the corrected and uncorrected steps would use different stochastic noise.
 
 ## Cycling: hand-off and carry
 

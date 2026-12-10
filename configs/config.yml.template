@@ -483,7 +483,9 @@ exp:
   # learn_rate_factor (default 1) scales learn_rate for the corrections;
   # weight_decay (default: weight_decay) is their AdamW weight decay, their
   # only penalty. Saves <date>_wc_correction_*.pt and the window-end analysis
-  # <date>_wcend_inputs_*.pkl. Not for increment_at_start backends. Off unless set.
+  # <date>_wcend_inputs_*.pkl. Not for increment_at_start backends, or with
+  # control_variables on FCN3 (different noise in corrected/uncorrected steps).
+  # Off unless set.
   #weak_constraint:
   #  every_hours: 24
   #  learn_rate_factor: 0.75

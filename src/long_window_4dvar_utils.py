@@ -615,6 +615,9 @@ def load_config(config_path='config.yml'):
             raise ValueError(f"weak_constraint.learn_rate_factor must be > 0, got {wc['learn_rate_factor']!r}")
         if float(wc.get('weight_decay', 0.0)) < 0:
             raise ValueError(f"weak_constraint.weight_decay must be >= 0, got {wc['weight_decay']!r}")
+        if backend == 'fcn3' and exp.get('control_variables') is not None:
+            raise ValueError("weak_constraint with control_variables is not supported for model_backend 'fcn3': "
+                             "the corrected and uncorrected steps would use different stochastic noise")
     if float(exp.get('obs_density_box_deg', 0.0)) < 0:
         raise ValueError(f"obs_density_box_deg must be >= 0 (degrees; 0 = off), got {exp['obs_density_box_deg']!r}")
     if _dry_mass_fixer_hpa(exp) is not None and backend != 'aifs':
