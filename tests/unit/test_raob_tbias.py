@@ -158,6 +158,44 @@ def test_reader_band_fallback_and_out_of_table_levels(tmp_path):
     np.testing.assert_allclose(base['values_t'][0][:, 0] - corrected['values_t'][0][:, 0], [-0.1, 0.], atol=1e-5)
 
 
+
+def test_reader_corrects_before_physical_qc_and_duplicate_choice(tmp_path):
+    """Two rows of one sounding at 850 hPa. The better-quality row is 54.5 C
+    (327.65 K, above the 327 K bound); the DAY station's +3.01 K correction
+    brings it inside. Corrected first, it is eligible and wins on quality;
+    corrected after the bound check or the duplicate choice, the
+    quality-2 row would win instead."""
+    t0 = datetime(2015, 3, 20, 12)                                # day at (0, 0)
+    root = _archive(tmp_path, t0, [report(1, lat=0., lon=0., time=t0, station_id='DAY')], [
+        level(1, pressure=850., temperature=54.5, temperature_quality=1., level_index=0),
+        level(1, pressure=850., temperature=20., temperature_quality=2., level_index=1),
+    ])
+    table = write_table(tmp_path, station={'DAY': station_row(1., 2., 3.)})
+    levels_hpa = {'t': [850.]}
+    base = load(root, [t0], levels_hpa, ['t'])
+    corrected = load(root, [t0], levels_hpa, ['t'], t_bias_table=table)
+    np.testing.assert_allclose(base['values_t'][0][0, 0], 293.15, atol=1e-4)            # hot row out of bounds
+    np.testing.assert_allclose(corrected['values_t'][0][0, 0], 327.65 - 3.01, atol=1e-4)  # hot row, corrected, wins
+
+
+def test_reader_looks_up_launch_not_drift(tmp_path):
+    """Launch at (10, -84) at 12 UTC: NH band, twilight (sun ~4 deg). The
+    level's drift position (-30, 180) is in the SH band at night, and its
+    drift time (+2.5 h) puts the launch site in daylight (~41 deg), so each
+    wrong input gives a different band value: launch 0.2 (NH twilight);
+    drift latitude -0.2; drift longitude 0.1 (night); drift time 0.3 (day)."""
+    t0 = datetime(2015, 3, 20, 12)
+    assert solar_class(solar_elevation(10., -84., np.datetime64(t0))) == 1
+    root = _archive(tmp_path, t0, [report(1, lat=10., lon=-84., time=t0, station_id='NEW')], [
+        level(1, pressure=850., temperature=10., drift_time_hours=2.5, drift_latitude=-30., drift_longitude=180.),
+    ])
+    table = write_table(tmp_path)
+    kw = dict(use_drift_time=True, use_drift_position=True)
+    base = load(root, [t0], {'t': [850.]}, ['t'], **kw)
+    corrected = load(root, [t0], {'t': [850.]}, ['t'], t_bias_table=table, **kw)
+    assert corrected['mask_t'][0].all()
+    np.testing.assert_allclose(base['values_t'][0][0, 0] - corrected['values_t'][0][0, 0], 0.2, atol=1e-4)
+
 # --- the table fit (tools/raob_tbias/fit_raob_tbias.py) ---------------------------
 
 def _fit_tool():
