@@ -104,10 +104,11 @@ def _problem(name):
     return p
 
 
-def _diagnostics(p, state, increment):
+def _diagnostics(p, state, increment, wc=None):
     """Per-slot obs diagnostics of the trajectory from `state` with
-    `increment` injected at the first step: obs used, mean and rms
-    innovation over the used obs."""
+    `increment` injected at the first step and, under weak constraint, the
+    model-error corrections of `wc` (a `utils._wc_state`) on their steps: obs
+    used, mean and rms innovation over the used obs."""
     m, traj = p.model, p.psobs_traj
     out = {'used': [], 'innov_mean': [], 'innov_rms': []}
     with torch.no_grad():
@@ -117,8 +118,8 @@ def _diagnostics(p, state, increment):
             s1 = m.wrap_state(utils._apply_control_mask(s1.state, p.keep_mask, p.ref_state1.state,
                                                         m.state_layout), s1.date)
         states = [state, s1]
-        for _ in range(traj['n_steps'] - 1):
-            states.append(m.advance(states[-1], steps=1, use_checkpoint=False))
+        for s in range(2, traj['n_steps'] + 1):
+            states.append(utils._wc_step(m, states[-1], s, wc))
         decoded = [m.decode_state(s) for s in states]
         for j in range(len(traj['step_lo'])):
             s, a = int(traj['step_lo'][j]), float(traj['alpha'][j])
@@ -182,12 +183,13 @@ def run(name):
         # above and the O-A replay of the increment would not see that)
         'analysis_sample': a[:, ::7].tolist(),
         'background_obs': _diagnostics(p, p.state, None),
-        'analysis_obs': _diagnostics(p, p.state, inc),
+        'analysis_obs': _diagnostics(p, p.state, inc, None if wc is None else utils._wc_state(
+            wc['hours'], wc['steps'], wc['corrections'], wc['latent_scale'], p.keep_mask, exp['date'])),
         'n_obs_per_slot': N_OBS,
     }
     if wc is not None:
-        # the corrections act after the analysis time (+6 h), so the fields
-        # above see them only through the loss
+        # the corrections act after the analysis time (+6 h): the analysis
+        # fields above see them only through the loss, analysis_obs directly
         c = wc['corrections'].flatten()
         out['corrections'] = {'hours': wc['hours'], 'steps': wc['steps'], 'norm': float(c.norm()),
                               'sum': float(c.sum()), 'sample': c[::37].tolist()}

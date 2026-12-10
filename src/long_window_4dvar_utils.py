@@ -2310,6 +2310,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     for name, value in decoded_prev.items():
         model_outputs.setdefault(name, []).append(value.detach().cpu().numpy())
 
+    if wc_state:
+        _prime_noise_at(model, f_state, step_start)   # the noise of the cost's rollout (see _wc_step)
     for s in range(step_start + 1, n_steps + 1):
         with torch.no_grad():
             f_state = _wc_step(model, f_state, s, wc_state)
@@ -2470,12 +2472,27 @@ def _resolve_weak_constraint(exp, n_steps, timestep_h):
     if every < 2 * timestep_h:
         raise ValueError(f'weak_constraint.every_hours ({every}) must be at least two model steps ({2 * timestep_h} h): '
                          'a correction on the first step would coincide with the window-start increment')
-    return list(range(every, n_steps * timestep_h, every))
+    hours = list(range(every, n_steps * timestep_h, every))
+    if not hours:
+        raise ValueError(f'weak_constraint.every_hours ({every}) leaves no correction inside the '
+                         f'{n_steps * timestep_h} h window: it must be shorter than the window')
+    return hours
 
 
 def _wc_steps(wc_hours, timestep_h):
     """Window steps (1-based; step s arrives at hour s * timestep_h) carrying the corrections at `wc_hours`."""
     return [h // timestep_h for h in wc_hours]
+
+
+def _prime_noise_at(model, state, step):
+    """Set a stochastic backend's noise (FCN3) to where a rollout primed at the
+    window start has it at window step `step`: re-prime (fixed seed), then skip
+    `step` draws (`model.skip_noise`). Every rollout then gives window step s
+    the same draw, however it got there -- the cost's rollout, a replay from
+    the analysis, the hand-off, a restart. A no-op for deterministic backends."""
+    model._prime_noise()
+    if step and hasattr(model, 'skip_noise'):
+        model.skip_noise(state, step)
 
 
 def _wc_step(model, state, s, wc, use_checkpoint=False):
@@ -2484,12 +2501,16 @@ def _wc_step(model, state, s, wc, use_checkpoint=False):
     {'step_index': {s: k}, 'scaled': (n_corrections, *latent_shape), already
     divided by latent_scale, 'keep_mask': control_variables mask or None}.
     With a mask, the uncontrolled columns take the uncorrected step (not
-    detached: they still depend on the earlier controls)."""
+    detached: they still depend on the earlier controls). The uncorrected step
+    re-uses the corrected step's noise draw (`_prime_noise_at`), so a
+    stochastic backend sees one draw per step, as without corrections; this
+    assumes the rollout was primed at the window start."""
     k = wc['step_index'].get(s) if wc else None
     if k is None:
         return model.advance(state, steps=1, use_checkpoint=use_checkpoint)
     new = model.advance(state, steps=1, latent_increment=wc['scaled'][k], use_checkpoint=use_checkpoint)
     if wc['keep_mask'] is not None:
+        _prime_noise_at(model, state, s - 1)          # the draw the corrected step used
         ref = model.advance(state, steps=1, use_checkpoint=use_checkpoint)
         new = model.wrap_state(_apply_control_mask(new.state, wc['keep_mask'], ref.state, model.state_layout),
                                new.date)
@@ -2499,10 +2520,14 @@ def _wc_step(model, state, s, wc, use_checkpoint=False):
 def advance_with_corrections(model, state, step_start, steps, wc):
     """`model.advance` (no grad, no checkpointing) of `state`, sitting at
     window step `step_start`, by `steps` steps, adding the corrections of `wc` (see
-    `_wc_step`) that fall in that range. A plain advance when `wc` is None."""
+    `_wc_step`) that fall in that range. A plain advance when `wc` is None.
+    With `wc`, a stochastic backend's noise is first set to window step
+    `step_start` (`_prime_noise_at`), so the replay, the hand-off and a restart
+    all see the noise of the cost's rollout."""
     with torch.no_grad():
         if not wc:
             return model.advance(state, steps=steps, use_checkpoint=False)
+        _prime_noise_at(model, state, step_start)
         for s in range(step_start + 1, step_start + steps + 1):
             state = _wc_step(model, state, s, wc)
     return state
@@ -2924,6 +2949,49 @@ def get_jb_operator(exp, model, logger):
     return _JB_CACHE[key]
 
 
+def _lr_scheduler(optimizer, exp):
+    """Linear warmup from lr * start_factor to lr over warmup_steps, then cosine
+    decay to lr * end_factor at max_epoch -- per parameter group, each from its
+    own initial lr (the weak-constraint corrections have lr * learn_rate_factor)."""
+    # linear warmup/cosine decay
+    # (parameters: warmup_steps, start_factor, end_factor)
+    total_steps = exp['max_epoch']
+    warmup_steps = exp['warmup_steps']
+    start_factor = exp['start_factor']
+    eta_min      = optimizer.param_groups[0]['lr']*exp['end_factor']
+    decay_steps = total_steps - warmup_steps
+    # Create the individual schedulers
+    # Linear Warmup: starts from lr * start_factor and scales up to lr
+    warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
+     optimizer,
+     start_factor=start_factor,
+     end_factor=1.0,
+     total_iters=warmup_steps
+    )
+    # Cosine Decay: decays from lr down to eta_min over decay_steps.
+    # CosineAnnealingLR's eta_min is one absolute floor for every parameter
+    # group; with the weak-constraint group (lr * learn_rate_factor) each
+    # group decays to its own initial lr * end_factor instead.
+    if len(optimizer.param_groups) == 1:
+        decay_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+         optimizer,
+         T_max=decay_steps,
+         eta_min=eta_min
+        )
+    else:
+        end_factor = exp['end_factor']
+        decay_scheduler = torch.optim.lr_scheduler.LambdaLR(
+            optimizer, lambda t: end_factor + (1. - end_factor) * 0.5 * (1. + math.cos(math.pi * t / max(decay_steps, 1))))
+    # Combine them sequentially
+    # milestones indicates the step index at which to switch schedulers
+    scheduler = torch.optim.lr_scheduler.SequentialLR(
+     optimizer,
+     schedulers=[warmup_scheduler, decay_scheduler],
+     milestones=[warmup_steps]
+    )
+    return scheduler
+
+
 def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj=None):
     """Optimize a latent-space increment against the ps obs.
 
@@ -3163,34 +3231,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
 
     optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=wd, betas=(beta1,beta2))
 
-    # linear warmup/cosine decay
-    # (parameters: warmup_steps, start_factor, end_factor)
-    total_steps = exp['max_epoch']
-    warmup_steps = exp['warmup_steps']
-    start_factor = exp['start_factor']
-    eta_min      = lr*exp['end_factor']
-    decay_steps = total_steps - warmup_steps
-    # Create the individual schedulers
-    # Linear Warmup: starts from lr * start_factor and scales up to lr
-    warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
-     optimizer,
-     start_factor=start_factor,
-     end_factor=1.0,
-     total_iters=warmup_steps
-    )
-    # Cosine Decay: decays from lr down to eta_min over decay_steps
-    decay_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-     optimizer,
-     T_max=decay_steps,
-     eta_min=eta_min
-    )
-    # Combine them sequentially
-    # milestones indicates the step index at which to switch schedulers
-    scheduler = torch.optim.lr_scheduler.SequentialLR(
-     optimizer,
-     schedulers=[warmup_scheduler, decay_scheduler],
-     milestones=[warmup_steps]
-    )
+    scheduler = _lr_scheduler(optimizer, exp)
 
     lsave = []
     loss_min = 1e19

@@ -14,6 +14,7 @@ import torch
 import long_window_4dvar_utils as utils
 from gates import gradient_error
 from problem import Problem
+from toy_model import ToyModel, ToyState
 
 GRAD_TOL = 1e-6
 STEP_H = 6
@@ -23,11 +24,43 @@ HOURS, STEPS = [12, 24, 36], [2, 4, 6]               # where WC puts the correct
 LOG = logging.getLogger('weak_constraint_test')
 
 
+class NoisyToyModel(ToyModel):
+    """The toy model with a stochastic input, as FCN3: one draw per step from a
+    private generator, reset to a fixed seed by `_prime_noise`, skipped by
+    `skip_noise`. The draw does not depend on the state."""
+
+    def __init__(self):
+        super().__init__()
+        self._prime_noise()
+
+    def _prime_noise(self):
+        self._g = torch.Generator().manual_seed(333)
+
+    def _draw(self, x):
+        return 0.05 * self.spread * torch.randn(x.shape, generator=self._g, dtype=x.dtype)
+
+    def skip_noise(self, state, steps):
+        for _ in range(steps):
+            self._draw(state.state)
+
+    def advance(self, state, steps=1, use_checkpoint=True, latent_increment=None):
+        x = state.state
+        for s in range(steps):
+            noise = self._draw(x)                  # outside any checkpoint, as FCN3
+            inc = latent_increment if s == 0 else None
+            if use_checkpoint:
+                x = torch.utils.checkpoint.checkpoint(self._step, x, inc, use_reentrant=False) + noise
+            else:
+                x = self._step(x, inc) + noise
+        return ToyState(x, state.date + steps * self.timestep)
+
+
 def _wc(p, scaled):
     return {'step_index': {s: k for k, s in enumerate(STEPS)}, 'scaled': scaled, 'keep_mask': p.keep_mask}
 
 
 def _cost(p, x, eta):
+    p.model._prime_noise()            # as compute_optimal, every epoch
     J, _, _ = utils.compute_loss_4dvar(
         p.model, x, 1.0, p.state, p.verif_ic, p.psobs_traj, 1, p.exp, p.grid_interp, -1, p.interp_specs,
         p.keep_mask, p.ref_state1, p.jc_ref, p.jcz_ref, p.raobs_traj, wc=_wc(p, eta))
@@ -50,6 +83,8 @@ def test_correction_hours_and_rejected_settings():
         utils._resolve_weak_constraint({'weak_constraint': {'every_hours': 9}}, 8, STEP_H)
     with pytest.raises(ValueError, match='two model steps'):
         utils._resolve_weak_constraint({'weak_constraint': {'every_hours': 6}}, 8, STEP_H)
+    with pytest.raises(ValueError, match='no correction'):     # no file to restart or carry from
+        utils._resolve_weak_constraint({'weak_constraint': {'every_hours': 48}}, 8, STEP_H)
 
 
 def test_correction_is_added_on_the_step_arriving_at_its_hour():
@@ -64,6 +99,21 @@ def test_correction_is_added_on_the_step_arriving_at_its_hour():
     torch.testing.assert_close(got.state, s.state, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize('variant', [{}, {'control_variables': ['z', 'sp']}])
+def test_replay_from_mid_window_sees_the_noise_of_the_rollout(variant):
+    """A stochastic model's replay from a state at window step k (the analysis,
+    the hand-off, a restart) gets the same noise as the rollout from the window
+    start, whatever the noise did in between."""
+    p = Problem(model=NoisyToyModel(), **WINDOW, **variant)
+    wc = _wc(p, _random_corrections(p, seed=3))
+    full = utils.advance_with_corrections(p.model, p.state, 0, 8, wc)
+    mid = utils.advance_with_corrections(p.model, p.state, 0, 3, wc)
+    with torch.no_grad():
+        p.model.advance(p.state, steps=5, use_checkpoint=False)      # other work moves the noise on
+    rest = utils.advance_with_corrections(p.model, mid, 3, 5, wc)
+    torch.testing.assert_close(rest.state, full.state, rtol=0, atol=0)
+
+
 def test_carried_corrections_are_moved_to_the_same_valid_times():
     a, b, c = (torch.full((2,), v, dtype=torch.float64) for v in (1., 2., 4.))
     prev = torch.stack([a, b, c])
@@ -76,13 +126,18 @@ def test_carried_corrections_are_moved_to_the_same_valid_times():
 
 # --- the cost and its gradient ----------------------------------------------------
 
+@pytest.mark.parametrize('noisy', [False, True], ids=['toy', 'noisy'])
 @pytest.mark.parametrize('variant', [{}, {'control_variables': ['z', 'sp']}])
-def test_zero_corrections_give_the_strong_constraint_cost(variant):
-    p = Problem(**WINDOW, **variant)
+def test_zero_corrections_give_the_strong_constraint_cost(variant, noisy):
+    """With a stochastic model (FCN3) and control_variables, the masked step's
+    uncorrected advance must re-use the corrected advance's noise draw."""
+    p = Problem(model=NoisyToyModel() if noisy else None, **WINDOW, **variant)
     x = p.random_increment(seed=7)
     zero = torch.zeros((len(STEPS),) + tuple(p.model.latent_shape), dtype=torch.float64)
-    assert float(_cost(p, x, zero)) == float(p.cost(x))
-    assert float(_cost(p, x, _random_corrections(p, seed=3))) != float(p.cost(x))
+    p.model._prime_noise()
+    strong = float(p.cost(x))
+    assert float(_cost(p, x, zero)) == strong
+    assert float(_cost(p, x, _random_corrections(p, seed=3))) != strong
 
 
 def _gradient_error(p, x, eta0):
@@ -97,9 +152,11 @@ def _gradient_error(p, x, eta0):
 
 
 @pytest.mark.parametrize('variant', [{}, {'checkpoint_stride': 2}, {'checkpoint_stride': 0},
-                                     {'control_variables': ['z', 'sp']}])
+                                     {'control_variables': ['z', 'sp']}, {'noisy': True},
+                                     {'noisy': True, 'control_variables': ['z', 'sp']}])
 def test_gradient_wrt_corrections_matches_finite_differences(variant):
-    p = Problem(**WINDOW, **variant)
+    variant = dict(variant)
+    p = Problem(model=NoisyToyModel() if variant.pop('noisy', False) else None, **WINDOW, **variant)
     assert _gradient_error(p, p.random_increment(seed=7), _random_corrections(p, seed=3)) < GRAD_TOL
 
 
@@ -115,6 +172,32 @@ def test_planted_bug_detached_correction(monkeypatch):
     monkeypatch.setattr(utils, '_wc_step', detached)
     p = Problem(**WINDOW)
     assert _gradient_error(p, p.random_increment(seed=7), _random_corrections(p, seed=3)) > 0.5
+
+
+def test_learning_rate_schedule_is_relative_per_group():
+    """Each parameter group warms up from, and decays to, its own initial lr
+    times start_factor/end_factor: the corrections' group keeps its
+    learn_rate_factor all the way (with one shared eta_min it would rise
+    toward lr * end_factor when learn_rate_factor < end_factor)."""
+    lr, factor = 0.1, 0.01
+    a, b = torch.zeros(1, requires_grad=True), torch.zeros(1, requires_grad=True)
+    opt = torch.optim.AdamW([{'params': [a]}, {'params': [b], 'lr': lr * factor}], lr=lr)
+    sched = utils._lr_scheduler(opt, {'max_epoch': 10, 'warmup_steps': 2, 'start_factor': 0.1, 'end_factor': 0.1})
+    ratios, lrs = [], []
+    for _ in range(10):
+        lrs.append(opt.param_groups[0]['lr'])
+        ratios.append(opt.param_groups[1]['lr'] / opt.param_groups[0]['lr'])
+        opt.step()
+        sched.step()
+    assert lrs[0] == pytest.approx(lr * 0.1) and lrs[2] == pytest.approx(lr)
+    assert opt.param_groups[0]['lr'] == pytest.approx(lr * 0.1)               # end of the decay
+    assert ratios == pytest.approx([factor] * 10)
+    # one group (strong constraint): the scheduler main had, unchanged
+    c = torch.zeros(1, requires_grad=True)
+    one = torch.optim.AdamW([c], lr=lr)
+    assert isinstance(utils._lr_scheduler(one, {'max_epoch': 10, 'warmup_steps': 2, 'start_factor': 0.1,
+                                                'end_factor': 0.1})._schedulers[1],
+                      torch.optim.lr_scheduler.CosineAnnealingLR)
 
 
 # --- cycling: hand-off, carry, restart -----------------------------------------------
