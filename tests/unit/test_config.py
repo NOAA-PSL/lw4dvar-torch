@@ -349,7 +349,7 @@ def test_get_raobs_q_error_rh_percent_table_not_merged_with_defaults(tmp_path):
     tp = [math.log(500.), math.log(1000.)]
     tv = [10., 20.]
     expected_rh_fraction = np.interp(math.log(850.), tp, tv) / 100.
-    expected = expected_rh_fraction * _saturation_specific_humidity(293.15, 1000.)
+    expected = expected_rh_fraction * _saturation_specific_humidity(293.15, 850.)
     assert raobs_traj['default_error_q'].item() == pytest.approx(expected, rel=1e-6)
 
 

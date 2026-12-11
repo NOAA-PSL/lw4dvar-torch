@@ -454,7 +454,9 @@ def test_two_launches_from_same_station_stay_separate_profiles(tmp_path):
 def test_default_q_error_rh_percent_times_static_qsat(tmp_path):
     # GSI/UFO's real q-error mechanism (RH_fraction * qsat(background),
     # per jswhit's PR #29 review comment) -- the table is interpolated
-    # (ln p) to the level's own real pressure.
+    # (ln p) to the level's own real pressure, and qsat is taken at that
+    # pressure too, not at background_pressure_mb (the background surface
+    # pressure).
     t0 = datetime(2015, 1, 1, 0)
     write_cycle(tmp_path, t0, [report(1, time=t0)], [level(
         1, pressure=850., background_temperature=20., background_pressure=1000.,
@@ -464,9 +466,25 @@ def test_default_q_error_rh_percent_times_static_qsat(tmp_path):
     tp = [math.log(500.), math.log(1000.)]
     tv = [10., 20.]
     expected_rh_fraction = np.interp(math.log(850.), tp, tv) / 100.
-    expected = expected_rh_fraction * _saturation_specific_humidity(293.15, 1000.)
+    expected = expected_rh_fraction * _saturation_specific_humidity(293.15, 850.)
     assert data['default_error_q'][0][0, 0] == pytest.approx(expected, rel=1e-6)
     assert expected > 0.
+
+
+def test_default_q_error_without_background_pressure(tmp_path):
+    # Real PREPBUFR: background_pressure_mb is the background surface
+    # pressure, set only on a profile's surface level. An upper-air q level
+    # with a background temperature but no background pressure must still
+    # get a finite error (it used to be NaN, so ~99% of radiosonde q obs
+    # went unused).
+    t0 = datetime(2015, 1, 1, 0)
+    write_cycle(tmp_path, t0, [report(1, time=t0)], [level(
+        1, pressure=500., q=1000., background_temperature=-20., background_pressure=None,
+    )])
+    data = load(tmp_path, [t0], {'q': [500.]}, ['q'], q_error_rh_percent={1000.: 20., 500.: 10.})
+    assert data['mask_q'][0][0, 0]
+    assert data['default_error_q'][0][0, 0] == pytest.approx(
+        0.10 * _saturation_specific_humidity(253.15, 500.), rel=1e-6)
 
 
 def test_default_q_error_absent_without_table(tmp_path):
@@ -481,7 +499,7 @@ def test_duplicate_q_selection_prefers_usable_error_over_quality_mark(tmp_path):
     # has the BETTER quality mark but a missing archived background (so
     # its computed default_error_q is NaN -- unusable), the other a
     # worse-but-passing quality mark with a valid background. Ranking by
-    # quality mark alone (the old behavior) would select the unusable
+    # quality mark alone (an earlier behavior) would select the unusable
     # one, which the forward operator then rejects outright via its own
     # isfinite(effective_error) guard -- losing the usable duplicate
     # entirely (PR #29's review).

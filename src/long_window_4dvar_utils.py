@@ -369,7 +369,7 @@ RAOBS_TUV_ERROR_STD = {
 # ObsValue/specificHumidity, not qsat; the genuinely RH-based UFO function,
 # ObsErrorModelHumidity, isn't wired into that reference config at all).
 # Applied in raobs_parquet.py (not here), since it needs the archive's own
-# per-level background_temperature_c/background_pressure_mb -- see
+# per-level background_temperature_c (qsat at the level's pressure) -- see
 # get_raobs/_profile_records's own docstrings.
 RAOBS_Q_ERROR_RH_PERCENT = dict(zip(
     _RAOBS_ERRTABLE_PRESSURES, [v * 10. for v in _RAOBS_ERRTABLE_RH_TENTHS_PERCENT]
@@ -1699,7 +1699,7 @@ def get_raobs(exp, model, logger, grid_interp, psobs_traj):
     time_tolerance_hours = exp.get('raobs_time_tolerance_hours', dt_obs / 2.)
     # GSI's real q-error mechanism (RH_fraction * qsat(background), per
     # jswhit's PR #29 review comment) -- needs the archive's own static
-    # background_temperature_c/background_pressure_mb, read in
+    # background_temperature_c (qsat at each level's pressure), read in
     # raobs_parquet.py, so the table is resolved and passed in here
     # rather than applied afterward the way error_std's t/u/v tables are.
     # A configured table REPLACES the default wholesale rather than being
