@@ -442,6 +442,21 @@ class FCN3Model(forecast_model.LatentForecastModel):
         self._prime_noise()
         return state
 
+    def skip_noise(self, state: FCN3State, steps: int) -> None:
+        """Advance the noise process by `steps` draws without running the
+        network: exactly `_advance_one_step`'s stateful prelude, output
+        discarded. After `_prime_noise()` and `skip_noise(state, k)`, the next
+        `advance()` step uses the same draw as step k+1 of a rollout primed at
+        its start (the weak constraint's replays, `_prime_noise_at` in
+        long_window_4dvar_utils). The draws do not depend on the state; the
+        zenith feature this caches is overwritten by the next real step."""
+        with torch.no_grad():
+            date = state.date
+            for _ in range(steps):
+                xn = self.wrapper._prepare_input(state.state, date, normalized_data=False)
+                self._step_wrapper._preprocess(xn, update_state=True, replace_state=False)
+                date = date + self._timestep
+
     # ------------------------------------------------------------------
     # Differentiable rollout
     # ------------------------------------------------------------------

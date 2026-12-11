@@ -114,6 +114,9 @@ def test_missing_file_returns_none(tmp_path):
     ({'observations': {'psobs': {'path': './psobs'},
                        'raobs': {'enabled': True, 'physical_bounds': {'t': [327., 195.]}}}},
      r"observations.raobs.physical_bounds\['t'\] must be finite with min < max"),
+    ({'weak_constraint': {'every_hours': 24, 'warm_handoff': True}}, r"weak_constraint.warm_handoff is gone"),
+    ({'weak_constraint': {'every_hours': 24, 'bogus': 1}}, r"weak_constraint has unknown keys \['bogus'\]"),
+    ({'weak_constraint': {'learn_rate_factor': 0.5}}, r"weak_constraint must be a mapping with every_hours"),
 ])
 def test_invalid_configs_rejected(tmp_path, exp, match):
     with pytest.raises(ValueError, match=match):
