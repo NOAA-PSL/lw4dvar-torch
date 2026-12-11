@@ -157,6 +157,16 @@ def test_observations_raobs_resolved_to_flat_keys(tmp_path):
     assert exp['raobs_vertical_interpolation'] == 'exact'  # left unset -> defaults to today's behavior
 
 
+def test_observations_raobs_t_bias_table_resolved(tmp_path):
+    exp, _ = utils.load_config(write_config(
+        tmp_path, observations={
+            'psobs': {'path': './psobs'},
+            'raobs': {'enabled': True, 't_bias_table': '/tables/raob_tbias_2016.json'},
+        },
+    ))
+    assert exp['raobs_t_bias_table'] == '/tables/raob_tbias_2016.json'
+
+
 def test_observations_raobs_use_drift_position_left_unset_by_default(tmp_path):
     exp, _ = utils.load_config(write_config(
         tmp_path, observations={
@@ -413,6 +423,37 @@ def test_get_window_rejects_bad_dt_obs(tmp_path, dt_obs):
     exp, windows = utils.load_config(write_config(tmp_path, windows={'1': {**WINDOW, 'dt_obs': dt_obs}}))
     with pytest.raises(ValueError, match='dt_obs'):
         utils.get_window(exp, '1', windows)
+
+
+@pytest.mark.parametrize('table', [None, '/tables/raob_tbias_2016.json'])
+def test_get_raobs_passes_t_bias_table_to_reader(monkeypatch, table):
+    """observations.raobs.t_bias_table reaches load_raobs_parquet (issue #33);
+    unset passes None. The reader is replaced by a stub that records its
+    arguments and stops get_raobs there, so no archive is needed."""
+    import raobs_parquet
+
+    class Stop(Exception):
+        pass
+
+    seen = {}
+
+    def fake_reader(*args, **kwargs):
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(raobs_parquet, 'load_raobs_parquet', fake_reader)
+
+    class FakeModel:
+        def pressure_levels(self, base):
+            return [850., 500.]
+
+    exp = {'raobs_enabled': True, 'raobs_variables': ['temperature'], 'obspath': '/nonexistent',
+           'dt_obs': 6, 'date': '2015-01-01T00'}
+    if table is not None:
+        exp['raobs_t_bias_table'] = table
+    with pytest.raises(Stop):
+        utils.get_raobs(exp, FakeModel(), utils.get_logger(), None, {'step_lo': [0]})
+    assert seen['t_bias_table'] == table
 
 
 @pytest.mark.parametrize('extra, match', [

@@ -205,6 +205,27 @@ mechanism causes a real imbalance in practice (raobs soundings are far
 sparser and more uniform in per-level/variable count than psobs reports).
 Revisit with a real weight only if a validation run shows it's needed.
 
+## Radiosonde temperature bias correction
+
+`t_bias_table` (raobs, default none): a static, ERA5-anchored correction
+of the radiosonde temperatures (issue #33). ERA5 assimilated sonde
+temperatures adjusted with RICH (station break adjustments) and a
+solar-elevation term (RISE); the PREPBUFR temperatures carry neither.
+`src/raob_tbias.py` reads a JSON table of mean O - ERA5 by station,
+mandatory level and solar-elevation class at launch (night < -5 deg <=
+twilight < 15 deg <= day), with a latitude-band table as the fallback for
+cells a station lacks. A level takes the nearest table level in ln(p),
+none beyond 15% in pressure. The correction is subtracted in
+`_profile_records`, before QC and duplicate selection, using the launch
+station, position and time and the level's reported pressure.
+
+`tools/raob_tbias/fit_raob_tbias.py fit` builds the table from the
+parquet archive and a 37-level ERA5 zarr (station values shrunk toward
+their band, K = 30 soundings); `eval` scores a table on another period.
+Fit on a period other than the one being cycled (e.g. 2016 for 2015).
+The 2016 table is committed as `data/obs_tables/raob_tbias_2016.json`;
+its provenance and out-of-sample check are in `data/obs_tables/README.md`.
+
 ## Other settings
 
 - `variables` (raobs, default all four -- `temperature`,
