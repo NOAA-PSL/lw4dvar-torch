@@ -99,3 +99,25 @@ def test_radiance_fields_join_the_time_interpolation(tmp_path):
     exp = {k: v for k, v in p.exp.items() if not k.startswith('atms_')}
     assert 'skt' not in {b for b, _ in utils._resolve_loss_interp_specs(p.model, exp)}
     assert radiance_obs.model_fields(exp) == set()
+
+
+def test_only_zeta_keeps_a_constant_rate(tmp_path, monkeypatch):
+    """The emissivity control's group is reset to its initial rate after every
+    scheduler step; the control (and any other group, e.g. weak-constraint
+    corrections) follows the warmup/cosine schedule down to lr * end_factor."""
+    made = []
+    real = torch.optim.AdamW
+
+    class Recording(real):
+        def __init__(self, groups, **kw):
+            groups = list(groups)
+            groups.append({'params': [torch.zeros(1, requires_grad=True)], 'lr': 0.02})   # a third, scheduled group
+            super().__init__(groups, **kw)
+            made.append(self)
+    monkeypatch.setattr(torch.optim, 'AdamW', Recording)
+    p = RadProblem(tmp_path, emis_control='per_obs', bg_check=4.0, truth_shift=0.3)
+    _run(p, tmp_path, monkeypatch)
+    control, zeta, other = made[0].param_groups
+    assert zeta.get('zeta') and zeta['lr'] == zeta['initial_lr'] == p.traj['z_learn_rate']
+    assert control['lr'] < 0.2 * control['initial_lr']
+    assert not other.get('zeta') and other['lr'] < 0.5 * other['initial_lr']   # main's cosine: one absolute floor

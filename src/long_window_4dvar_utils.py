@@ -3164,7 +3164,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         if z is None:
             continue
         zeta[rad_traj['sensor']] = z
-        groups.append({'params': [z], 'lr': rad_traj['z_learn_rate'], 'weight_decay': 0.0})
+        groups.append({'params': [z], 'lr': rad_traj['z_learn_rate'], 'weight_decay': 0.0, 'zeta': True})
         logger.info(f"{rad_traj['sensor']} emissivity control: per-ob zeta ({z.shape[-1]} PCs) on "
                     f"{int(rad_traj['z_active'].sum())} land/snow/sea-ice obs, lr {rad_traj['z_learn_rate']}, "
                     f"window channels {rad_traj['emis_channels']}")
@@ -3306,8 +3306,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         scheduler.step()
         # the emissivity control keeps a constant rate: its per-ob problem is
         # small and is re-fit from zero every window
-        for group in optimizer.param_groups[1:]:
-            group['lr'] = group['initial_lr']
+        for group in optimizer.param_groups:
+            if group.get('zeta'):
+                group['lr'] = group['initial_lr']
         logger.info(f'epoch={epoch}, lr={scheduler.get_last_lr()[0]}, loss={loss.item()}')
 
     if increment_best is not None:
