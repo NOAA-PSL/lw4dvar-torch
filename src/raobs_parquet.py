@@ -153,8 +153,13 @@ def _profile_records(
     `q_error_rh_percent`: {hPa: percent} table (sorted by pressure, any
     order) -- the q observation error: this level's own RH-error-percent
     (ln(p)-interpolated to its real reported pressure) times qsat computed
-    at the archive's own static `background_temperature_c`/
-    `background_pressure_mb` (see `_saturation_specific_humidity`).
+    from the archive's own static `background_temperature_c` at the
+    level's own reported pressure `pressure_mb`, as GSI does (see
+    `_saturation_specific_humidity`). Not at `background_pressure_mb`: in
+    PREPBUFR that is the background *surface* pressure, present only on a
+    profile's surface level (~0.7% of radiosonde q levels in 2015 and
+    2025), so using it made the error NaN, and the q obs unused, almost
+    everywhere.
     Recorded as `record['default_error']` whenever 'q' is requested and
     this table is given -- the same mechanism UFO's
     `ObsErrorModelHumidity` uses (RH-error-table-times-qsat-from-
@@ -274,11 +279,11 @@ def _profile_records(
     base_level_columns = ['report_id', 'level_index', 'category', 'pressure_mb'] + list(_HEIGHT_COLUMNS)
     for variable in variables:
         base_level_columns.extend(_VARIABLE_COLUMNS[variable])
-    # background_temperature_c/background_pressure_mb feed the qsat
-    # conversion for q's error (RH_percent * qsat -- see q_error_rh_percent
-    # above).
+    # background_temperature_c (with the level's own pressure_mb) feeds the
+    # qsat conversion for q's error (RH_percent * qsat -- see
+    # q_error_rh_percent above).
     if 'q' in variables and q_error_rh_percent:
-        base_level_columns.extend(('background_temperature_c', 'background_pressure_mb'))
+        base_level_columns.append('background_temperature_c')
     base_level_columns = list(dict.fromkeys(base_level_columns))
 
     records = {}
@@ -354,12 +359,14 @@ def _profile_records(
             }
             level_default_error = {}
             if 'q' in variables and q_error_rh_percent:
-                # qsat at the archive's own STATIC background T/p (not
-                # this run's live model state -- a known, deliberate
-                # simplification; see docs/integrate_multiple_parquetobs.md).
+                # qsat at the archive's own STATIC background T (not this
+                # run's live model state -- a known, deliberate
+                # simplification; see docs/integrate_multiple_parquetobs.md)
+                # and the level's own reported pressure (not
+                # background_pressure_mb, the background SURFACE pressure,
+                # set only on a profile's surface level).
                 background_t_k = common.column(levels, 'background_temperature_c') + 273.15
-                background_p_mb = common.column(levels, 'background_pressure_mb')
-                qsat = _saturation_specific_humidity(background_t_k, background_p_mb)
+                qsat = _saturation_specific_humidity(background_t_k, pressure)
                 # RH_fraction * qsat(background) -- UFO's ObsErrorModelHumidity
                 # mechanism. Interpolated to each level's own REAL pressure
                 # (`pressure`, not the matched model level), same ln(p)
