@@ -93,7 +93,8 @@ def test_gradient_matches_finite_difference(op):
     g_ = torch.Generator().manual_seed(2)
     z = torch.randn(6, K, generator=g_, dtype=torch.float64).requires_grad_(True)
     w = torch.randn(6, NCH, generator=g_, dtype=torch.float64)
-    dx = torch.randn(x.shape, generator=g_, dtype=torch.float64)
+    # a step of the same size for every input in the decoder's normalized units
+    dx = torch.randn(x.shape, generator=g_, dtype=torch.float64) * op.x_std
     dz = torch.randn(z.shape, generator=g_, dtype=torch.float64)
     gx, gz = torch.autograd.grad((op(x, z)[0] * w).sum(), (x, z))
     h = 1e-5

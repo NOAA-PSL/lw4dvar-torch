@@ -283,6 +283,98 @@ exp:
       # close it off for a given run (independently of
       # observations.psobs.frozen_qc).
       #frozen_qc: False
+    # Satellite radiances through radianced's two-head decoders
+    # (src/radiance_obs.py, docs/radiances.md): one block per sensor, atms,
+    # amsua and iasi, all with the keys documented under atms. AIFS only
+    # (the decoders read AIFS variables). The decoders, error and bias
+    # tables are the assets of the radianced release named in
+    # docs/radiances.md (fetch them with radianced's
+    # scripts/lw4dvar_release.py fetch); obs files are built by radianced's
+    # scripts/build_lw4dvar_obs.py. Off unless enabled.
+    atms:
+      enabled: False
+      # path (required): directory of per-cycle obs files <YYYYMMDDHH>.parquet
+      path: './obs/atms'
+      # bundle (required): the sensor's decoder (.pt, "twohead/2" bundle)
+      bundle: './decoders/atms_twohead_l37q70_clwobs_jac10.pt'
+      # scenes read: any of ocean_clear, land, snow, seaice, ocean_cloudy
+      # (default ['ocean_clear']); water_frac_min (0.99) and clw_max (0.05
+      # kg/m2) define clear ocean
+      # scenes: ['ocean_clear', 'land', 'snow', 'seaice', 'ocean_cloudy']
+      # water_frac_min: 0.99
+      # clw_max: 0.05
+      # assimilate_channels / monitor_channels (1-based; defaults: atms
+      # [5, 6, 7] / [8, 9, 10, 11], amsua [4..8] / [9, 10]; iasi has none:
+      # set assimilate_channels). Monitored channels are scored, not in J.
+      # assimilate_channels: [5, 6, 7]
+      # monitor_channels: [8, 9, 10, 11]
+      # monitor_only: a hold-out sensor -- read, QC'd and scored (O-B, O-A),
+      # never in J (default False)
+      # monitor_only: False
+      # channel_scenes: {channel: [scenes]} -- those channels are used only
+      # in the listed scenes, monitored elsewhere
+      # channel_scenes: {5: ['ocean_clear', 'ocean_cloudy', 'land']}
+      # sigma_o: per-channel overrides {channel: K} of the bundle's sigma_o,
+      # then sigma_o_scale multiplies all of them
+      # sigma_o: {18: 0.86}
+      # sigma_o_scale: 1.0
+      # oberr_model: 'none' (sigma_o) or 'scene_cloud' (per-ob ratio from
+      # oberr_table: Geer & Bauer cloud ramp over ocean, a ratio per scene
+      # over land / snow / sea ice; set from the background); cloud_max
+      # (kg/m2, default 0.5): ocean obs cloudier than this are not used
+      # oberr_model: 'scene_cloud'
+      # oberr_table: './decoders/atms_oberr_table.json'
+      # cloud_max: 0.5
+      # corr_r: inter-channel correlation file for the assimilated channels
+      # (per scene); reconditioned to cond <= corr_cond_max (default 50).
+      # corr_r_masked: whiten each ob over the channels it uses (IASI);
+      # corr_r_window: a separate block for the emissivity channels
+      # corr_r: './decoders/atms_corr_r.json'
+      # corr_cond_max: 50.
+      # corr_r_masked: False
+      # corr_r_window: False
+      # bg_check: reject a channel-ob when |O-B| > bg_check * sigma (default
+      # 4, re-evaluated at every iteration); huber_c: Huber norm threshold
+      # in sigma units (default none: quadratic)
+      # bg_check: 4.
+      # huber_c: 1.5
+      # extra_bc: decoder bias table (channel x latitude band x day),
+      # subtracted from y at read time
+      # extra_bc: './decoders/atms_extra_bc_ch10-13.json'
+      # scene_bc: static per-scene decoder bias (scene_bc.py table)
+      # scene_bc: './decoders/atms_scene_bc_ch5-7.json'
+      # sat_alias: {from: to} -- a satellite the decoder never saw is read
+      # as its twin (sat_id indices of the decoder)
+      # sat_alias: {2: 1}
+      # emis_control: 'none' or 'per_obs' -- a per-ob emissivity control
+      # over land / snow / sea ice (K PCs, prior N(0, sigma_k^2)), fitted by
+      # emis_channels (defaults: atms [1, 2, 3, 4, 16, 17], amsua
+      # [1, 2, 3, 15]) with the state detached; z_learn_rate (0.1) is its
+      # AdamW learning rate. window_state_scenes: scenes where the
+      # emissivity channels also act on the state.
+      # emis_control: 'per_obs'
+      # emis_channels: [1, 2, 3, 4, 16, 17]
+      # z_learn_rate: 0.1
+      # window_state_scenes: ['ocean_clear', 'ocean_cloudy']
+      # detach_q_above_hpa: no q gradient above this pressure (default 250)
+      # detach_q_channels: channels with a T-only gradient (values unchanged)
+      # detach_q_above_hpa: 250.
+      # detach_q_channels: [6, 7]
+      # lsm_max: ocean obs need all 4 interpolation neighbours with
+      # lsm <= lsm_max (default 0.01)
+      # lsm_max: 0.01
+      # time_tolerance_hours: a slot takes obs within +- this (default
+      # dt_obs / 2); capacity: obs per slot (default: the window's maximum)
+      # time_tolerance_hours: 3.
+      # capacity: 60000
+    amsua:
+      enabled: False
+      path: './obs/amsua'
+      bundle: './decoders/amsua_twohead_l37q70.pt'
+    iasi:
+      enabled: False
+      path: './obs/iasi'
+      bundle: './decoders/iasi_twohead_l37q70_jac10.pt'
   ic_suffix: '96h_100it' # pkl file info for restart
   sdate: '2015-01-01T00' # experiment start date; if restart, use date in pkl filename
   n_init: 24 # number of DA cycles
