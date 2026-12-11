@@ -283,6 +283,15 @@ exp:
       # close it off for a given run (independently of
       # observations.psobs.frozen_qc).
       #frozen_qc: False
+      # Static radiosonde temperature bias correction (src/raob_tbias.py,
+      # issue #33): a JSON table of station x level x solar-elevation-class
+      # (night/twilight/day) biases against ERA5, with a latitude-band
+      # fallback, subtracted from every temperature before QC. ERA5
+      # assimilated RICH/RISE-adjusted sonde temperatures; the PREPBUFR
+      # ones are unadjusted. Fit the table on a period other than the one
+      # cycled (tools/raob_tbias/fit_raob_tbias.py). Default: none (no
+      # correction).
+      #t_bias_table: data/obs_tables/raob_tbias_2016.json  # fitted on 2016 (see data/obs_tables/README.md)
   ic_suffix: '96h_100it' # pkl file info for restart
   sdate: '2015-01-01T00' # experiment start date; if restart, use date in pkl filename
   n_init: 24 # number of DA cycles
