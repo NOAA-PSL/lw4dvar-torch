@@ -472,6 +472,22 @@ exp:
   # B x c at learn_rate lr takes the same-size steps as B x 1 at
   # sqrt(c) * lr, with a weaker prior.
   #jb_inflation: 1.
+  # weak_constraint: weak-constraint 4D-Var (docs/weak_constraint.md). Every
+  # every_hours the solver also controls a model-error correction: a latent
+  # increment added on the model step arriving at that hour, like the
+  # window-start increment on the first step (at every_hours, 2*every_hours,
+  # ... before the window end; a multiple of the model step, at least two
+  # steps). When cycling, the corrections are handed off (the next
+  # background is the analysis advanced WITH them) and carried (the next
+  # cycle's first guess is these corrections at the same valid times).
+  # learn_rate_factor (default 1) scales learn_rate for the corrections;
+  # weight_decay (default: weight_decay) is their AdamW weight decay, their
+  # only penalty. Saves <date>_wc_correction_*.pt and the window-end analysis
+  # <date>_wcend_inputs_*.pkl. Not for increment_at_start backends. Off unless set.
+  #weak_constraint:
+  #  every_hours: 24
+  #  learn_rate_factor: 0.75
+  #  weight_decay: 1.0e-3
   # obs_density_box_deg (degrees): optional observation-density weighting of
   # Jo, giving more weight to obs in sparsely observed regions (SH, oceans).
   # At each obs time the used obs are binned into box x box degree lat-lon

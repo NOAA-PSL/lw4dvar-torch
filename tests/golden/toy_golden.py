@@ -59,6 +59,8 @@ CONFIGS = {
     'ps_operator': {'ps_operator': 'ps', 'nlev700': 1},
     # Jz ~20% of the first-epoch cost
     'jc_z': {'jc_z_weight': 5.0},
+    # one model-error correction, at 12 h (docs/weak_constraint.md)
+    'weak_constraint': {'weak_constraint': {'every_hours': 12, 'learn_rate_factor': 0.5, 'weight_decay': 1e-3}},
 }
 # obs given a gross error (hPa), so the background check rejects them
 GROSS = [(0, 3, 40.0), (2, 17, -35.0), (5, 8, 60.0), (8, 20, -50.0)]
@@ -102,10 +104,11 @@ def _problem(name):
     return p
 
 
-def _diagnostics(p, state, increment):
+def _diagnostics(p, state, increment, wc=None):
     """Per-slot obs diagnostics of the trajectory from `state` with
-    `increment` injected at the first step: obs used, mean and rms
-    innovation over the used obs."""
+    `increment` injected at the first step and, under weak constraint, the
+    model-error corrections of `wc` (a `utils._wc_state`) on their steps: obs
+    used, mean and rms innovation over the used obs."""
     m, traj = p.model, p.psobs_traj
     out = {'used': [], 'innov_mean': [], 'innov_rms': []}
     with torch.no_grad():
@@ -115,8 +118,8 @@ def _diagnostics(p, state, increment):
             s1 = m.wrap_state(utils._apply_control_mask(s1.state, p.keep_mask, p.ref_state1.state,
                                                         m.state_layout), s1.date)
         states = [state, s1]
-        for _ in range(traj['n_steps'] - 1):
-            states.append(m.advance(states[-1], steps=1, use_checkpoint=False))
+        for s in range(2, traj['n_steps'] + 1):
+            states.append(utils._wc_step(m, states[-1], s, wc))
         decoded = [m.decode_state(s) for s in states]
         for j in range(len(traj['step_lo'])):
             s, a = int(traj['step_lo'][j]), float(traj['alpha'][j])
@@ -146,6 +149,7 @@ def run(name):
             with open(stem % 'loss_latent' + '.json') as f:
                 history = json.load(f)
             inc = torch.load(stem % 'latent_increment' + '.pt')['increment']
+            wc = torch.load(stem % 'wc_correction' + '.pt') if exp.get('weak_constraint') else None
     finally:
         torch.set_default_dtype(dtype)
     assert inc.dtype == torch.float64, inc.dtype
@@ -158,8 +162,8 @@ def run(name):
     w = w / w.sum()
     a_mean = (a * w).sum(dim=1)
     a_std = (((a - a_mean[:, None]) ** 2) * w).sum(dim=1).sqrt()
-    resolved = {k: v for k, v in exp.items() if k != 'path_output'}
-    return {
+    resolved = {k: v for k, v in exp.items() if k not in ('path_output', 'wc_state')}
+    out = {
         'config': resolved,
         'n_obs_available': int(p.psobs_traj['n_valid'].sum()),
         'loss': [h['loss'] for h in history],
@@ -179,9 +183,17 @@ def run(name):
         # above and the O-A replay of the increment would not see that)
         'analysis_sample': a[:, ::7].tolist(),
         'background_obs': _diagnostics(p, p.state, None),
-        'analysis_obs': _diagnostics(p, p.state, inc),
+        'analysis_obs': _diagnostics(p, p.state, inc, None if wc is None else utils._wc_state(
+            wc['hours'], wc['steps'], wc['corrections'], wc['latent_scale'], p.keep_mask, exp['date'])),
         'n_obs_per_slot': N_OBS,
     }
+    if wc is not None:
+        # the corrections act after the analysis time (+6 h): the analysis
+        # fields above see them only through the loss, analysis_obs directly
+        c = wc['corrections'].flatten()
+        out['corrections'] = {'hours': wc['hours'], 'steps': wc['steps'], 'norm': float(c.norm()),
+                              'sum': float(c.sum()), 'sample': c[::37].tolist()}
+    return out
 
 
 def golden_path(name):
