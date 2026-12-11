@@ -1,0 +1,135 @@
+# The T1-TEND2Z golden test
+
+A regression test and a score baseline for the full solver with a real
+model on a GPU. The model is T1-TEND2Z, a 37-level O96 AIFS checkpoint at
+step 100000, and the solver runs exactly as a user runs it
+(`src/long_window_4dvar.py` on a config). It complements the CPU goldens in
+`tests/README.md` (the toy model and mini ACE2). Those cover the solver's math;
+this test covers a real backend, bf16 on the GPU, the real observation
+readers and QC, and the hydrostatic reset.
+
+Files:
+
+| File | What |
+|---|---|
+| `tests/gpu/aifs_t1tend2z_golden.py` | configs, run, summary, tolerance; CLI `check` / `regen` / `ref` |
+| `tests/gpu/test_golden_aifs_t1tend2z.py` | the pytest wrapper (marker `gpu`); its CPU config test is in `make check` |
+| `tests/data/golden/aifs_t1tend2z_{ps,all}.json` | the golden summaries |
+| `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa H100 |
+| `diagnostics/score_cycling.py` | scores a cycled run against ERA5 and the obs |
+
+## The two variants
+
+Both variants run two 6-h cycles from 2025-12-01T00, with the settings of
+our Jan-Jun 2015 T1-TEND2Z cycling:
+
+- a 5-day window, 50 iterations;
+- obs-density Jo weights (10 deg);
+- `jc_ps_weight` 25;
+- the hydrostatic reset of z and sp after each analysis.
+
+- **`ps`**: surface pressure only (about 12,000 obs per 6-h slot).
+- **`all`**: every observation type the solver assimilates, currently
+  surface pressure plus radiosonde t, u, v and q. A PR that adds an
+  observation type adds it to `all` (in `config()`), regenerates
+  `aifs_t1tend2z_all.json` and reports the change.
+
+The summary holds:
+
+- the cost at every epoch, and Jo per obs slot at the first and last epoch;
+- the obs counts, QC-flag counts, and mean and rms O-B and O-A per slot
+  (raobs per variable and level);
+- area-weighted mean and std of z500, t850, u250, q850 and sp in the
+  analysis forecast at every output time;
+- the z500 errors against ERA5 that the driver prints (NH, tropics, SH,
+  global) and the hydrostatic reset's rms changes;
+- the input config without machine paths, and the checkpoint's sha256.
+
+## Running it
+
+Run it on an Ursa H100 only. The golden files come from `u1-h100`; an
+MI300x is not expected to match.
+
+```
+sbatch slurm/run_golden_aifs_t1tend2z.sh check          # both variants, ~25 min
+sbatch slurm/run_golden_aifs_t1tend2z.sh check ps       # one variant
+sbatch slurm/run_golden_aifs_t1tend2z.sh regen [ps|all] # an intended change: rewrite the golden file(s)
+```
+
+It runs in the `aifs3-r2t1` venv, because T1-family checkpoints pickle
+classes from Sergey's anemoi-core fork. A failure lists every value that
+moved, with its golden and new values.
+
+**When to run it.** Run `check` on any PR that can change the numbers: the
+solver, the obs readers or QC, the AIFS backend, or the hydrostatic reset.
+If the change is intended, run `regen` and say in the PR what moved and
+why. The `ref` run below shows whether the change helps.
+
+## Tolerance
+
+On Ursa's H100 NVL, repeat runs give bitwise-identical summaries for both
+variants. This held on the same GPU and on three different nodes, in 2015
+trials and for the 2025 dates. So `tolerance()` is rtol 1e-6, with the
+config and the checkpoint sha compared exactly.
+
+Planted changes are caught by a wide margin. `bg_check` 4 -> 3.5, or the
+learning rate +1%:
+
+- move the least sensitive values (the area means of z500 and sp in the
+  analysis forecast) by about 2e-5 relative;
+- move the cost by 2e-2 to 2e-1;
+- fail with 750-920 mismatched values.
+
+A software-stack change (torch, CUDA, cuDNN, the driver) may break bitwise
+reproducibility. If it does, regenerate the files and say so in the PR. Do
+not loosen the tolerance.
+
+## Inputs
+
+These paths are machine-specific, and each can be overridden by an
+environment variable:
+
+- **Checkpoint** (`LW4DVAR_T1TEND2Z_CKPT`):
+  `/scratch4/BMC/gsienkf/whitaker/golden/t1-tend2z-step100000-inference.ckpt`,
+  a frozen copy pinned by sha256 in `CHECKPOINT`.
+- **Observations** (`LW4DVAR_PREPBUFR_PARQUET`): Bo Huang's 2025-26
+  normalized PREPBUFR parquet archive,
+  `/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_parquet`.
+- **ICs, verification and forcings** (`LW4DVAR_T1TEND2Z_ZARRS`): these are
+  read as from the checkpoint's training zarrs (`aifs_ic_source:
+  training_zarr`). Those zarrs end in 2023, so `exp.aifs_zarr_paths` swaps in
+  O96 stand-ins for 2025-11-25T00..2026-01-10T18 from
+  `/scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks`. They were built
+  there from ARCO-ERA5 with copies of Sergey's ufs2arco recipes and launcher
+  (`run_ufs2arco.sbatch`, same bilinear O96 weights):
+  - `era5-o96-37lev-...-s4.zarr`: the 37-level fields, from
+    `era5_o96_37lev.yaml` with SMOOTH=4, like the training zarr;
+  - `era5-o96-stl1-...zarr`: from `era5_o96_stl1.yaml`;
+  - `era5-o96-v8like-...zarr`: stands in for Bo's v8.
+    `era5_o96_sfc.yaml` regrids v8's time-varying surface fields, and
+    `make_v8_like.py` writes them in v8's variable layout. It copies v8's
+    static fields (lsm, sdor, slor, z) and moves sp hydrostatically from the
+    regridded ARCO orography to v8's. Checked against v8 on 2023-12-30..31,
+    this brings the sp rms difference from 1.40 to 0.09 hPa; the other
+    fields agree without correction. tp, cp and the computed forcings are
+    NaN, so any use of them fails loudly.
+
+## The reference run (score baseline)
+
+```
+sbatch -t 20:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all] --workdir DIR
+```
+
+This cycles the variant through December 2025 (124 cycles) and scores it
+with `diagnostics/score_cycling.py` into `DIR/<variant>/scores.json`:
+
+- the analysis minus ERA5 (the 37-level stand-in, and the v8-like zarr
+  for sp), as bias and rmse by region (NH, TR, SH, GL) for z500, t850,
+  t250, t50, q850, u250, v250 and sp;
+- the fit to the obs at +6 h: ps, and raobs per variable and level.
+
+A science PR runs the same `ref` with its change and reports both sets of
+scores. Its last window needs obs through 2026-01-05.
+
+The baseline numbers are not here yet. The parquet archive did not yet reach
+that date when this test was added, so the `ref` runs are still to be made.
