@@ -31,6 +31,11 @@ network access, in a few seconds. `make check` runs:
   spherical areas, an isothermal atmosphere, weights computed by hand, a
   known-by-construction parquet table), not a copy of the code under test.
 
+- `tests/radiance/`: satellite radiances (`src/radiance_obs.py`) on a synthetic decoder bundle, synthetic obs
+  files and the toy model with surface fields: the operator (forward vs a written-out reference, gradient,
+  adjoint dot product, the copied files' hashes), the reader and QC, and the radiance cost's gradient gates
+  with a planted bug, through `compute_loss_4dvar` and `compute_optimal`. See docs/radiances.md (Tests).
+
 - `tests/math/`: the math gates, in float64 on a toy model
   (`toy_model.py`: a `LatentForecastModel` on an 8 x 16 grid, nonlinear in
   the latent increment, with a pressure-level geopotential the logpinterp

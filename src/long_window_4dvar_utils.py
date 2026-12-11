@@ -137,6 +137,8 @@ import torch
 import xarray
 import yaml
 
+import radiance_obs
+
 GRAV = 9.80665  # m/s^2
 RD = 287.05  # J/(kg K), dry air gas constant
 RV = 461.5  # J/(kg K), water vapor gas constant
@@ -448,10 +450,11 @@ def _resolve_observations_config(exp):
     flat `exp[...]` keys that type's own reader function expects.
     """
     observations = exp.get('observations', {}) or {}
-    unknown = set(observations) - {'psobs', 'raobs'}
+    unknown = set(observations) - {'psobs', 'raobs'} - set(radiance_obs.SENSORS)
     if unknown:
         raise ValueError(
-            f"exp.observations has unknown keys {sorted(unknown)} (expected 'psobs' and/or 'raobs')"
+            f"exp.observations has unknown keys {sorted(unknown)} (expected 'psobs', 'raobs' or "
+            f"one of the radiance sensors {list(radiance_obs.SENSORS)})"
         )
 
     psobs = observations.get('psobs', {}) or {}
@@ -478,6 +481,10 @@ def _resolve_observations_config(exp):
             ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
         )
         exp.setdefault('raobs_path', exp['obspath'])
+
+    # satellite radiances: one `observations.<sensor>` block per sensor
+    # (radiance_obs.CONFIG_KEYS), flattened to `<sensor>_<key>`
+    radiance_obs.resolve_config(exp, observations)
 
 
 def load_config(config_path='config.yml'):
@@ -659,6 +666,12 @@ def load_config(config_path='config.yml'):
     # (above) already applied the `raobs_variables` default and the
     # `raobs_path` fallback to `obspath`; this just enforces the
     # backend/variable support guard.
+    sensors = radiance_obs.enabled_sensors(exp)
+    if sensors and backend not in radiance_obs.SUPPORTED_BACKENDS:
+        raise ValueError(
+            f"observations.{sensors[0]} (radiances) is only supported for model_backend in "
+            f"{radiance_obs.SUPPORTED_BACKENDS}, got {backend!r} -- the decoders read AIFS variables"
+        )
     if exp.get('raobs_enabled', False):
         if backend not in RAOBS_SUPPORTED_BACKENDS:
             raise ValueError(
@@ -836,6 +849,9 @@ def log_window(exp, logger):
     logger.info('   obs_density_box_deg: ' + (str(exp['obs_density_box_deg']) + ' (area-weighted Jo)'
                                                if exp.get('obs_density_box_deg') else '(off)'))
     logger.info('   raobs_enabled: ' + (str(exp['raobs_variables']) if exp.get('raobs_enabled', False) else '(off, psobs only)'))
+    logger.info('   radiances: ' + (', '.join(
+        f"{s} (bundle {exp[s + '_bundle']}{', monitor only' if exp.get(s + '_monitor_only') else ''})"
+        for s in radiance_obs.enabled_sensors(exp)) or '(off)'))
     if exp['model_backend'] == 'aifs':
         pdry = _dry_mass_fixer_hpa(exp)
         logger.info('   dry_mass_fixer: ' + (f'{pdry} hPa (global-mean sp - g*tcw)' if pdry is not None else '(off)'))
@@ -2278,6 +2294,9 @@ def _resolve_loss_interp_specs(model, exp):
     # raobs observations share psobs's obs-slot grid (see get_raobs).
     if exp.get('raobs_enabled', False):
         names |= {RAOBS_VARIABLE_MODEL_BASE[v] for v in exp['raobs_variables']}
+    # the radiance operators' fields (t, q and the surface fields this model
+    # has; get_radobs checks that every field a decoder reads is there)
+    names |= {f for f in radiance_obs.model_fields(exp) if model.is_known_variable(f)}
     specs = []
     for base in sorted(names):
         if not model.is_known_variable(base):
@@ -2353,11 +2372,13 @@ def _resolve_control_mask(model, exp, n_vars, device):
 
 @torch.no_grad()
 def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, grid_interp,
-                              interp_specs, step_start=0, raobs_traj=None):
+                              interp_specs, step_start=0, raobs_traj=None, rad_trajs=None):
     """Evaluate a trajectory at every surface-pressure observation slot.
     Post-optimization diagnostics only -- no gradients anywhere here.
 
-    Returns two output grids, or three when `raobs_traj` is not None.
+    Returns `(obs_trajectory, model_trajectory, raobs_trajectory,
+    rad_trajectories)`; the last two are None when `raobs_traj` /
+    `rad_trajs` is None.
       - `model_trajectory`: the decoded model state at every 6h step, from
         `step_start` to `n_steps` inclusive (native rollout cadence).
       - `obs_trajectory`: H(x)/QC at every obs slot `j` with
@@ -2368,6 +2389,10 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
         shape of thing as `obs_trajectory` but per raobs variable base
         (`{base: {name: array}}`) -- raobs shares psobs's obs-slot grid
         (`step_lo`/`alpha`), so the same per-step loop records both.
+      - `rad_trajectories`: per radiance sensor, in `rad_trajs` order,
+        `model_equivalent` `(slot, capacity, nch)` and `screened` / `used`
+        from `radiance_obs.hx_at_time` (with each sensor's `zeta_eval`
+        emissivity control, None = 0).
 
     `step_start`: the 6h-step index `model_state` sits at. 0 for the
     background; `dt_verif // 6` for a latent analysis (valid at
@@ -2393,6 +2418,13 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     diagnostics = {}
     model_outputs = {}
     raobs_diagnostics = {base: {} for base in raobs_traj['variables']} if raobs_traj is not None else None
+    rad_diagnostics = [{} for _ in rad_trajs] if rad_trajs is not None else None
+
+    def _record_rad(j, decoded_j):
+        for rad_traj, rad_diag in zip(rad_trajs, rad_diagnostics):
+            _, model_equivalent, screened, used = radiance_obs.hx_at_time(model, decoded_j, rad_traj, grid_interp, j)
+            for name, value in {'model_equivalent': model_equivalent, 'screened': screened, 'used': used}.items():
+                rad_diag.setdefault(name, []).append(value.detach().cpu().numpy())
 
     def _record_obs(j, decoded_j):
         innovation, model_equivalent, effective_error, available, used, qc_flag = \
@@ -2437,6 +2469,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             _record_obs(j, decoded_j)
             if raobs_traj is not None:
                 _record_raobs(j, decoded_j)
+            if rad_trajs is not None:
+                _record_rad(j, decoded_j)
         decoded_prev = decoded_cur
 
     model_trajectory = {name: np.stack(v, axis=0) for name, v in model_outputs.items()}
@@ -2472,7 +2506,16 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             }
             for base, fields in raobs_diagnostics.items()
         }
-    return obs_trajectory, model_trajectory, raobs_trajectory
+    rad_trajectories = None
+    if rad_trajs is not None:
+        rad_trajectories = []
+        for rad_traj, d in zip(rad_trajs, rad_diagnostics):
+            cap, nch = rad_traj['y'].shape[1:]
+            empty = {'model_equivalent': np.empty((0, cap, nch), np.float32),
+                     'screened': np.empty((0, cap), bool), 'used': np.empty((0, cap, nch), bool)}
+            rad_trajectories.append({name: (np.stack(d[name], axis=0) if d.get(name) else empty[name])
+                                     for name in empty})
+    return obs_trajectory, model_trajectory, raobs_trajectory, rad_trajectories
 
 
 # ---------------------------------------------------------------------------
@@ -2554,7 +2597,8 @@ def _jc_z_penalty(z0, z1, w, factor):
 
 def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif_ic,
                        psobs_traj, epoch, exp, grid_interp, print_every, interp_specs,
-                       keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None):
+                       keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None,
+                       rad_trajs=None):
     """Latent-space 4D-Var cost function, with sub-6h observations.
 
     `latent_increment` lives in the model's latent space -- AIFS's hidden-
@@ -2660,6 +2704,10 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     do_print = print_every > 0 and (epoch % print_every == 0 or epoch == 1)
     Jol = [None] * n_obs
     Jraobs = [None] * n_obs if raobs_traj is not None else None
+    # rad_trajs (radiance_obs.get_radobs, the sensors in J): per sensor and
+    # slot, radiance_obs.cost_at_time on the same decoded_j; plus each
+    # sensor's emissivity-control penalty Jz (radiance_obs.zeta_penalty)
+    Jrad = [[None] * n_obs for _ in rad_trajs] if rad_trajs is not None else None
     obs_density_box_deg = float(exp.get('obs_density_box_deg', 0.0))
     # Derived from whether 'bg_used' is present, not read from exp directly:
     # compute_optimal resolves psobs_traj['bg_used']/raobs_traj['bg_used']
@@ -2788,11 +2836,22 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
             Jol[j] = _obs_term(j, decoded_j)
             if raobs_traj is not None:
                 Jraobs[j] = _raobs_term(j, decoded_j)
+            for k, rad_traj in enumerate(rad_trajs or []):
+                Jrad[k][j] = radiance_obs.cost_at_time(
+                    model, decoded_j, rad_traj, grid_interp, j,
+                    log_prefix=f"epoch {epoch}, oind {j} (t+{j * dt_obs}h)" if do_print else None)
         decoded_prev = decoded_cur
 
     J = sum(Jol)
     if raobs_traj is not None:
         J = J + sum(Jraobs)
+    for k, rad_traj in enumerate(rad_trajs or []):
+        J = J + sum(Jrad[k])
+        Jz = radiance_obs.zeta_penalty(rad_traj)
+        if Jz is not None:
+            J = J + Jz
+            if do_print:
+                print(f"epoch {epoch}, {rad_traj['sensor']} Jz = {Jz.item()} (emissivity control)")
     if jc_ref is not None:
         jc_field, bg1, bg2, jc_w, jc_factor = jc_ref   # background at jc_steps
         delta = ((jc_sp[jc_steps[1]] - bg2) - (jc_sp[jc_steps[0]] - bg1)) / 100.0   # hPa
@@ -2877,7 +2936,8 @@ def get_jb_operator(exp, model, logger):
     return _JB_CACHE[key]
 
 
-def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj=None):
+def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj=None,
+                    rad_trajs=None):
     """Optimize a latent-space increment against the ps obs.
 
     No backend's encoder/decoder is used to produce a corrected t=0
@@ -2911,6 +2971,14 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     with horizontal localization), and the loss gains Jb = jb_weight *
     ||v||^2 (no 1/2, matching Jo = sum (d/sigma_o)^2). AdamW's weight decay
     is then turned off (Jb is the regularizer) and latent_scale is unused.
+
+    `rad_trajs` (radiance_obs.get_radobs): satellite radiances. Sensors with
+    `monitor_only` are left out of the cost (scored in the diagnostics only).
+    A sensor with `emis_control: per_obs` adds a per-ob emissivity control
+    zeta (prior-std units, a fresh zero each window) as its own AdamW group
+    (lr `z_learn_rate`, held constant: not on the warmup / cosine schedule;
+    no weight decay: Jz = sum zeta^2 is its prior);
+    the best epoch's zeta is kept as `traj['zeta_best']` for the diagnostics.
     """
     logger.info('starting optimization (latent control space)...')
     lr = exp['learn_rate']
@@ -2969,10 +3037,16 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     # Set observations.psobs.frozen_qc / observations.raobs.frozen_qc:
     # True (independently) to close it off for a given run.
     model._prime_noise()  # no-op for AIFS
-    background_hx, background_model_trajectory, raobs_background_hx = compute_ps_observation_hx(
+    # radiances: the background pass below is each slot's first evaluation,
+    # so it also fixes the 'scene_cloud' per-ob errors at x_b
+    for rad_traj in rad_trajs or []:
+        rad_traj['zeta'] = rad_traj['zeta_eval'] = rad_traj['zeta_best'] = None
+    background_hx, background_model_trajectory, raobs_background_hx, rad_background_hx = compute_ps_observation_hx(
         model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-        raobs_traj=raobs_traj,
+        raobs_traj=raobs_traj, rad_trajs=rad_trajs,
     )
+    for rad_traj, rad_bg in zip(rad_trajs or [], rad_background_hx or []):
+        rad_traj['background_hx'] = rad_bg
     psobs_traj['background_hx'] = background_hx
     psobs_traj['background_model_trajectory'] = background_model_trajectory
     if exp.get('psobs_frozen_qc', False):
@@ -3082,7 +3156,19 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                     f"tendency penalty (per-level std normalized, area grid mean)")
         jcz_ref = (areaw / areaw.sum(), jcz_factor)
 
-    optimizer = torch.optim.AdamW([control], lr=lr, weight_decay=wd, betas=(beta1,beta2))
+    groups = [{'params': [control]}]
+    rad_loss = [t for t in (rad_trajs or []) if not t['monitor_only']] or None
+    zeta = {}   # sensor -> per-ob emissivity control
+    for rad_traj in rad_loss or []:
+        z = radiance_obs.init_zeta(rad_traj, device, dtype=control.dtype)
+        if z is None:
+            continue
+        zeta[rad_traj['sensor']] = z
+        groups.append({'params': [z], 'lr': rad_traj['z_learn_rate'], 'weight_decay': 0.0, 'zeta': True})
+        logger.info(f"{rad_traj['sensor']} emissivity control: per-ob zeta ({z.shape[-1]} PCs) on "
+                    f"{int(rad_traj['z_active'].sum())} land/snow/sea-ice obs, lr {rad_traj['z_learn_rate']}, "
+                    f"window channels {rad_traj['emis_channels']}")
+    optimizer = torch.optim.AdamW(groups, lr=lr, weight_decay=wd, betas=(beta1,beta2))
 
     # linear warmup/cosine decay
     # (parameters: warmup_steps, start_factor, end_factor)
@@ -3118,6 +3204,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     epoch_min = 1
     increment_best = None
     control_best = None
+    zeta_best = {sensor: None for sensor in zeta}
 
     # '_loss_latent_' kept (not '_loss_') for continuity with existing
     # loss-history file naming.
@@ -3145,7 +3232,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # B works on grid-point samples; latent_from_grid is the identity
         # for grid latents (ACE2) and the model's SHT for spectral states.
         increment = control if jb_op is None else model.latent_from_grid(jb_op(control))
-        loss, all_loss, all_loss_raobs = compute_loss_4dvar(model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp, print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj)
+        loss, all_loss, all_loss_raobs = compute_loss_4dvar(model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp, print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, rad_loss)
         if jb_op is not None:
             Jb = jb_weight * control.pow(2).sum()
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
@@ -3183,7 +3270,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # there is no known case where skip-and-continue actually helped.
         # Raising here makes that failure visible (nonzero exit, full
         # traceback) instead of silently masking a stalled optimization.
-        if not torch.isfinite(control.grad).all():
+        if not all(torch.isfinite(p.grad).all() for p in [control, *zeta.values()]):
             raise RuntimeError(
                 f'epoch={epoch}: non-finite gradient in the control -- stopping. '
                 f'This indicates a real numerical instability (e.g. an overly '
@@ -3208,6 +3295,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             epoch_min = epoch
             increment_best = increment.detach().clone()
             control_best = control.detach().clone() if jb_op is not None else None
+            for sensor, z in zeta.items():
+                zeta_best[sensor] = z.detach().clone()
         else:
             lsave.append(lsave[-1])
 
@@ -3215,6 +3304,11 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
 
         optimizer.step()
         scheduler.step()
+        # the emissivity control keeps a constant rate: its per-ob problem is
+        # small and is re-fit from zero every window
+        for group in optimizer.param_groups:
+            if group.get('zeta'):
+                group['lr'] = group['initial_lr']
         logger.info(f'epoch={epoch}, lr={scheduler.get_last_lr()[0]}, loss={loss.item()}')
 
     if increment_best is not None:
@@ -3225,6 +3319,16 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     else:
         logger.warning('no epoch improved on the background -- returning an UNCORRECTED forecast advance')
         lsave = lsave or [float('nan')]
+    for rad_traj in rad_loss or []:
+        sensor = rad_traj['sensor']
+        if sensor not in zeta:
+            continue
+        # the analysis diagnostics evaluate H with the best zeta; the live one is retired
+        rad_traj['zeta_best'], rad_traj['zeta'] = zeta_best[sensor], None
+        if zeta_best[sensor] is not None:
+            za = zeta_best[sensor][rad_traj['z_active']]
+            logger.info(f'{sensor} zeta at the analysis: rms {za.pow(2).mean().sqrt().item():.3f}, '
+                        f'|zeta| > 2 for {(za.abs() > 2).float().mean().item() * 100:.1f}% of components')
 
     # Materialize the actual corrected physical state once, under no_grad
     # (training is done -- increment_best is already detached). This is the
@@ -3292,7 +3396,8 @@ def _pad_leading(arr, n_lead, fill):
     return np.concatenate([pad, arr], axis=0)
 
 
-def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif_ic, psobs_traj, save_levs, grid_interp, logger, raobs_traj=None):
+def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif_ic, psobs_traj, save_levs, grid_interp, logger, raobs_traj=None,
+                                rad_trajs=None):
     interp_specs = _resolve_loss_interp_specs(model, exp)
     timestep_h = int(round(model.timestep.total_seconds() / 3600))
     dt_obs = exp['dt_obs']
@@ -3311,11 +3416,16 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         background = cached_background_hx
         initial_traj = psobs_traj['background_model_trajectory']
         raobs_background = raobs_traj.get('background_hx') if raobs_traj is not None else None
+        rad_background = [t['background_hx'] for t in rad_trajs] if rad_trajs is not None else None
     else:
-        background, initial_traj, raobs_background = compute_ps_observation_hx(
+        for rad_traj in rad_trajs or []:
+            rad_traj['zeta_eval'] = None   # background: z = 0
+        background, initial_traj, raobs_background, rad_background = compute_ps_observation_hx(
             model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-            raobs_traj=raobs_traj,
+            raobs_traj=raobs_traj, rad_trajs=rad_trajs,
         )
+    for rad_traj in rad_trajs or []:
+        rad_traj['zeta_eval'] = rad_traj.get('zeta_best')   # analysis: the fitted z (None without control)
 
     # The latent analysis_state is valid at input_encoded.date + dt_verif
     # (see compute_optimal). compute_ps_observation_hx starts its trajectory
@@ -3325,9 +3435,9 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
     shift_hours = (analysis_state.date - input_encoded.date).total_seconds() / 3600.0
     step_start = int(round(shift_hours / timestep_h))
     j_start = sum(1 for s in step_lo if s < step_start)
-    analysis, final_traj, raobs_analysis = compute_ps_observation_hx(
+    analysis, final_traj, raobs_analysis, rad_analysis = compute_ps_observation_hx(
         model, analysis_state, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=step_start,
-        raobs_traj=raobs_traj,
+        raobs_traj=raobs_traj, rad_trajs=rad_trajs,
     )
     analysis['model_equivalent'] = _pad_leading(analysis['model_equivalent'], j_start, np.nan)
     analysis['used'] = _pad_leading(analysis['used'], j_start, False)
@@ -3336,6 +3446,10 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         for base in raobs_traj['variables']:
             raobs_analysis[base]['model_equivalent'] = _pad_leading(raobs_analysis[base]['model_equivalent'], j_start, np.nan)
             raobs_analysis[base]['used'] = _pad_leading(raobs_analysis[base]['used'], j_start, False)
+    for rad_a in rad_analysis or []:
+        rad_a['model_equivalent'] = _pad_leading(rad_a['model_equivalent'], j_start, np.nan)
+        rad_a['screened'] = _pad_leading(rad_a['screened'], j_start, False)
+        rad_a['used'] = _pad_leading(rad_a['used'], j_start, False)
 
     available = background['available'].astype(bool)
     used = background['used'].astype(bool)
@@ -3422,6 +3536,13 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         save_raobs_diagnostics(
             exp, raobs_traj, raobs_background, raobs_analysis, valid_times, lead_hours, ofile_raobs, logger,
         )
+
+    for rad_traj, rad_b, rad_a in zip(rad_trajs or [], rad_background or [], rad_analysis or []):
+        ofile_rad = (
+            exp['path_output'] + exp['date'] + f"_{rad_traj['sensor']}_diagnostics_" + exp['window_name'] + 'h'
+            + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
+        )
+        radiance_obs.save_diagnostics(exp, rad_traj, rad_b, rad_a, valid_times, lead_hours, ofile_rad, logger)
 
     ofile2 = exp['path_output'] + exp['date'] + '_control_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
     ofile3 = exp['path_output'] + exp['date'] + '_optimal_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
