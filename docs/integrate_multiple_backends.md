@@ -1935,6 +1935,67 @@ cycles; H100 against the original MI300x run):
 - The differences are the bf16 arithmetic of the two GPUs over the 5-day
   rollout.
 
+## Hydrostatic hand-off for T1: `z_rebuild` and `hydrostatic_z` (2026-12)
+
+**Use it for:** 37-level T1 (aifs-r2-t1) cycling. It is our best cycled
+configuration H2iRZ on feature/lwatms, ported here. It is an alternative to
+the hydrostatic analysis reset above (`hydrostatic_rebuild_z`,
+`reset_sp_from_z`), not meant to be combined with it. Both settings are
+AIFS-only and off by default.
+
+**Why:** in long T1 cycling the model's z decouples from its own T. North of
+65N the z500 error reaches +14 to +25 m while T implies +2 to +3 m, and z
+zig-zags from level to level. Its sp drifts to ~30 hPa rms of grid-scale noise.
+No observation constrains either directly: the ps obs see only the low-level
+z, and radiances and radiosondes see T and q.
+
+**What it does:**
+- **`z_rebuild`** acts on the background at each new analysis time, before
+  the minimization, on every input time level (`src/hydrostatic_rebuild.py`,
+  `rebuild_hydrostatic_state`):
+  - z becomes hydrostatic from T and q: Tv = T (1 + 0.608 q) as a PCHIP
+    cubic in ln p, integrated exactly.
+  - It is anchored at the lowest level whose z is above the orography (chosen
+    by z, not by the unreliable sp). Below-ground levels keep their values:
+    rewriting them shocked the model over high terrain.
+  - A static ERA5 residual is subtracted per level and 5-degree latitude band
+    (`correction`, `data/zrebuild/`). This is mostly the tropical tropopause
+    layer, which 37 levels under-resolve.
+  - Above `top_hpa` (100) the model's own thicknesses are kept.
+  - sp becomes the log-p interpolation of the rebuilt z at the orography
+    (`sp: True`), the ps-obs operator at every grid point.
+  - Method error on ERA5 before the correction: 0.8 / 1.3 / 3.0 m at
+    500 / 250 / 100 hPa; sp from the rebuilt z is 0.23 hPa from ERA5 sp.
+- **`hydrostatic_z`** acts inside the minimization. At the injection step and
+  at every weak-constraint correction step, the z increment on the levels
+  above the lowest is diagnosed from the t, q increment:
+  z_a(p_k) = z_b(p_k) + dz(p_0) + Σ_{j<k} R_d d(Tv_mean_j) ln(p_j / p_{j+1}).
+  The background's own hydrostatic residual and the lowest level's z increment
+  (tied to sp) are kept. The gradient flows through t and q. This changes the
+  cost function.
+
+**Results** (feature/lwatms, T1, 2015, 365 daily cycles, 96-h windows, weak
+constraint, ps + radiosondes + ATMS + IASI; H2iR without and H2iRZ with both
+settings):
+
+| year, global rms vs ERA5 | H2iR | H2iRZ |
+|---|---|---|
+| background z500 (m) | 11.78 | 6.78 |
+| analysis z500 (m) | 11.68 | 6.49 |
+| background z500 north of 65N (m) | 21.63 | 7.05 |
+| background sp (hPa) | 13.15 | 0.76 |
+| background t850 (K) | 1.02 | 0.90 |
+| held-out AMSU-A ch 5 O-B (K) | 0.534 | 0.474 |
+
+**Tests:**
+- `tests/unit/test_hydrostatic_rebuild.py`: exact isothermal columns, identity
+  on a hydrostatic state, `top_hpa`, `sp_from_z`, the correction table, and the
+  packed-state wrapper.
+- `tests/math/test_hydrostatic_z.py`: the increment becomes hydrostatic; finite
+  differences through the cost for the increment and the corrections (~2e-9),
+  with a planted bug (gradient without the t, q to z path, 0.25); the analysis
+  from `compute_optimal`.
+
 ## Known gaps / next steps
 
 - **`compile_wrapper: True` crashes on the second cycle of a multi-cycle

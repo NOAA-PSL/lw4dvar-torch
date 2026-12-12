@@ -615,6 +615,27 @@ exp:
   #reset_sp_from_z: True
   #hydrostatic_p_top: 100.   # hPa (default 100)
 
+  # Hydrostatic hand-off for the 37-level T1 model (docs/integrate_multiple_backends.md,
+  # "Hydrostatic hand-off"; AIFS only; both default off). An alternative to
+  # hydrostatic_rebuild_z / reset_sp_from_z above, not meant to be combined with them.
+  # z_rebuild: at each new analysis time, before the minimization, the
+  #   background's z on every input time level is rebuilt from its T and q
+  #   (PCHIP Tv in ln p, anchored at the lowest level above the orography;
+  #   below-ground levels kept), minus a static ERA5-fitted residual per level
+  #   and latitude band (correction), with the model's own thicknesses above
+  #   top_hpa; sp (default True) becomes the log-p interpolation of that z.
+  #   In long T1 cycling z otherwise decouples from T and sp drifts to ~30 hPa rms.
+  #z_rebuild:
+  #  correction: data/zrebuild/zrebuild_corr_era5_2016.json
+  #  top_hpa: 100
+  #  sp: True
+  # hydrostatic_z: inside the minimization, the z increment of the
+  #   window-start increment and of every weak-constraint correction is
+  #   diagnosed from its t, q increment on the levels above the lowest (the
+  #   background's own hydrostatic residual is kept), so the analysis adds no
+  #   unbalanced z. Changes the cost function.
+  #hydrostatic_z: True
+
   # atmo_chunk_size: FCN3 ONLY (default 2, meaningless for AIFS/Aurora). How
   # many of FCN3's 13 atmospheric pressure-level groups are pushed through
   # the encoder/decoder in one call at a time, instead of all 13 at once --
