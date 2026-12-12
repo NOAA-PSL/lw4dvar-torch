@@ -151,8 +151,11 @@ comparator and the mini-ACE2 tolerance routing have their own unit tests
   obs type. Run with `sbatch slurm/run_golden_aifs_t1tend2z.sh check`;
   bitwise reproducible on the H100s, so compared to 1e-6. It also has a
   December 2025 reference cycling run, the score baseline for science PRs.
-  See `docs/golden_t1tend2z.md`. Its CPU part (both configs pass config
-  validation) is in `make check`.
+  Its reference run's configs are tracked as
+  `configs/config_golden_aifs_t1tend2z_{ps,all}.yml`, the starting point for
+  experiments. See `docs/golden_t1tend2z.md`. Its CPU part is in `make
+  check`: both configs pass config validation, and the tracked configs match
+  the harness.
 
 The config saved in each file is the test's input config. The solver
 applies its defaults where it reads each key, so there is no resolved

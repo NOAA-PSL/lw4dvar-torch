@@ -35,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -155,6 +156,60 @@ def config(workdir, variant, ckpt, overrides=None):
     with open(path, 'w') as f:
         yaml.safe_dump({'exp': exp, 'windows': windows}, f, sort_keys=False)
     return path, exp, windows
+
+
+REF_OVERRIDES = {'n_init': REF_CYCLES, 'print_every': 10}   # ref: print_every 10 keeps a month's log small
+
+
+def tracked_config_path(variant):
+    return os.path.join(REPO_ROOT, 'configs', f'config_golden_aifs_t1tend2z_{variant}.yml')
+
+
+_TRACKED_HEADER = """\
+# The T1-TEND2Z golden reference run, variant `{variant}`: December 2025 ({n} 6-h cycles from {sdate}).
+# Written by `python tests/gpu/aifs_t1tend2z_golden.py configs` from the test harness
+# (tests/gpu/aifs_t1tend2z_golden.py); a CPU test in `make check` fails if the two differ, so change the
+# harness and rewrite this file, never edit it by hand. See docs/golden_t1tend2z.md.
+#
+# The starting point for an experiment against the baseline (a new observing system, an algorithm
+# change): copy it, give the copy its own exp_name (and rpath, read only to restart a run: the output
+# directory ./output/<exp_name>/), change what the experiment changes, then
+#   AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \\
+#       sbatch -t 30:00:00 slurm/run_aifs3.sh configs/<your copy>.yml
+#   python diagnostics/score_cycling.py output/<exp_name> scores.json \\
+#       --era5 {era5} \\
+#       --era5-sfc {era5_sfc}
+# and compare scores.json with the baseline's (docs/golden_t1tend2z.md). Run it on an H100.
+"""
+
+
+def tracked_config(variant):
+    """The `ref` run's config as a standalone, user-runnable config:
+    outputs under ./output/, machine paths at their defaults (not the
+    LW4DVAR_* overrides). Returns (exp, windows)."""
+    saved = {k: os.environ.pop(k) for k in ('LW4DVAR_PREPBUFR_PARQUET', 'LW4DVAR_T1TEND2Z_ZARRS')
+             if k in os.environ}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, exp, windows = config(tmp, variant, CHECKPOINT['path'], {'exp': dict(REF_OVERRIDES)})
+    finally:
+        os.environ.update(saved)
+    exp.update({'exp_name': f'golden_aifs_t1tend2z_{variant}_ref', 'path_output': './output/',
+                'rpath': f'./output/golden_aifs_t1tend2z_{variant}_ref/'})   # read only with restart: True
+    return exp, windows
+
+
+def write_tracked_configs():
+    for variant in VARIANTS:
+        exp, windows = tracked_config(variant)
+        zp = exp['aifs_zarr_paths']
+        header = _TRACKED_HEADER.format(variant=variant, n=REF_CYCLES, sdate=SDATE,
+                                        era5=zp['era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr'],
+                                        era5_sfc=zp['era5-o96-1979-2023-6h-v8.zarr'])
+        with open(tracked_config_path(variant), 'w') as f:
+            f.write(header)
+            yaml.safe_dump({'exp': exp, 'windows': windows}, f, sort_keys=False)
+        print(f'wrote {tracked_config_path(variant)}')
 
 
 def run(workdir, variant, ckpt, overrides=None, timeout=3 * 3600):
@@ -319,26 +374,29 @@ def main(argv=None):
     regen: run each variant and rewrite its golden file (on an H100 only).
     ref:   the reference cycling run of each variant (--cycles, default 124: December 2025), scored
            against ERA5 and the obs by diagnostics/score_cycling.py into DIR/VARIANT/scores.json;
-           --workdir is required (the run's outputs are kept)."""
+           --workdir is required (the run's outputs are kept).
+    configs: rewrite configs/config_golden_aifs_t1tend2z_{ps,all}.yml (the ref run's configs, the
+           starting point for experiments); no GPU needed."""
     import argparse
-    import tempfile
     sys.path[:0] = [os.path.join(REPO_ROOT, 'src'), os.path.join(REPO_ROOT, 'tests', 'golden')]
     from golden_compare import compare, report
 
     ap = argparse.ArgumentParser(description=main.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('mode', choices=['check', 'regen', 'ref'])
+    ap.add_argument('mode', choices=['check', 'regen', 'ref', 'configs'])
     ap.add_argument('variants', nargs='*', default=list(VARIANTS))
     ap.add_argument('--workdir', help='keep the runs here (default for check/regen: a temporary directory)')
     ap.add_argument('--cycles', type=int, default=REF_CYCLES, help='ref: number of 6-h cycles')
     a = ap.parse_args(argv)
+    if a.mode == 'configs':
+        write_tracked_configs()
+        return 0
     if a.mode == 'ref' and not a.workdir:
         ap.error('ref needs --workdir')
     ckpt = checkpoint_path()
     failed = False
     for variant in a.variants:
         workdir = os.path.join(a.workdir, variant) if a.workdir else tempfile.mkdtemp(prefix=f'golden_{variant}_')
-        # ref: print_every 10 keeps the log of a month of cycles small (it only sets what is printed)
-        overrides = {'exp': {'n_init': a.cycles, 'print_every': 10}} if a.mode == 'ref' else None
+        overrides = {'exp': {**REF_OVERRIDES, 'n_init': a.cycles}} if a.mode == 'ref' else None
         rc, log, exp, windows, out = run(workdir, variant, ckpt, overrides,
                                          timeout=None if a.mode == 'ref' else 3 * 3600)
         if rc != 0:

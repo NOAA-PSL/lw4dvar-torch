@@ -15,6 +15,7 @@ Files:
 | `tests/gpu/aifs_t1tend2z_golden.py` | configs, run, summary, tolerance; CLI `check` / `regen` / `ref` |
 | `tests/gpu/test_golden_aifs_t1tend2z.py` | the pytest wrapper (marker `gpu`); its CPU config test is in `make check` |
 | `tests/data/golden/aifs_t1tend2z_{ps,all}.json` | the golden summaries |
+| `configs/config_golden_aifs_t1tend2z_{ps,all}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
 | `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa H100 |
 | `diagnostics/score_cycling.py` | scores a cycled run against ERA5 and the obs |
 
@@ -128,8 +129,44 @@ with `diagnostics/score_cycling.py` into `DIR/<variant>/scores.json`:
   t250, t50, q850, u250, v250 and sp;
 - the fit to the obs at +6 h: ps, and raobs per variable and level.
 
-A science PR runs the same `ref` with its change and reports both sets of
-scores. Its last window needs obs through 2026-01-05.
+A science PR runs the same month with its change and reports both sets of
+scores (next section). Its last window needs obs through 2026-01-05.
 
 The baseline numbers are not here yet. The parquet archive did not yet reach
 that date when this test was added, so the `ref` runs are still to be made.
+
+## Running an experiment against the baseline
+
+`configs/config_golden_aifs_t1tend2z_ps.yml` and `..._all.yml` are the
+reference run's configs as standalone configs: December 2025, outputs under
+`./output/<exp_name>/`. The harness writes them, so they can't drift from
+what the test and the `ref` run use. A CPU test in `make check` fails if
+they differ. After changing the harness, rewrite them (no GPU needed):
+
+```
+python tests/gpu/aifs_t1tend2z_golden.py configs
+```
+
+Never edit them by hand. For an experiment (a new observing system, an
+algorithm change):
+
+1. Copy the variant that fits: `ps` for a change judged on surface pressure
+   alone, `all` otherwise.
+2. Give the copy its own `exp_name`. `rpath` is read only to restart a run;
+   point it at the copy's own output directory.
+3. Change what the experiment changes, and nothing else.
+4. Run it on an H100 and score it:
+
+   ```
+   AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \
+       sbatch -t 30:00:00 slurm/run_aifs3.sh configs/<copy>.yml
+   python diagnostics/score_cycling.py output/<exp_name> scores.json \
+       --era5 /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-37lev-2025-11-25T00-2026-01-10T18-s4.zarr \
+       --era5-sfc /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-v8like-2025-11-25T00-2026-01-10T18.zarr
+   ```
+
+5. Compare `scores.json` with the baseline's.
+
+Run experiment configs from untracked copies, as with any one-off config.
+If the change becomes the new default, it goes into the harness's
+`config()`. Then regenerate the golden files and these configs.
