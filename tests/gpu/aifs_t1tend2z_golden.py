@@ -1,0 +1,430 @@
+"""The T1-TEND2Z golden runs (GPU, Ursa): their configs, the run itself
+(src/long_window_4dvar.py in a subprocess, as a user runs it) and the golden
+summary of their outputs. Shared by tests/gpu/test_golden_aifs_t1tend2z.py
+and `python tests/gpu/aifs_t1tend2z_golden.py {run,check,regen}`.
+
+Two variants, both two 6-h cycles from 2025-12-01T00 (recent enough for
+modern instruments) with the settings of our Jan-Jun 2015 T1-TEND2Z
+cycling (5-day window, 50 iterations, obs-density Jo weights,
+jc_ps_weight 25, the hydrostatic reset of each analysis):
+  * `ps`: surface pressure only;
+  * `all`: every observation type the solver assimilates (now surface
+    pressure and radiosonde t, u, v, q). A PR that adds an observation type
+    adds it here and regenerates `all`'s golden file.
+
+The model is T1-TEND2Z (37-level O96 AIFS, step 100000), pinned by sha256.
+It runs in bf16 on the GPU, but on Ursa's H100 NVL repeat runs are bitwise
+identical (same GPU and across nodes), so `tolerance` is tight; the golden
+files are from u1-h100 and other GPUs (MI300x) are not expected to match.
+
+Machine-specific inputs, overridable by environment variables:
+  LW4DVAR_T1TEND2Z_CKPT     the checkpoint (sha256-checked)
+  LW4DVAR_PREPBUFR_PARQUET  the normalized PREPBUFR parquet archive (2025-12 on)
+  LW4DVAR_T1TEND2Z_ZARRS    the directory of the 2024+ O96 zarrs (ZARRS)
+ICs, verification and forcings are read as from the checkpoint's training
+zarrs (training_zarr.py), but those end in 2023: `aifs_zarr_paths` swaps in
+S. Frolov's extensions for 2024-01-01..2026-12-05, built with the same
+recipes from ARCO-ERA5 (v8ext rebuilds the v8 variables T1-TEND2Z selects).
+See docs/golden_t1tend2z.md.
+"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta
+
+import numpy as np
+import xarray as xr
+import yaml
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+GOLDEN_DIR = os.path.join(REPO_ROOT, 'tests', 'data', 'golden')
+VARIANTS = ('ps', 'all')
+
+CHECKPOINT = {
+    'name': 't1-tend2z-step100000-inference.ckpt',
+    'path': '/scratch4/BMC/gsienkf/whitaker/golden/t1-tend2z-step100000-inference.ckpt',
+    'sha256': '38aaed988db52bbb1e3a2f243102e2d23979a32ece0aaba2730d85464104ab64',
+}
+PARQUET = '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_parquet'
+SDATE, N_CYCLES, WINDOW_H, EPOCHS = '2025-12-01T00', 2, 120, 50
+# S. Frolov's extensions of the checkpoint's training zarrs, 2024-01-01T00..2026-12-05T18 (same recipes;
+# v8ext rebuilds v8's variables from ARCO-ERA5; docs/golden_t1tend2z.md)
+ZARRS = '/scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks'
+ZARR_SPAN = '2024-01-01T00-2026-12-05T18'
+# the checkpoint's training zarrs (by base name) -> their 2024+ extensions under ZARRS
+ZARR_STANDINS = {
+    'era5-o96-1979-2023-6h-v8.zarr': f'era5-o96-v8ext-{ZARR_SPAN}.zarr',
+    'era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr': f'era5-o96-37lev-{ZARR_SPAN}-s4.zarr',
+    'era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr': f'era5-o96-stl1-{ZARR_SPAN}.zarr',
+}
+CYCLE_DATES = tuple((datetime.strptime(SDATE, '%Y-%m-%dT%H') + timedelta(hours=6 * k)).strftime('%Y-%m-%dT%H')
+                    for k in range(N_CYCLES))
+REF_CYCLES = 124   # the reference run: December 2025 (one month of 6-h cycles from SDATE)
+# analysis-forecast fields summarized at each output time: (file variable, level or None)
+FORECAST_FIELDS = (('z', 500), ('t', 850), ('u', 250), ('q', 850), ('sp', None))
+
+
+def zarr_paths():
+    """`exp.aifs_zarr_paths`: the checkpoint's training zarrs -> their 2024+ extensions."""
+    root = os.environ.get('LW4DVAR_T1TEND2Z_ZARRS', ZARRS)
+    return {name: os.path.join(root, standin) for name, standin in ZARR_STANDINS.items()}
+
+
+def golden_path(variant):
+    return os.path.join(GOLDEN_DIR, f'aifs_t1tend2z_{variant}.json')
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def checkpoint_path(verify=True):
+    path = os.environ.get('LW4DVAR_T1TEND2Z_CKPT', CHECKPOINT['path'])
+    if verify:
+        got = _sha256(path)
+        assert got == CHECKPOINT['sha256'], f"{path}: sha256 {got} != pinned {CHECKPOINT['sha256']}"
+    return path
+
+
+def config(workdir, variant, ckpt, overrides=None):
+    """Write the variant's config under workdir; returns (path, exp, windows).
+    `overrides` ({'exp': {...}, 'windows': {...}}) is for planted-change checks."""
+    if variant not in VARIANTS:
+        raise ValueError(f'variant must be one of {VARIANTS}, got {variant!r}')
+    observations = {'psobs': {
+        'path': os.environ.get('LW4DVAR_PREPBUFR_PARQUET', PARQUET), 'nobs_max': 15000, 'use_source_error': True,
+    }}
+    if variant == 'all':
+        # the settings established for AIFS (docs/integrate_multiple_parquetobs_history.md): all four
+        # variables, dt_obs/2 time window; error tables, QC and drift corrections at their defaults
+        observations['raobs'] = {
+            'enabled': True,
+            'variables': ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
+            'time_tolerance_hours': 3.0,
+        }
+    out = os.path.join(str(workdir), 'output') + '/'
+    exp = {
+        'model_backend': 'aifs',
+        'nhrs_back': 48,
+        'restart': False,
+        'rpath': out + 'restart/',
+        'observations': observations,
+        'ic_suffix': f'{WINDOW_H}h_{EPOCHS}it',
+        'sdate': SDATE,
+        'n_init': N_CYCLES,
+        'dt_init': 6,
+        'save_levs': [1000, 850, 500, 250, 50],
+        'cycle': True,
+        'hydrostatic_rebuild_z': True,
+        'reset_sp_from_z': True,
+        'exp_name': f'golden_aifs_t1tend2z_{variant}',
+        'model_name': os.path.basename(ckpt),
+        'path_model': os.path.dirname(os.path.abspath(ckpt)) + '/',
+        'aifs_config': 'backends/aifs/aifs_inference_aifs37.yaml',
+        'aifs_ic_source': 'training_zarr',
+        'aifs_zarr_paths': zarr_paths(),
+        'device': 'cuda',
+        'path_output': out,
+        'print_every': 1,
+        'oberrstart': -1,
+        'oberrdeltaperday': 0,
+        'control_variables': ['u', 'v', 't', 'z', 'q', 'sp', 'msl', '2t', '2d', '10u', '10v', 'tcw'],
+        'checkpoint_stride': 0,
+        'obs_density_box_deg': 10.,
+        'jc_ps_weight': 25,
+        'reset_skt_ocean': True,
+        'skt_ocean_lsm_threshold': 0.5,
+    }
+    windows = {str(WINDOW_H // 24): {
+        'n_verif': WINDOW_H // 6, 'dt_verif': 6, 'dt_obs': 6,
+        'learn_rate': 2.0e-3, 'weight_decay': 1.0e-3, 'max_epoch': EPOCHS,
+        'warmup_steps': 10, 'start_factor': 0.1, 'end_factor': 1.0,
+        'bg_check': 4., 'zthresh': 500., 'zconst': 0.003, 'suffix': '',
+    }}
+    for key, target in (('exp', exp), ('windows', windows[str(WINDOW_H // 24)])):
+        target.update((overrides or {}).get(key, {}))
+    os.makedirs(str(workdir), exist_ok=True)
+    path = os.path.join(str(workdir), f'config_golden_aifs_t1tend2z_{variant}.yml')
+    with open(path, 'w') as f:
+        yaml.safe_dump({'exp': exp, 'windows': windows}, f, sort_keys=False)
+    return path, exp, windows
+
+
+REF_OVERRIDES = {'n_init': REF_CYCLES, 'print_every': 10}   # ref: print_every 10 keeps a month's log small
+
+
+def tracked_config_path(variant):
+    return os.path.join(REPO_ROOT, 'configs', f'config_golden_aifs_t1tend2z_{variant}.yml')
+
+
+_TRACKED_HEADER = """\
+# The T1-TEND2Z golden reference run, variant `{variant}`: December 2025 ({n} 6-h cycles from {sdate}).
+# Written by `python tests/gpu/aifs_t1tend2z_golden.py configs` from the test harness
+# (tests/gpu/aifs_t1tend2z_golden.py); a CPU test in `make check` fails if the two differ, so change the
+# harness and rewrite this file, never edit it by hand. See docs/golden_t1tend2z.md.
+#
+# The starting point for an experiment against the baseline (a new observing system, an algorithm
+# change): copy it, give the copy its own exp_name (and rpath, read only to restart a run: the output
+# directory ./output/<exp_name>/), change what the experiment changes, then
+#   AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \\
+#       sbatch -t 15:00:00 slurm/run_aifs3.sh configs/<your copy>.yml
+#   python diagnostics/score_cycling.py output/<exp_name> scores.json \\
+#       --era5 {era5} \\
+#       --era5-sfc {era5_sfc}
+# and compare scores.json with the baseline's (docs/golden_t1tend2z.md). Run it on an H100.
+"""
+
+
+def tracked_config(variant):
+    """The `ref` run's config as a standalone, user-runnable config:
+    outputs under ./output/, machine paths at their defaults (not the
+    LW4DVAR_* overrides). Returns (exp, windows)."""
+    saved = {k: os.environ.pop(k) for k in ('LW4DVAR_PREPBUFR_PARQUET', 'LW4DVAR_T1TEND2Z_ZARRS')
+             if k in os.environ}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, exp, windows = config(tmp, variant, CHECKPOINT['path'], {'exp': dict(REF_OVERRIDES)})
+    finally:
+        os.environ.update(saved)
+    exp.update({'exp_name': f'golden_aifs_t1tend2z_{variant}_ref', 'path_output': './output/',
+                'rpath': f'./output/golden_aifs_t1tend2z_{variant}_ref/'})   # read only with restart: True
+    return exp, windows
+
+
+def write_tracked_configs():
+    for variant in VARIANTS:
+        exp, windows = tracked_config(variant)
+        zp = exp['aifs_zarr_paths']
+        header = _TRACKED_HEADER.format(variant=variant, n=REF_CYCLES, sdate=SDATE,
+                                        era5=zp['era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr'],
+                                        era5_sfc=zp['era5-o96-1979-2023-6h-v8.zarr'])
+        with open(tracked_config_path(variant), 'w') as f:
+            f.write(header)
+            yaml.safe_dump({'exp': exp, 'windows': windows}, f, sort_keys=False)
+        print(f'wrote {tracked_config_path(variant)}')
+
+
+def run(workdir, variant, ckpt, overrides=None, timeout=3 * 3600):
+    """Run the solver. Returns (returncode, log, exp, windows, output directory)."""
+    cfg, exp, windows = config(workdir, variant, ckpt, overrides)
+    proc = subprocess.run([sys.executable, '-u', 'src/long_window_4dvar.py', cfg], cwd=REPO_ROOT,
+                          capture_output=True, text=True, timeout=timeout)
+    log = proc.stdout + proc.stderr
+    with open(os.path.join(str(workdir), 'run.log'), 'w') as f:
+        f.write(log)
+    return proc.returncode, log, exp, windows, os.path.join(exp['path_output'], exp['exp_name'])
+
+
+
+def tolerance(path):
+    """(rtol, atol) for a summary value, by its path.
+
+    Measured on Ursa H100 NVL (2015-01-01T00, 2 cycles; docs/golden_t1tend2z.md):
+    repeat runs on the same GPU and on two different nodes gave bitwise-identical
+    summaries for both variants, so the tolerance only has to absorb
+    last-digit rounding in the JSON round trip. Planted changes (bg_check 4 -> 3.5,
+    learning rate +1%) move the least sensitive values (area-mean z500 and sp of
+    the analysis forecast) by ~2e-5 relative and the cost by 2e-2 to 2e-1, so
+    rtol 1e-6 catches both. Obs counts stay exact (rtol * count < 1). A software
+    stack change (torch, CUDA, cuDNN, driver) may break bitwise reproducibility:
+    then regenerate the golden files and say so in the PR, do not loosen this."""
+    if path.startswith('/config') or path.startswith('/checkpoint_sha256'):
+        return 0.0, 0.0
+    return 1e-6, 0.0
+
+
+def _portable(exp):
+    """The run's config without its machine-specific paths; the checkpoint
+    under its pinned name."""
+    exp = {k: v for k, v in exp.items() if not k.startswith('path') and k not in ('rpath', 'aifs_zarr_paths')}
+    exp['model_name'] = CHECKPOINT['name']
+    exp['observations'] = {name: {k: v for k, v in o.items() if k != 'path'}
+                           for name, o in exp['observations'].items()}
+    return exp
+
+
+def _weighted_stats(v, w):
+    mean = (v * w).sum(axis=-1)
+    std = np.sqrt((((v - mean[..., None]) ** 2) * w).sum(axis=-1))
+    return mean, std
+
+
+def _stats(x):
+    return (float(x.mean()) if x.size else None, float(np.sqrt((x ** 2).mean())) if x.size else None)
+
+
+def _ps_obs(path):
+    obs = {}
+    with xr.open_dataset(path) as ds:
+        ob = ds['surface_pressure_observation'].values.astype(np.float64)
+        for kind, used_var in (('background', 'surface_pressure_used'),
+                               ('analysis', 'surface_pressure_analysis_used')):
+            hx = ds[f'surface_pressure_{kind}'].values.astype(np.float64)
+            used = ds[used_var].values.astype(bool)
+            stats = [_stats((ob[j] - hx[j])[used[j]]) for j in range(len(ob))]
+            obs[kind] = {'used': used.sum(axis=1).tolist(),
+                         'innov_mean': [m for m, _ in stats], 'innov_rms': [r for _, r in stats]}
+        obs['available'] = ds['surface_pressure_available'].values.astype(bool).sum(axis=1).tolist()
+        qc = ds['surface_pressure_qc_flag'].values
+        obs['qc_flag_counts'] = {str(f): (qc == f).sum(axis=1).tolist() for f in np.unique(qc)}
+    return obs
+
+
+def _raobs(path):
+    """Per variable and pressure level, over the window: obs available and
+    used, and mean and rms O-B and O-A of the used obs."""
+    out = {}
+    with xr.open_dataset(path) as ds:
+        for base in sorted({v[:-len('_omb')] for v in ds.data_vars if v.endswith('_omb')}):
+            levels = ds[f'level_{base}'].values
+            avail = ds[f'{base}_available'].values.astype(bool)
+            used_b = ds[f'{base}_used'].values.astype(bool)
+            used_a = ds[f'{base}_analysis_used'].values.astype(bool)
+            omb = ds[f'{base}_omb'].values.astype(np.float64)
+            oma = ds[f'{base}_oma'].values.astype(np.float64)
+            d = {'levels': [float(p) for p in levels], 'available': [], 'background': {}, 'analysis': {}}
+            for kind, used, dep in (('background', used_b, omb), ('analysis', used_a, oma)):
+                rows = [_stats(dep[:, i][used[:, i]]) for i in range(len(levels))]
+                d[kind] = {'used': [int(used[:, i].sum()) for i in range(len(levels))],
+                           'innov_mean': [m for m, _ in rows], 'innov_rms': [r for _, r in rows]}
+            d['available'] = [int(avail[:, i].sum()) for i in range(len(levels))]
+            out[base] = d
+    return out
+
+
+def _forecast(path):
+    out = {}
+    with xr.open_dataset(path) as ds:
+        lat = ds['latitude'].values
+        from forecast_model import area_weights_from_lats
+        w = area_weights_from_lats(lat)
+        w = w / w.sum()
+        for name, level in FORECAST_FIELDS:
+            da = ds[name]
+            if level is not None:
+                da = da.sel({f'level_{name}': level})
+            v = da.values.astype(np.float64)                  # (time, values)
+            assert v.shape[-1] == w.shape[0], (name, v.shape, w.shape)
+            mean, std = _weighted_stats(v, w)
+            out[f'{name}{level or ""}'] = {'mean': mean.tolist(), 'std': std.tolist()}
+    return out
+
+
+_Z500 = re.compile(r'^z500err (bg\(t0\)|before|after) (\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)', re.M)
+_HYD_Z = re.compile(r'hydrostatic_adjust: z rebuild change rms \(m\) (.*)$', re.M)
+_HYD_SP = re.compile(r'hydrostatic_adjust: sp reset change rms (\S+) hPa', re.M)
+
+
+def log_metrics(log):
+    """Per cycle (in order): the z500 rms errors against ERA5 the driver
+    prints (NH, tropics, SH, global; background at t0, background and
+    analysis at t0 + 6 h) and the hydrostatic reset's rms changes."""
+    z = {}
+    for label, date, *vals in _Z500.findall(log):
+        z.setdefault(label.replace('(t0)', '_t0'), []).append([float(v) for v in vals])
+    hyd_z = [{k: float(v) for k, v in zip(m.split()[::2], m.split()[1::2])} for m in _HYD_Z.findall(log)]
+    hyd_sp = [float(v) for v in _HYD_SP.findall(log)]
+    return {'z500err': z, 'hydrostatic_z_change_rms': hyd_z, 'hydrostatic_sp_change_rms': hyd_sp}
+
+
+def summarize(exp, windows, out, log):
+    """The golden summary: per cycle, the cost history (total and Jo per obs
+    slot at the first and last epoch), the obs diagnostics, and area-weighted
+    mean and std of a few analysis-forecast fields per output time; plus the
+    z500 errors and hydrostatic-reset changes from the log."""
+    cycles = []
+    for date in CYCLE_DATES:
+        stem = os.path.join(out, f'{date}_%s_{WINDOW_H}h_{EPOCHS}it')
+        with open(stem % 'loss_latent' + '.json') as f:
+            history = json.load(f)
+        c = {
+            'date': date,
+            'loss': [h['loss'] for h in history],
+            'jo_per_slot_first': history[0]['all_loss'],
+            'jo_per_slot_last': history[-1]['all_loss'],
+            'obs': {'psobs': _ps_obs(stem % 'observation_diagnostics' + '.nc')},
+            'analysis_forecast': _forecast(stem % 'optimal_forecast' + '.nc'),
+        }
+        if history[0].get('all_loss_raobs') is not None:
+            c['jo_raobs_per_slot_first'] = history[0]['all_loss_raobs']
+            c['jo_raobs_per_slot_last'] = history[-1]['all_loss_raobs']
+        if os.path.exists(stem % 'raobs_diagnostics' + '.nc'):
+            c['obs']['raobs'] = _raobs(stem % 'raobs_diagnostics' + '.nc')
+        cycles.append(c)
+    return {
+        'config': {'exp': _portable(exp), 'windows': windows},
+        'checkpoint_sha256': CHECKPOINT['sha256'],
+        'cycles': cycles,
+        'log': log_metrics(log),
+    }
+
+
+def main(argv=None):
+    """python tests/gpu/aifs_t1tend2z_golden.py MODE [VARIANT ...] [--workdir DIR] [--cycles N]
+
+    check: run each variant (2 cycles) and compare with its golden file; exit 1 on a mismatch.
+    regen: run each variant and rewrite its golden file (on an H100 only).
+    ref:   the reference cycling run of each variant (--cycles, default 124: December 2025), scored
+           against ERA5 and the obs by diagnostics/score_cycling.py into DIR/VARIANT/scores.json;
+           --workdir is required (the run's outputs are kept).
+    configs: rewrite configs/config_golden_aifs_t1tend2z_{ps,all}.yml (the ref run's configs, the
+           starting point for experiments); no GPU needed."""
+    import argparse
+    sys.path[:0] = [os.path.join(REPO_ROOT, 'src'), os.path.join(REPO_ROOT, 'tests', 'golden')]
+    from golden_compare import compare, report
+
+    ap = argparse.ArgumentParser(description=main.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('mode', choices=['check', 'regen', 'ref', 'configs'])
+    ap.add_argument('variants', nargs='*', default=list(VARIANTS))
+    ap.add_argument('--workdir', help='keep the runs here (default for check/regen: a temporary directory)')
+    ap.add_argument('--cycles', type=int, default=REF_CYCLES, help='ref: number of 6-h cycles')
+    a = ap.parse_args(argv)
+    if a.mode == 'configs':
+        write_tracked_configs()
+        return 0
+    if a.mode == 'ref' and not a.workdir:
+        ap.error('ref needs --workdir')
+    ckpt = checkpoint_path()
+    failed = False
+    for variant in a.variants:
+        workdir = os.path.join(a.workdir, variant) if a.workdir else tempfile.mkdtemp(prefix=f'golden_{variant}_')
+        overrides = {'exp': {**REF_OVERRIDES, 'n_init': a.cycles}} if a.mode == 'ref' else None
+        rc, log, exp, windows, out = run(workdir, variant, ckpt, overrides,
+                                         timeout=None if a.mode == 'ref' else 3 * 3600)
+        if rc != 0:
+            print(f'{variant}: the run failed (rc {rc}); log in {workdir}/run.log\n{log[-4000:]}')
+            failed = True
+            continue
+        if a.mode == 'ref':
+            scores = os.path.join(workdir, 'scores.json')
+            rc = subprocess.run([sys.executable, os.path.join(REPO_ROOT, 'diagnostics', 'score_cycling.py'),
+                                 out, scores, '--suffix', f'{WINDOW_H}h_{EPOCHS}it',
+                                 '--era5', zarr_paths()['era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr'],
+                                 '--era5-sfc', zarr_paths()['era5-o96-1979-2023-6h-v8.zarr']]).returncode
+            failed |= rc != 0
+            continue
+        got = summarize(exp, windows, out, log)
+        if a.mode == 'regen':
+            with open(golden_path(variant), 'w') as f:
+                json.dump(got, f, indent=1)
+            print(f'{variant}: wrote {golden_path(variant)}')
+            continue
+        with open(golden_path(variant)) as f:
+            golden = json.load(f)
+        mismatches = compare(golden, got, tolerance)
+        print(f'{variant}: ' + (report(mismatches) if mismatches else 'matches the golden output'))
+        failed |= bool(mismatches)
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
