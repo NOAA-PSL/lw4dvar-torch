@@ -122,10 +122,10 @@ environment variable:
 ## The reference run (score baseline)
 
 ```
-sbatch -t 20:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all] --workdir DIR
+sbatch -t 15:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all] --workdir DIR
 ```
 
-This cycles the variant through December 2025 (124 cycles) and scores it
+This cycles the variant through December 2025 (124 cycles; about 3.5 min per cycle for `ps` and 4.8 min for `all` on an H100, so 7 and 10 h) and scores it
 with `diagnostics/score_cycling.py` into `DIR/<variant>/scores.json`:
 
 - the analysis minus ERA5 (the 37-level extension, and v8ext for sp), as bias and rmse by region (NH, TR, SH, GL) for z500, t850,
@@ -162,7 +162,7 @@ algorithm change):
 
    ```
    AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \
-       sbatch -t 30:00:00 slurm/run_aifs3.sh configs/<copy>.yml
+       sbatch -t 15:00:00 slurm/run_aifs3.sh configs/<copy>.yml
    python diagnostics/score_cycling.py output/<exp_name> scores.json \
        --era5 /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr \
        --era5-sfc /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr

@@ -176,7 +176,7 @@ _TRACKED_HEADER = """\
 # change): copy it, give the copy its own exp_name (and rpath, read only to restart a run: the output
 # directory ./output/<exp_name>/), change what the experiment changes, then
 #   AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \\
-#       sbatch -t 30:00:00 slurm/run_aifs3.sh configs/<your copy>.yml
+#       sbatch -t 15:00:00 slurm/run_aifs3.sh configs/<your copy>.yml
 #   python diagnostics/score_cycling.py output/<exp_name> scores.json \\
 #       --era5 {era5} \\
 #       --era5-sfc {era5_sfc}
