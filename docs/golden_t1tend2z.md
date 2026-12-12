@@ -99,21 +99,25 @@ environment variable:
 - **ICs, verification and forcings** (`LW4DVAR_T1TEND2Z_ZARRS`): these are
   read as from the checkpoint's training zarrs (`aifs_ic_source:
   training_zarr`). Those zarrs end in 2023, so `exp.aifs_zarr_paths` swaps in
-  O96 stand-ins for 2025-11-25T00..2026-01-10T18 from
-  `/scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks`. They were built
-  there from ARCO-ERA5 with copies of Sergey's ufs2arco recipes and launcher
-  (`run_ufs2arco.sbatch`, same bilinear O96 weights):
-  - `era5-o96-37lev-...-s4.zarr`: the 37-level fields, from
-    `era5_o96_37lev.yaml` with SMOOTH=4, like the training zarr;
-  - `era5-o96-stl1-...zarr`: from `era5_o96_stl1.yaml`;
-  - `era5-o96-v8like-...zarr`: stands in for Bo's v8.
-    `era5_o96_sfc.yaml` regrids v8's time-varying surface fields, and
-    `make_v8_like.py` writes them in v8's variable layout. It copies v8's
-    static fields (lsm, sdor, slor, z) and moves sp hydrostatically from the
-    regridded ARCO orography to v8's. Checked against v8 on 2023-12-30..31,
-    this brings the sp rms difference from 1.40 to 0.09 hPa; the other
-    fields agree without correction. tp, cp and the computed forcings are
-    NaN, so any use of them fails loudly.
+  Sergey's extensions for 2024-01-01T00..2026-12-05T18, in
+  `/scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks`. They are built
+  from ARCO-ERA5 with the training zarrs' own recipes, and his
+  `HANDOFF_extended_zarrs_for_Jeff.md` one directory up describes them:
+  - `era5-o96-37lev-2024-...-s4.zarr` and `era5-o96-stl1-2024-...zarr`: the
+    same recipes as the 1979-2023 files;
+  - `era5-o96-v8ext-2024-...zarr`: stands in for Bo's v8, which came from
+    MARS. It rebuilds the 23 v8 variables T1-TEND2Z selects. sp is moved
+    hydrostatically to v8's orography, the statics are copied from v8, and
+    the forcings are recomputed. On 2023 its rms difference from v8 is 2-5%
+    of each field's 6-h change (9-11% for 2d, tp, cp).
+  - Dates from 2026-09 on are ERA5T (preliminary).
+
+  The golden files were first made from equivalent stand-ins built for this test. The
+  37-level and stl1 fields were bitwise identical, but sp differed by 0.004
+  Pa rms from rounding. That alone changed the bf16 runs at the 0.1-1.7%
+  level in the cost, the same as the H100-vs-MI300x difference. So the
+  files were regenerated when the test switched to Sergey's zarrs: any
+  change to an input, however small, requires a regeneration.
 
 ## The reference run (score baseline)
 
@@ -124,8 +128,7 @@ sbatch -t 20:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all] --workdir DIR
 This cycles the variant through December 2025 (124 cycles) and scores it
 with `diagnostics/score_cycling.py` into `DIR/<variant>/scores.json`:
 
-- the analysis minus ERA5 (the 37-level stand-in, and the v8-like zarr
-  for sp), as bias and rmse by region (NH, TR, SH, GL) for z500, t850,
+- the analysis minus ERA5 (the 37-level extension, and v8ext for sp), as bias and rmse by region (NH, TR, SH, GL) for z500, t850,
   t250, t50, q850, u250, v250 and sp;
 - the fit to the obs at +6 h: ps, and raobs per variable and level.
 
@@ -161,8 +164,8 @@ algorithm change):
    AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \
        sbatch -t 30:00:00 slurm/run_aifs3.sh configs/<copy>.yml
    python diagnostics/score_cycling.py output/<exp_name> scores.json \
-       --era5 /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-37lev-2025-11-25T00-2026-01-10T18-s4.zarr \
-       --era5-sfc /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-v8like-2025-11-25T00-2026-01-10T18.zarr
+       --era5 /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr \
+       --era5-sfc /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr
    ```
 
 5. Compare `scores.json` with the baseline's.

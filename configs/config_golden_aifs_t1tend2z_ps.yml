@@ -9,8 +9,8 @@
 #   AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \
 #       sbatch -t 30:00:00 slurm/run_aifs3.sh configs/<your copy>.yml
 #   python diagnostics/score_cycling.py output/<exp_name> scores.json \
-#       --era5 /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-37lev-2025-11-25T00-2026-01-10T18-s4.zarr \
-#       --era5-sfc /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-v8like-2025-11-25T00-2026-01-10T18.zarr
+#       --era5 /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr \
+#       --era5-sfc /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr
 # and compare scores.json with the baseline's (docs/golden_t1tend2z.md). Run it on an H100.
 exp:
   model_backend: aifs
@@ -41,9 +41,9 @@ exp:
   aifs_config: backends/aifs/aifs_inference_aifs37.yaml
   aifs_ic_source: training_zarr
   aifs_zarr_paths:
-    era5-o96-1979-2023-6h-v8.zarr: /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-v8like-2025-11-25T00-2026-01-10T18.zarr
-    era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr: /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-37lev-2025-11-25T00-2026-01-10T18-s4.zarr
-    era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr: /scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks/era5-o96-stl1-2025-11-25T00-2026-01-10T18.zarr
+    era5-o96-1979-2023-6h-v8.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr
+    era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr
+    era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-stl1-2024-01-01T00-2026-12-05T18.zarr
   device: cuda
   path_output: ./output/
   print_every: 10

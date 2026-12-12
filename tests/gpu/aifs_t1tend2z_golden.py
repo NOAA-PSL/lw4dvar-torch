@@ -20,13 +20,12 @@ files are from u1-h100 and other GPUs (MI300x) are not expected to match.
 Machine-specific inputs, overridable by environment variables:
   LW4DVAR_T1TEND2Z_CKPT     the checkpoint (sha256-checked)
   LW4DVAR_PREPBUFR_PARQUET  the normalized PREPBUFR parquet archive (2025-12 on)
-  LW4DVAR_T1TEND2Z_ZARRS    the directory of the 2025-12 O96 zarrs (ZARRS)
+  LW4DVAR_T1TEND2Z_ZARRS    the directory of the 2024+ O96 zarrs (ZARRS)
 ICs, verification and forcings are read as from the checkpoint's training
 zarrs (training_zarr.py), but those end in 2023: `aifs_zarr_paths` swaps in
-O96 zarrs for 2025-11-25..2026-01-10 built with the same recipes from
-ARCO-ERA5 (37-level and stl1: Sergey's ufs2arco recipes; v8's surface
-fields: the same regrid, statics copied from v8). See
-docs/golden_t1tend2z.md.
+S. Frolov's extensions for 2024-01-01..2026-12-05, built with the same
+recipes from ARCO-ERA5 (v8ext rebuilds the v8 variables T1-TEND2Z selects).
+See docs/golden_t1tend2z.md.
 """
 
 import hashlib
@@ -53,11 +52,13 @@ CHECKPOINT = {
 }
 PARQUET = '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_parquet'
 SDATE, N_CYCLES, WINDOW_H, EPOCHS = '2025-12-01T00', 2, 120, 50
-ZARRS = '/scratch4/BMC/gsienkf/whitaker/era5_o96_2025/chunks'
-ZARR_SPAN = '2025-11-25T00-2026-01-10T18'
-# the checkpoint's training zarrs (by base name) -> their 2025 stand-ins under ZARRS
+# S. Frolov's extensions of the checkpoint's training zarrs, 2024-01-01T00..2026-12-05T18 (same recipes;
+# v8ext rebuilds v8's variables from ARCO-ERA5; docs/golden_t1tend2z.md)
+ZARRS = '/scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks'
+ZARR_SPAN = '2024-01-01T00-2026-12-05T18'
+# the checkpoint's training zarrs (by base name) -> their 2024+ extensions under ZARRS
 ZARR_STANDINS = {
-    'era5-o96-1979-2023-6h-v8.zarr': f'era5-o96-v8like-{ZARR_SPAN}.zarr',
+    'era5-o96-1979-2023-6h-v8.zarr': f'era5-o96-v8ext-{ZARR_SPAN}.zarr',
     'era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr': f'era5-o96-37lev-{ZARR_SPAN}-s4.zarr',
     'era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr': f'era5-o96-stl1-{ZARR_SPAN}.zarr',
 }
@@ -69,7 +70,7 @@ FORECAST_FIELDS = (('z', 500), ('t', 850), ('u', 250), ('q', 850), ('sp', None))
 
 
 def zarr_paths():
-    """`exp.aifs_zarr_paths`: the checkpoint's training zarrs -> the 2025 stand-ins."""
+    """`exp.aifs_zarr_paths`: the checkpoint's training zarrs -> their 2024+ extensions."""
     root = os.environ.get('LW4DVAR_T1TEND2Z_ZARRS', ZARRS)
     return {name: os.path.join(root, standin) for name, standin in ZARR_STANDINS.items()}
 
