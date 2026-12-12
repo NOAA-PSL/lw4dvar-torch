@@ -232,6 +232,10 @@ for k in range(exp_config['n_init']):
         if is_new_analysis_time and exp_config.get('reset_all_vars'):
             logger.info(f"resetting {exp_config['reset_all_vars']} everywhere from ERA5 (reset_all_vars)...")
             input_encoded = utils.reset_vars_from_era5(model, input_encoded, verif_ic, exp_config['reset_all_vars'])
+        # z_rebuild: the background's z := hydrostatic from its T, q (anchored at the lowest
+        # level above the orography) and sp := the log-p interpolation of that z
+        if is_new_analysis_time and exp_config.get('z_rebuild'):
+            input_encoded = utils.rebuild_hydrostatic_state(model, input_encoded, exp_config['z_rebuild'], logger=logger)
         # get real ps observations
         logger.info('reading observations...')
         psobs_traj = utils.get_psobs(exp_config, model, logger, grid_interp)

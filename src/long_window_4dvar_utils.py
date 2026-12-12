@@ -514,6 +514,16 @@ def load_config(config_path='config.yml'):
         raise ValueError("exp.reset_ocean_vars extends reset_skt_ocean: set reset_skt_ocean: True as well")
     if (exp.get('hydrostatic_rebuild_z') or exp.get('reset_sp_from_z')) and backend != 'aifs':
         raise ValueError("exp.hydrostatic_rebuild_z / exp.reset_sp_from_z are supported for model_backend: aifs only")
+    zr = exp.get('z_rebuild')
+    if zr is not None:
+        if backend != 'aifs':
+            raise ValueError('exp.z_rebuild is supported for model_backend: aifs only')
+        if not isinstance(zr, dict) or set(zr) - {'correction', 'top_hpa', 'sp'}:
+            raise ValueError(f"exp.z_rebuild must be a mapping with keys from correction, top_hpa, sp; got {zr!r}")
+        if zr.get('correction') and not os.path.exists(zr['correction']):
+            raise FileNotFoundError(f"exp.z_rebuild.correction: no file {zr['correction']}")
+    if exp.get('hydrostatic_z') and backend != 'aifs':
+        raise ValueError('exp.hydrostatic_z is supported for model_backend: aifs only')
     if not isinstance(exp.get('hydrostatic_p_top', 100.0), (int, float)) or exp.get('hydrostatic_p_top', 100.0) <= 0:
         raise ValueError(f"exp.hydrostatic_p_top must be a positive pressure in hPa, got {exp.get('hydrostatic_p_top')!r}")
     if 'aifs_zarr_paths' in exp and ic_source != 'training_zarr':
@@ -1427,6 +1437,139 @@ def hydrostatic_adjust(model, model_state, rebuild_z=False, reset_sp=False, p_to
         x[:, spc] = ps * 100.0
     state[0, -1] = x.to(state.dtype)
     return model.wrap_state(state, model_state.date)
+
+
+def rebuild_hydrostatic_state(model, model_state, cfg, logger=None):
+    """exp.z_rebuild: at a new analysis time, make the background's
+    pressure-level geopotential a hydrostatic diagnostic of its T and q, and
+    (cfg['sp'], default True) its surface pressure the log-p interpolation of
+    that z at the orography, on every input time level. Method and reasons in
+    `hydrostatic_rebuild.py`: T1's z decouples from its T in long cycling and
+    its sp drifts to ~30 hPa rms; no observation constrains either directly.
+
+    cfg: {'correction': a table from tools/zrebuild/fit_zrebuild_correction.py
+    (data/zrebuild/) or None, 'top_hpa': 100 (the model's own thicknesses kept
+    above), 'sp': True}. AIFS (channels_last) only. Unlike `hydrostatic_adjust`
+    (exp.hydrostatic_rebuild_z, the analysis after the minimization), this acts
+    on the background before it, with PCHIP Tv and the ERA5-fitted correction."""
+    import hydrostatic_rebuild as hr
+    if getattr(model, 'state_layout', None) != 'channels_last':
+        raise NotImplementedError('z_rebuild supports the AIFS (channels_last) state layout only')
+    zc, tc = model.resolve_columns('z'), model.resolve_columns('t')
+    pz, pt = model.pressure_levels('z'), model.pressure_levels('t')
+    if not np.array_equal(pz, pt):
+        raise ValueError('z_rebuild needs t and z on the same pressure levels')
+    levs = [float(p) for p in pz]
+    qlev = {float(p): c for p, c in zip(model.pressure_levels('q'), model.resolve_columns('q'))}
+    oc = model.resolve_columns('geopotential_at_surface')[0]
+    spc = model.resolve_columns('sp')[0]
+    corr = None
+    if cfg.get('correction'):
+        corr = getattr(model, '_zrebuild_corr', None)
+        if corr is None or getattr(corr, '_path', None) != cfg['correction']:
+            corr = hr.ZCorrection(cfg['correction'])
+            corr._path = cfg['correction']
+            model._zrebuild_corr = corr
+    top = cfg.get('top_hpa', 100)
+    do_sp = cfg.get('sp', True)
+    lat = np.asarray(model.lats)
+    aw = np.asarray(getattr(model, 'area_weights', np.ones(len(lat))), dtype=np.float64)
+    state = model_state.state.clone()
+    msg = []
+    for tl in range(state.shape[1]):
+        x = state[0, tl].double().cpu().numpy()                       # (n_points, n_vars)
+        T, PHI = x[:, tc].T, x[:, zc].T
+        Q = np.stack([x[:, qlev[p]] if p in qlev else np.zeros(x.shape[0]) for p in levs])
+        orog = x[:, oc]
+        zr = hr.rebuild_z(T, Q, PHI, orog, levs, correction=corr, lat=lat, top_hpa=top)
+        new = x.copy()
+        new[:, zc] = zr.T
+        if do_sp:
+            new[:, spc] = hr.sp_from_z(zr, orog, levs)
+        state[0, tl] = torch.as_tensor(new, dtype=state.dtype, device=state.device)
+        if tl == state.shape[1] - 1:
+            rms = lambda d: float(np.sqrt((aw * d * d).sum() / aw.sum()))  # noqa: E731
+            for p in (850., 500., 250., 100.):
+                if p in levs:
+                    k = levs.index(p)
+                    msg.append(f'z{int(p)} {rms((zr[k] - PHI[k]) / GRAV):.1f} m')
+            if do_sp:
+                msg.append(f'sp {rms((new[:, spc] - x[:, spc]) / 100.):.2f} hPa')
+    if logger is not None:
+        logger.info(f'z_rebuild (top {top} hPa, correction {"on" if corr else "off"}, '
+                    f'sp {"from z" if do_sp else "kept"}): rms change at window start ' + ', '.join(msg))
+    return model.wrap_state(state, model_state.date)
+
+
+def _hz_spec(model):
+    """Cached index spec for `_hydrostatic_z`: the pressure levels carrying z, t
+    and q, highest pressure first, their packed-state columns, and ln(p_k / p_k+1)."""
+    spec = getattr(model, '_hz_spec_cache', None)
+    if spec is None:
+        if getattr(model, 'state_layout', None) not in ('channels_last', 'channels_first'):
+            raise NotImplementedError('hydrostatic_z: unknown state layout')
+        cols = {v: dict(zip((float(p) for p in model.pressure_levels(v)), model.resolve_columns(v)))
+                for v in ('z', 't', 'q')}
+        levs = sorted(set(cols['z']) & set(cols['t']) & set(cols['q']), reverse=True)
+        if len(levs) < 2:
+            raise ValueError('hydrostatic_z needs z, t and q on at least two common pressure levels')
+        dev = model.device
+        idx = lambda v: torch.as_tensor([cols[v][p] for p in levs], device=dev)  # noqa: E731
+        lnr = torch.as_tensor(np.log(np.array(levs[:-1]) / np.array(levs[1:])), device=dev)
+        spec = {'levels': levs, 'z': idx('z'), 't': idx('t'), 'q': idx('q'), 'lnr': lnr}
+        model._hz_spec_cache = spec
+    return spec
+
+
+def _newest_columns(model, x):
+    """The newest time level of a packed state with the variables last:
+    channels_last (B, T, N, V) -> (B, N, V); channels_first (B, V, H, W) ->
+    (B, H, W, V). `_put_newest_columns` is the inverse."""
+    return x[:, -1] if model.state_layout == 'channels_last' else x.movedim(1, -1)
+
+
+def _put_newest_columns(model, x, cols):
+    if model.state_layout == 'channels_last':
+        return torch.cat([x[:, :-1], cols[:, None]], dim=1)
+    return cols.movedim(-1, 1)
+
+
+def _hydrostatic_z(model, state, ref):
+    """exp.hydrostatic_z: make the increment of `state` over `ref` (the same
+    step's uncorrected forecast) hydrostatic on the newest time level -- z above
+    the lowest common level becomes diagnostic:
+        z_a(p_k) = z_b(p_k) + dz(p_0) + sum_{j<k} Rd d(Tv_mean_j) ln(p_j / p_j+1),  Tv = T (1 + 0.608 q)
+    (z geopotential, d() = state - ref, Tv_mean the layer's two-level mean). The
+    background's own hydrostatic residual is kept, and so is the lowest level's z
+    increment (tied to sp). The gradient flows through t and q (and the lowest z)."""
+    sp = _hz_spec(model)
+    x, r = _newest_columns(model, state.state), _newest_columns(model, ref.state)
+    tv = lambda y: y[..., sp['t']] * (1 + 0.608 * y[..., sp['q']])  # noqa: E731
+    dtv = tv(x) - tv(r)
+    dphi = RD * 0.5 * (dtv[..., 1:] + dtv[..., :-1]) * sp['lnr'].to(dtv.dtype)
+    z0 = x[..., sp['z'][:1]] - r[..., sp['z'][:1]]
+    znew = r[..., sp['z'][1:]] + z0 + torch.cumsum(dphi, -1)
+    last = x.clone()
+    last[..., sp['z'][1:]] = znew.to(last.dtype)
+    return model.wrap_state(_put_newest_columns(model, state.state, last), state.date)
+
+
+def hydrostatic_residual_rms(model, state, ref):
+    """Area-weighted rms (m) of the hydrostatic residual of the increment
+    state - ref on the newest time level (thickness increment minus the one its
+    t, q increment implies), pooled over layers: ~0 under exp.hydrostatic_z."""
+    sp = _hz_spec(model)
+    x = _newest_columns(model, state.state).double()
+    x = x.reshape(-1, x.shape[-1])                                   # (points, n_vars)
+    r = _newest_columns(model, ref.state).double().reshape(x.shape)
+    tv = lambda y: y[:, sp['t']] * (1 + 0.608 * y[:, sp['q']])  # noqa: E731
+    dz = lambda y: y[:, sp['z'][1:]] - y[:, sp['z'][:-1]]  # noqa: E731
+    dtv = tv(x) - tv(r)
+    res = (dz(x) - dz(r)) - RD * 0.5 * (dtv[:, 1:] + dtv[:, :-1]) * sp['lnr'].double()
+    aw = getattr(model, 'area_weights', None)
+    aw = (torch.ones(res.shape[0], dtype=torch.float64, device=res.device) if aw is None
+          else torch.as_tensor(np.asarray(aw), dtype=torch.float64, device=res.device).reshape(-1))
+    return float(torch.sqrt((aw[:, None] * res * res).sum() / (aw.sum() * res.shape[1]))) / GRAV
 
 
 def get_psobs(exp, model, logger, grid_interp):
@@ -2629,7 +2772,8 @@ def _wc_step(model, state, s, wc, use_checkpoint=False):
     """One model step to window step `s`, adding the correction injected on that
     step if there is one. `wc`: None (a plain step) or
     {'step_index': {s: k}, 'scaled': (n_corrections, *latent_shape), already
-    divided by latent_scale, 'keep_mask': control_variables mask or None}.
+    divided by latent_scale, 'keep_mask': control_variables mask or None,
+    'hydrostatic_z': bool (optional, exp.hydrostatic_z)}.
     With a mask, the uncontrolled columns take the uncorrected step (not
     detached: they still depend on the earlier controls). The uncorrected step
     re-uses the corrected step's noise draw (`_prime_noise_at`), so a
@@ -2639,11 +2783,15 @@ def _wc_step(model, state, s, wc, use_checkpoint=False):
     if k is None:
         return model.advance(state, steps=1, use_checkpoint=use_checkpoint)
     new = model.advance(state, steps=1, latent_increment=wc['scaled'][k], use_checkpoint=use_checkpoint)
-    if wc['keep_mask'] is not None:
+    hz = wc.get('hydrostatic_z', False)
+    if wc['keep_mask'] is not None or hz:
         _prime_noise_at(model, state, s - 1)          # the draw the corrected step used
         ref = model.advance(state, steps=1, use_checkpoint=use_checkpoint)
+    if wc['keep_mask'] is not None:
         new = model.wrap_state(_apply_control_mask(new.state, wc['keep_mask'], ref.state, model.state_layout),
                                new.date)
+    if hz:   # exp.hydrostatic_z: the correction's z increment is diagnosed from its t, q increment
+        new = _hydrostatic_z(model, new, ref)
     return new
 
 
@@ -2719,14 +2867,14 @@ def load_wc_state(exp, model, date, state, logger):
     n_vars = state.state.shape[1] if model.state_layout == 'channels_first' else state.state.shape[-1]
     logger.info(f'weak_constraint restart: corrections from {f} on steps {steps}')
     return _wc_state(st['hours'], steps, st['corrections'].to(device), float(st['latent_scale']),
-                     _resolve_control_mask(model, exp, n_vars, device), date)
+                     _resolve_control_mask(model, exp, n_vars, device), date, exp.get('hydrostatic_z'))
 
 
-def _wc_state(hours, steps, corrections, latent_scale, keep_mask, date):
+def _wc_state(hours, steps, corrections, latent_scale, keep_mask, date, hydrostatic_z=False):
     """`exp['wc_state']`: one cycle's corrections, as `_wc_step` and the next cycle read them."""
     return {'hours': list(hours), 'steps': list(steps), 'step_index': {s: k for k, s in enumerate(steps)},
             'scaled': corrections / latent_scale, 'keep_mask': keep_mask, 'date': date,
-            'corrections': corrections}
+            'corrections': corrections, 'hydrostatic_z': bool(hydrostatic_z)}
 
 
 def save_window_end_state(exp, model, input_encoded, analysis_state, logger):
@@ -2977,6 +3125,10 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
                 _apply_control_mask(f_state.state, keep_mask, ref_state1.state, model.state_layout),
                 f_state.date,
             )
+        if s == inj_step and exp.get('hydrostatic_z'):
+            # exp.hydrostatic_z: the increment's z above the lowest level is
+            # diagnosed from its t, q (ref_state1: the uncorrected first step)
+            f_state = _hydrostatic_z(model, f_state, ref_state1)
         decoded_cur = model.decode_state(f_state, only=loss_bases)
         _penalty_fields(s, f_state, decoded_cur)
         for j in slots_by_step.get(s - 1, []):
@@ -3272,6 +3424,16 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         else:
             with torch.no_grad():
                 ref_state1 = model.advance(input_encoded, steps=1, use_checkpoint=False)
+    if exp.get('hydrostatic_z'):
+        if model.increment_at_start:
+            raise ValueError('exp.hydrostatic_z is not supported for backends with increment_at_start')
+        _hz_spec(model)   # fails early for unsupported layouts or missing z, t, q levels
+        if ref_state1 is None:
+            model._prime_noise()  # no-op for AIFS
+            with torch.no_grad():
+                ref_state1 = model.advance(input_encoded, steps=1, use_checkpoint=False)
+        logger.info(f"hydrostatic_z: z diagnosed from t, q on {len(_hz_spec(model)['levels'])} levels "
+                    'above the lowest, at the injection step and at every correction step')
 
     # jc_ps_weight (kappa, hPa^-2): balance penalty on the first-step change
     # of the pressure increment -- see compute_loss_4dvar's docstring. Needs
@@ -3396,7 +3558,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # for grid latents (ACE2) and the model's SHT for spectral states.
         increment = control if jb_op is None else model.latent_from_grid(jb_op(control))
         wc = None if eta is None else {'step_index': {s: k for k, s in enumerate(wc_steps)},
-                                       'scaled': eta / latent_scale, 'keep_mask': keep_mask}
+                                       'scaled': eta / latent_scale, 'keep_mask': keep_mask,
+                                       'hydrostatic_z': bool(exp.get('hydrostatic_z'))}
         loss, all_loss, all_loss_raobs = compute_loss_4dvar(model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp, print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, wc=wc)
         if jb_op is not None:
             Jb = jb_weight * control.pow(2).sum()
@@ -3497,7 +3660,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # save_window_end_state and the driver's hand-off all read
         # exp['wc_state']. No improving epoch: the first guess.
         corrections = (eta_best if eta_best is not None else eta_first_guess).detach()
-        exp['wc_state'] = _wc_state(wc_hours, wc_steps, corrections, latent_scale, keep_mask, exp['date'])
+        exp['wc_state'] = _wc_state(wc_hours, wc_steps, corrections, latent_scale, keep_mask, exp['date'],
+                                    exp.get('hydrostatic_z'))
         wc_file = _wc_file(exp, exp['date'])
         torch.save({'hours': wc_hours, 'steps': wc_steps, 'corrections': corrections.cpu(), 'latent_scale': latent_scale},
                    wc_file)
@@ -3519,7 +3683,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                         _apply_control_mask(analysis_state.state, keep_mask, ref_state1.state, model.state_layout),
                         analysis_state.date,
                     )
-        elif keep_mask is None and exp['wc_state'] is None:
+        elif keep_mask is None and exp['wc_state'] is None and not exp.get('hydrostatic_z'):
             analysis_state = model.advance(
                 input_encoded, steps=steps_per_verif, use_checkpoint=False,
                 latent_increment=scaled_increment_best,
@@ -3536,6 +3700,10 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                     _apply_control_mask(analysis_state.state, keep_mask, ref_state1.state, model.state_layout),
                     analysis_state.date,
                 )
+            if exp.get('hydrostatic_z'):
+                analysis_state = _hydrostatic_z(model, analysis_state, ref_state1)
+                logger.info('hydrostatic_z: first-step increment hydrostatic residual rms '
+                            f'{hydrostatic_residual_rms(model, analysis_state, ref_state1):.3g} m')
             if steps_per_verif > 1:   # with any model-error corrections on those steps
                 analysis_state = advance_with_corrections(model, analysis_state, 1, steps_per_verif - 1,
                                                     exp['wc_state'])
