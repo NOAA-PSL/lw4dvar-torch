@@ -135,8 +135,38 @@ with `diagnostics/score_cycling.py` into `DIR/<variant>/scores.json`:
 A science PR runs the same month with its change and reports both sets of
 scores (next section). Its last window needs obs through 2026-01-05.
 
-The baseline numbers are not here yet. The parquet archive did not yet reach
-that date when this test was added, so the `ref` runs are still to be made.
+For `all`, add `--mem=256g`. The raob reader leaks about 1.5 GB per cycle
+(issue #43), so the month runs out of memory at the script's 96 GB.
+
+### Baseline: December 2025 (124 cycles, 2025-12-01T00..12-31T18)
+
+Analysis minus ERA5, bias / rmse (z500 m, t K, q850 g/kg, wind m/s, sp hPa):
+
+| | `ps` NH | `ps` TR | `ps` SH | `ps` GL | `all` NH | `all` TR | `all` SH | `all` GL |
+|---|---|---|---|---|---|---|---|---|
+| z500 | -4.21 / 12.03 | 2.43 / 6.53 | 0.27 / 13.41 | -0.49 / 11.05 | -0.75 / 6.68 | -0.09 / 4.14 | -0.95 / 9.40 | -0.59 / 7.06 |
+| t850 | -0.18 / 1.21 | 0.39 / 1.24 | 0.00 / 1.25 | 0.08 / 1.24 | -0.07 / 0.96 | 0.31 / 1.07 | -0.04 / 1.11 | 0.07 / 1.05 |
+| t250 | 0.15 / 1.39 | 0.26 / 0.84 | 0.17 / 1.35 | 0.19 / 1.22 | 0.01 / 0.70 | 0.04 / 0.53 | 0.03 / 0.93 | 0.03 / 0.74 |
+| t50 | -0.26 / 2.63 | -0.40 / 1.65 | -0.25 / 1.10 | -0.31 / 1.90 | 0.01 / 0.96 | -0.36 / 1.31 | -0.12 / 0.84 | -0.16 / 1.05 |
+| q850 | -0.01 / 1.12 | 0.13 / 2.27 | 0.07 / 1.35 | 0.07 / 1.67 | 0.02 / 0.93 | 0.19 / 1.97 | 0.05 / 1.26 | 0.09 / 1.47 |
+| u250 | 0.52 / 4.86 | -0.65 / 5.22 | 0.08 / 4.66 | -0.02 / 4.92 | 0.04 / 2.51 | -0.26 / 3.29 | -0.01 / 3.07 | -0.08 / 2.98 |
+| v250 | -0.01 / 4.69 | -0.07 / 5.23 | -0.02 / 4.70 | -0.03 / 4.88 | 0.01 / 2.54 | 0.01 / 3.21 | -0.01 / 3.09 | 0.00 / 2.96 |
+| sp | -0.13 / 0.69 | -0.38 / 0.76 | -0.06 / 0.97 | -0.19 / 0.82 | -0.14 / 0.64 | -0.37 / 0.68 | -0.03 / 0.81 | -0.18 / 0.71 |
+
+Fit to the obs at +6 h, rms of O-B / O-A:
+
+- ps (about 1.55 M obs): `ps` 1.003 / 0.989 hPa, `all` 1.022 / 1.011 hPa.
+- `all`, raobs (about 31-34 k obs per level):
+
+| | 850 hPa | 500 hPa | 250 hPa | 100 hPa |
+|---|---|---|---|---|
+| t (K) | 1.06 / 1.00 | 0.71 / 0.68 | 0.85 / 0.82 | 1.07 / 1.00 |
+| u (m/s) | 2.10 / 1.95 | 2.15 / 1.98 | 2.50 / 2.31 | 2.57 / 2.30 |
+| v (m/s) | 2.07 / 1.92 | 2.14 / 1.97 | 2.53 / 2.34 | 2.65 / 2.38 |
+| q (g/kg) | 0.75 / 0.70 | 0.27 / 0.24 | | |
+
+The full numbers, by cycle and raob level, are in the runs' `scores.json`:
+`/scratch4/BMC/gsienkf/whitaker/golden/ref2025/{ps,all}/scores.json`.
 
 ## Running an experiment against the baseline
 
