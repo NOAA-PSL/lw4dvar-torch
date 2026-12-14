@@ -18,6 +18,17 @@ variable present in several members is taken from the last one. Paths can be
 remapped (`path_overrides`, keyed by the file's base name) when the zarrs have
 moved.
 
+A dataset can also be a `concat` of such joins in time, e.g. the 1979-2023
+training zarrs followed by their 2024+ extensions:
+
+    concat:
+      - join: [{dataset: .../v8.zarr, select: [...]}, ...]          # 1979-2023
+      - join: [{dataset: .../v8ext-2024-...zarr, select: [...]}, ...]  # 2024-2026
+
+`dataset_spec` returns one join spec per segment (one segment when there is
+no concat), and `open_training_zarr` reads each date from the first segment
+whose every member holds it.
+
 Only numpy and zarr are imported here, so the reader is testable on CPU
 without anemoi.
 """
@@ -34,18 +45,43 @@ def _set_options(options: dict) -> set:
     return {k for k, v in options.items() if v not in (None, [], {})}
 
 
-def join_spec(config: dict, dataset_name: str = "data") -> list:
-    """[(path, select or None), ...] for the training dataset of `dataset_name`
-    in a checkpoint's metadata `config` (anemoi-training's config, as stored
-    in the checkpoint). Supports the multi-dataset layout
-    (`dataloader.training.datasets.<name>.dataset_config.dataset`) and the
-    older single-dataset one (`dataloader.training.dataset`); the dataset is a
-    `join` list or a single member."""
+def _training_dataset(config: dict, dataset_name: str):
+    """The training dataset entry of `dataset_name` in a checkpoint's metadata
+    `config`, in the multi-dataset layout
+    (`dataloader.training.datasets.<name>.dataset_config.dataset`) or the older
+    single-dataset one (`dataloader.training.dataset`)."""
     training = config["dataloader"]["training"]
     if "datasets" in training:
-        dataset = training["datasets"][dataset_name]["dataset_config"]["dataset"]
-    else:
-        dataset = training["dataset"]
+        return training["datasets"][dataset_name]["dataset_config"]["dataset"]
+    return training["dataset"]
+
+
+def dataset_spec(config: dict, dataset_name: str = "data") -> list:
+    """[join spec, ...] for the training dataset of `dataset_name` in a
+    checkpoint's metadata `config` (anemoi-training's config, as stored in the
+    checkpoint): one join spec (see `join_spec`) per segment of a `concat`,
+    or a single one when the dataset is not a concat."""
+    dataset = _training_dataset(config, dataset_name)
+    if isinstance(dataset, dict) and "concat" in dataset:
+        unknown = _set_options(dataset) - {"concat"}
+        if unknown:
+            raise NotImplementedError(f"training dataset concat options {sorted(unknown)} are not supported")
+        return [_join(segment) for segment in dataset["concat"]]
+    return [_join(dataset)]
+
+
+def join_spec(config: dict, dataset_name: str = "data") -> list:
+    """[(path, select or None), ...] for the training dataset of `dataset_name`
+    in a checkpoint's metadata `config`; the dataset is a `join` list or a
+    single member. A `concat` dataset has several joins: use `dataset_spec`."""
+    dataset = _training_dataset(config, dataset_name)
+    if isinstance(dataset, dict) and "concat" in dataset:
+        raise NotImplementedError("the training dataset is a concat: use dataset_spec")
+    return _join(dataset)
+
+
+def _join(dataset) -> list:
+    """[(path, select or None), ...] for one join (or single member)."""
     if isinstance(dataset, dict) and "join" in dataset:
         unknown = _set_options(dataset) - {"join", "start", "end"}
         if unknown:
@@ -112,6 +148,15 @@ class TrainingZarr:
         self._cache: dict = {}
         self._cache_size = cache_size
 
+    def has_date(self, date: datetime.datetime) -> bool:
+        """True when every member of the join holds `date`."""
+        key = _to_naive_utc(date)
+        for member in self._members:
+            i = int(np.searchsorted(member["dates"], key))
+            if i >= len(member["dates"]) or member["dates"][i] != key:
+                return False
+        return True
+
     def fields(self, date: datetime.datetime) -> dict:
         key = _to_naive_utc(date)
         if key not in self._cache:
@@ -127,6 +172,44 @@ class TrainingZarr:
                 self._cache.pop(next(iter(self._cache)))
             self._cache[key] = out
         return self._cache[key]
+
+
+class ConcatTrainingZarr:
+    """A `concat` of TrainingZarr joins in time, with TrainingZarr's interface
+    (`variables`, `latitudes`, `longitudes`, `fields`). Each date is read from
+    the first segment whose every member holds it. As anemoi-datasets' concat
+    requires, every segment has the same variables on the same grid."""
+
+    def __init__(self, segments: list):
+        if not segments:
+            raise ValueError("a concat needs at least one segment")
+        first = segments[0]
+        for k, seg in enumerate(segments[1:], 1):
+            if seg.variables != first.variables:
+                diff = sorted(set(seg.variables) ^ set(first.variables))
+                raise ValueError(f"concat segment {k} has different variables from segment 0: {diff}")
+            if not (np.array_equal(seg.latitudes, first.latitudes)
+                    and np.array_equal(seg.longitudes, first.longitudes)):
+                raise ValueError(f"concat segment {k} grid differs from segment 0")
+        self.segments = list(segments)
+        self.variables = first.variables
+        self.latitudes, self.longitudes = first.latitudes, first.longitudes
+
+    def has_date(self, date: datetime.datetime) -> bool:
+        return any(seg.has_date(date) for seg in self.segments)
+
+    def fields(self, date: datetime.datetime) -> dict:
+        for seg in self.segments:
+            if seg.has_date(date):
+                return seg.fields(date)
+        raise ValueError(f"{date} is not a date in any segment of the training concat")
+
+
+def open_training_zarr(segments: list, path_overrides: dict = None, cache_size: int = 64):
+    """A TrainingZarr for a single join spec in `segments` (as `dataset_spec`
+    returns), else a ConcatTrainingZarr of one TrainingZarr per segment."""
+    readers = [TrainingZarr(spec, path_overrides, cache_size) for spec in segments]
+    return readers[0] if len(readers) == 1 else ConcatTrainingZarr(readers)
 
 
 class TrainingZarrIC:

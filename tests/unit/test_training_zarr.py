@@ -12,7 +12,7 @@ import pytest
 zarr = pytest.importorskip('zarr')
 
 from backends.aifs.training_zarr import (  # noqa: E402
-    TrainingZarr, TrainingZarrIC, ZarrForcings, join_spec,
+    ConcatTrainingZarr, TrainingZarr, TrainingZarrIC, ZarrForcings, dataset_spec, join_spec, open_training_zarr,
 )
 
 N_POINTS = 5
@@ -139,3 +139,54 @@ def test_forcings_provider_matches_coupled_forcings_layout(join):
     np.testing.assert_array_equal(arr[0, 1], value(1, 2, 2))
     np.testing.assert_array_equal(arr[1, 0], value(3, 0, 1))
     assert provider.mask == [4, 9] and provider.kinds == {'retrieved': True}
+
+
+# --- a concat of joins in time -----------------------------------------------------
+
+def test_dataset_spec_concat_and_single():
+    seg1 = {'join': [{'dataset': '/a/sfc.zarr', 'select': ['2t'], 'start': '1979', 'end': '2023'}, '/c/stl.zarr'],
+            'drop': []}
+    seg2 = {'join': [{'dataset': '/a/sfc-2024.zarr', 'select': ['2t']}, '/c/stl-2024.zarr']}
+    config = {'dataloader': {'training': {'dataset': {'concat': [seg1, seg2]}}}}
+    assert dataset_spec(config) == [[('/a/sfc.zarr', ('2t',)), ('/c/stl.zarr', None)],
+                                    [('/a/sfc-2024.zarr', ('2t',)), ('/c/stl-2024.zarr', None)]]
+    with pytest.raises(NotImplementedError, match='dataset_spec'):
+        join_spec(config)
+    with pytest.raises(NotImplementedError, match='concat options'):
+        dataset_spec({'dataloader': {'training': {'dataset': {'concat': [seg1], 'frequency': '12h'}}}})
+    assert dataset_spec({'dataloader': {'training': {'dataset': '/a/x.zarr'}}}) == [[('/a/x.zarr', None)]]
+
+
+@pytest.fixture
+def concat(tmp_path):
+    """Two segments, each a join of a selected zarr and an unselected one; the second starts
+    right after the first (8 dates each)."""
+    later = T0 + 8 * SIX_H
+    a1 = write_zarr(tmp_path / 'sfc.zarr', ['2t', 'msl', 'junk'], member=1)
+    b1 = write_zarr(tmp_path / 'stl.zarr', ['stl1'], member=2)
+    a2 = write_zarr(tmp_path / 'sfc-ext.zarr', ['msl', '2t'], member=5, start=later)   # other order, no 'junk'
+    b2 = write_zarr(tmp_path / 'stl-ext.zarr', ['stl1'], member=6, start=later)
+    return [[(a1, ('2t', 'msl')), (b1, None)], [(a2, ('2t', 'msl')), (b2, None)]]
+
+
+def test_concat_reads_each_date_from_its_segment(concat):
+    tz = open_training_zarr(concat)
+    assert isinstance(tz, ConcatTrainingZarr) and tz.variables == ['2t', 'msl', 'stl1']
+    np.testing.assert_array_equal(tz.fields(T0 + 7 * SIX_H)['msl'], value(1, 1, 7))
+    np.testing.assert_array_equal(tz.fields(T0 + 8 * SIX_H)['msl'], value(5, 0, 0))
+    np.testing.assert_array_equal(tz.fields(T0 + 9 * SIX_H)['stl1'], value(6, 0, 1))
+    ic = TrainingZarrIC(tz, ['2t'], [-SIX_H, datetime.timedelta(0)])          # lagged state across the seam
+    state = ic.build_input_state(None, T0 + 8 * SIX_H)
+    np.testing.assert_array_equal(state['fields']['2t'], np.stack([value(1, 0, 7), value(5, 1, 0)]))
+    with pytest.raises(ValueError, match='any segment'):
+        tz.fields(T0 + 16 * SIX_H)
+
+
+def test_concat_single_segment_is_a_plain_join(join):
+    assert isinstance(open_training_zarr([join]), TrainingZarr)
+
+
+def test_concat_segments_must_match(concat, tmp_path):
+    extra = write_zarr(tmp_path / 'more.zarr', ['tco3'], member=8, start=T0 + 8 * SIX_H)
+    with pytest.raises(ValueError, match='different variables'):
+        open_training_zarr([concat[0], concat[1] + [(extra, None)]])
