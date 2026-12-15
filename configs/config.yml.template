@@ -666,6 +666,8 @@ exp:
   # fsr), from the zarrs the checkpoint was trained on, as recorded in its
   # metadata (backends/aifs/training_zarr.py; aifs3_model.AIFS3ZarrModel):
   # no GRIB, no network, exactly the fields training saw. ic_cache is unused.
+  # A training dataset that is a concat of joins in time (e.g. 1979-2023 plus
+  # the 2024+ extensions) is read from whichever segment holds each date.
   #aifs_ic_source: training_zarr
   # aifs_zarr_paths: with aifs_ic_source: training_zarr, remap zarrs that have
   # moved since training, keyed by the zarr's base name. Default: the paths

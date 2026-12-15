@@ -85,7 +85,10 @@ reference) if this doc and the template ever disagree.
 - **raobs q**: `q_error_rh_percent` -- a `{hPa: percent}` RH-error table
   (GSI's real table by default), converted to kg/kg via saturation
   specific humidity (qsat) computed from the archive's own static
-  `background_temperature_c`/`background_pressure_mb` -- the same
+  `background_temperature_c` at the level's reported pressure (not
+  `background_pressure_mb`, the background surface pressure, which is set
+  only on a profile's surface level; using it left ~99% of q obs with a
+  NaN error, i.e. unused, until 2026-12) -- the same
   RH-error-table-times-qsat-from-background mechanism as UFO's
   `ObsErrorModelHumidity` (not a flat per-level guess, not a fraction of
   the observed value).
