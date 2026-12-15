@@ -1,4 +1,4 @@
-# The T1-TEND2Z golden reference run, variant `wc`: December 2025 (124 6-h cycles from 2025-12-01T00).
+# The T1-TEND2Z golden reference run, variant `wc`: December 2025 (31 24-h cycles from 2025-12-01T00).
 # Written by `python tests/gpu/aifs_t1tend2z_golden.py configs` from the test harness
 # (tests/gpu/aifs_t1tend2z_golden.py); a CPU test in `make check` fails if the two differ, so change the
 # harness and rewrite this file, never edit it by hand. See docs/golden_t1tend2z.md.
@@ -32,8 +32,8 @@ exp:
       time_tolerance_hours: 3.0
   ic_suffix: 120h_50it
   sdate: 2025-12-01T00
-  n_init: 124
-  dt_init: 6
+  n_init: 31
+  dt_init: 24
   save_levs:
   - 1000
   - 850

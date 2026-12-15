@@ -52,7 +52,8 @@ def test_tracked_configs_match_harness(variant):
     assert tracked == {'exp': exp, 'windows': windows}, (
         f'{path} differs from the harness; rewrite it: python tests/gpu/aifs_t1tend2z_golden.py configs')
     loaded, loaded_windows = utils.load_config(path)
-    assert loaded['n_init'] == golden.REF_CYCLES
+    assert loaded['n_init'] == golden.ref_cycles(variant)
+    assert loaded['dt_init'] == golden.DT_INIT[variant]
     for name in loaded_windows:
         utils.get_window(dict(loaded), name, loaded_windows)
 

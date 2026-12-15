@@ -3,7 +3,7 @@
 summary of their outputs. Shared by tests/gpu/test_golden_aifs_t1tend2z.py
 and `python tests/gpu/aifs_t1tend2z_golden.py {run,check,regen}`.
 
-Three variants, all two 6-h cycles from 2025-12-01T00 (recent enough for
+Three variants, all two cycles from 2025-12-01T00 (recent enough for
 modern instruments) with the settings of our Jan-Jun 2015 T1-TEND2Z
 cycling (5-day window, 50 iterations, obs-density Jo weights,
 jc_ps_weight 25, the hydrostatic reset of each analysis):
@@ -13,7 +13,9 @@ jc_ps_weight 25, the hydrostatic reset of each analysis):
     adds it here (and so to `wc`) and regenerates both golden files;
   * `wc`: `all` with weak-constraint 4D-Var (`exp.weak_constraint`, the
     settings of our 2015 T1 cycling: a model-error correction every 24 h,
-    learn_rate_factor 0.75, weight_decay 1e-3; docs/weak_constraint.md).
+    learn_rate_factor 0.75, weight_decay 1e-3; docs/weak_constraint.md),
+    cycled every 24 h, so that the hand-off carries the first correction
+    into the next background. `ps` and `all` cycle every 6 h.
 
 The model is T1-TEND2Z (37-level O96 AIFS, step 100000), pinned by sha256.
 It runs in bf16 on the GPU, but on Ursa's H100 NVL repeat runs are bitwise
@@ -67,9 +69,19 @@ ZARR_STANDINS = {
     'era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr': f'era5-o96-37lev-{ZARR_SPAN}-s4.zarr',
     'era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr': f'era5-o96-stl1-{ZARR_SPAN}.zarr',
 }
-CYCLE_DATES = tuple((datetime.strptime(SDATE, '%Y-%m-%dT%H') + timedelta(hours=6 * k)).strftime('%Y-%m-%dT%H')
-                    for k in range(N_CYCLES))
-REF_CYCLES = 124   # the reference run: December 2025 (one month of 6-h cycles from SDATE)
+# hours between cycles: `wc` cycles every 24 h, its correction spacing, so the hand-off carries the first correction
+# into the next background (docs/weak_constraint.md); `ps` and `all` every 6 h
+DT_INIT = {'ps': 6, 'all': 6, 'wc': 24}
+
+
+def cycle_dates(dt_init, n=N_CYCLES):
+    return tuple((datetime.strptime(SDATE, '%Y-%m-%dT%H') + timedelta(hours=dt_init * k)).strftime('%Y-%m-%dT%H')
+                 for k in range(n))
+
+
+def ref_cycles(variant):
+    """The reference run's length: December 2025 (124 6-h cycles, or 31 24-h cycles)."""
+    return 31 * 24 // DT_INIT[variant]
 # analysis-forecast fields summarized at each output time: (file variable, level or None)
 FORECAST_FIELDS = (('z', 500), ('t', 850), ('u', 250), ('q', 850), ('sp', None))
 
@@ -126,7 +138,7 @@ def config(workdir, variant, ckpt, overrides=None):
         'ic_suffix': f'{WINDOW_H}h_{EPOCHS}it',
         'sdate': SDATE,
         'n_init': N_CYCLES,
-        'dt_init': 6,
+        'dt_init': DT_INIT[variant],
         'save_levs': [1000, 850, 500, 250, 50],
         'cycle': True,
         'hydrostatic_rebuild_z': True,
@@ -166,7 +178,8 @@ def config(workdir, variant, ckpt, overrides=None):
     return path, exp, windows
 
 
-REF_OVERRIDES = {'n_init': REF_CYCLES, 'print_every': 10}   # ref: print_every 10 keeps a month's log small
+def ref_overrides(variant):
+    return {'n_init': ref_cycles(variant), 'print_every': 10}   # ref: print_every 10 keeps a month's log small
 
 
 def tracked_config_path(variant):
@@ -174,7 +187,7 @@ def tracked_config_path(variant):
 
 
 _TRACKED_HEADER = """\
-# The T1-TEND2Z golden reference run, variant `{variant}`: December 2025 ({n} 6-h cycles from {sdate}).
+# The T1-TEND2Z golden reference run, variant `{variant}`: December 2025 ({n} {dt}-h cycles from {sdate}).
 # Written by `python tests/gpu/aifs_t1tend2z_golden.py configs` from the test harness
 # (tests/gpu/aifs_t1tend2z_golden.py); a CPU test in `make check` fails if the two differ, so change the
 # harness and rewrite this file, never edit it by hand. See docs/golden_t1tend2z.md.
@@ -199,7 +212,7 @@ def tracked_config(variant):
              if k in os.environ}
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            _, exp, windows = config(tmp, variant, CHECKPOINT['path'], {'exp': dict(REF_OVERRIDES)})
+            _, exp, windows = config(tmp, variant, CHECKPOINT['path'], {'exp': ref_overrides(variant)})
     finally:
         os.environ.update(saved)
     exp.update({'exp_name': f'golden_aifs_t1tend2z_{variant}_ref', 'path_output': './output/',
@@ -211,7 +224,7 @@ def write_tracked_configs():
     for variant in VARIANTS:
         exp, windows = tracked_config(variant)
         zp = exp['aifs_zarr_paths']
-        header = _TRACKED_HEADER.format(variant=variant, n=REF_CYCLES, sdate=SDATE,
+        header = _TRACKED_HEADER.format(variant=variant, n=ref_cycles(variant), dt=DT_INIT[variant], sdate=SDATE,
                                         era5=zp['era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr'],
                                         era5_sfc=zp['era5-o96-1979-2023-6h-v8.zarr'])
         with open(tracked_config_path(variant), 'w') as f:
@@ -359,7 +372,7 @@ def summarize(exp, windows, out, log):
     mean and std of a few analysis-forecast fields per output time; plus the
     z500 errors and hydrostatic-reset changes from the log."""
     cycles = []
-    for date in CYCLE_DATES:
+    for date in cycle_dates(exp['dt_init']):
         stem = os.path.join(out, f'{date}_%s_{WINDOW_H}h_{EPOCHS}it')
         with open(stem % 'loss_latent' + '.json') as f:
             history = json.load(f)
@@ -405,7 +418,7 @@ def main(argv=None):
     ap.add_argument('mode', choices=['check', 'regen', 'ref', 'configs'])
     ap.add_argument('variants', nargs='*', default=list(VARIANTS))
     ap.add_argument('--workdir', help='keep the runs here (default for check/regen: a temporary directory)')
-    ap.add_argument('--cycles', type=int, default=REF_CYCLES, help='ref: number of 6-h cycles')
+    ap.add_argument('--cycles', type=int, help='ref: number of cycles (default: December 2025, ref_cycles())')
     a = ap.parse_args(argv)
     if a.mode == 'configs':
         write_tracked_configs()
@@ -416,7 +429,8 @@ def main(argv=None):
     failed = False
     for variant in a.variants:
         workdir = os.path.join(a.workdir, variant) if a.workdir else tempfile.mkdtemp(prefix=f'golden_{variant}_')
-        overrides = {'exp': {**REF_OVERRIDES, 'n_init': a.cycles}} if a.mode == 'ref' else None
+        overrides = ({'exp': {**ref_overrides(variant), **({'n_init': a.cycles} if a.cycles else {})}}
+                     if a.mode == 'ref' else None)
         rc, log, exp, windows, out = run(workdir, variant, ckpt, overrides,
                                          timeout=None if a.mode == 'ref' else 3 * 3600)
         if rc != 0:
