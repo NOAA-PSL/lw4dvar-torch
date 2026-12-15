@@ -81,7 +81,6 @@ ISA_ENV = {'ATEN_CPU_CAPABILITY': 'avx2', 'MKL_CBWR': 'AVX2', 'ONEDNN_MAX_CPU_IS
 FORECAST_FIELDS = ['h500', 'TMP850', 'PRESsfc']
 
 
-
 def cpu_vendor():
     """The CPU vendor id from /proc/cpuinfo ('GenuineIntel', 'AuthenticAMD'), or None."""
     try:
@@ -100,6 +99,7 @@ def golden_path(vendor=None):
     if vendor not in GOLDEN_FILES:
         raise RuntimeError(f'no mini-ACE2 golden file for CPU vendor {vendor!r} (have {sorted(GOLDEN_FILES)})')
     return os.path.join(REPO_ROOT, 'tests', 'data', 'golden', GOLDEN_FILES[vendor])
+
 
 def _sha256(path):
     h = hashlib.sha256()
