@@ -1,7 +1,8 @@
 """The T1-TEND2Z golden test (tests/gpu/aifs_t1tend2z_golden.py): two 6-h
 cycles of the full solver with the real 37-level AIFS model on a GPU, for
-surface pressure alone (`ps`) and for every observation type (`all`),
-compared with tests/data/golden/aifs_t1tend2z_{ps,all}.json.
+surface pressure alone (`ps`), for every observation type (`all`) and for
+`all` with weak-constraint 4D-Var (`wc`), compared with
+tests/data/golden/aifs_t1tend2z_{ps,all,wc}.json.
 
 Marked `gpu`: never run by `make check` or CI. Run it on an Ursa H100 (the
 GPU the golden files come from), in the aifs3-r2t1 venv:
@@ -10,7 +11,7 @@ or with pytest in an env that has it: pytest -m gpu tests/gpu.
 
 The CPU tests below (in `make check`) check that both variants' configs pass
 the solver's config validation, and that the tracked reference-run configs
-(configs/config_golden_aifs_t1tend2z_{ps,all}.yml) match the harness.
+(configs/config_golden_aifs_t1tend2z_{ps,all,wc}.yml) match the harness.
 """
 
 import json
@@ -31,7 +32,8 @@ def test_golden_configs_load(tmp_path, variant):
     path, exp, windows = golden.config(tmp_path, variant, '/nonexistent/t1-tend2z.ckpt')
     loaded, loaded_windows = utils.load_config(path)
     assert loaded['hydrostatic_rebuild_z'] and loaded['reset_sp_from_z']
-    assert loaded.get('raobs_enabled', False) == (variant == 'all')
+    assert loaded.get('raobs_enabled', False) == (variant in ('all', 'wc'))
+    assert bool(loaded.get('weak_constraint')) == (variant == 'wc')
     for name in loaded_windows:
         utils.get_window(dict(loaded), name, loaded_windows)
 
