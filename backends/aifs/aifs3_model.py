@@ -112,6 +112,65 @@ class AIFS3Model(AIFSModel):
         self._pending_increment = None
         self.interface.model.latent_aggregator.register_forward_hook(self._add_pending_increment)
 
+    # ------------------------------------------------------------------
+    # State-independent additive model bias correction
+    # ------------------------------------------------------------------
+
+    _bias_B = None  # (n_points, n_prognostic_outputs, 5) physical units per harmonic; None = off
+
+    def set_bias_correction(self, path: Optional[str]) -> None:
+        """Add a fixed correction b(point, t) to the prognostic outputs of
+        every model step (`exp.model_bias_correction`), as in the free runs of
+        eagle/long-window/likelihood_diag/bias_corr.py: b = B @ h(t), with
+        h(t) = [1, cos a, sin a, cos d, sin d] (a = annual phase, d = diurnal
+        phase of the step's valid time). `path`: an npz with `B` (n_points,
+        n_prognostic_outputs, 5) in physical units, `prog_names` (the model's
+        prognostic outputs, in model-output order) and `lat`/`lon`."""
+        if path is None:
+            self._bias_B = None
+            return
+        z = np.load(path, allow_pickle=True)
+        names = [str(v) for v in z["prog_names"]]
+        prog = self._model_output_prognostic(names)
+        if not (np.allclose(np.asarray(z["lat"]), np.asarray(self.lats))
+                and np.allclose(np.asarray(z["lon"]) % 360, np.asarray(self.lons) % 360)):
+            raise ValueError(f"{path}: its grid differs from the model's")
+        self._bias_B = torch.as_tensor(np.asarray(z["B"]), device=self.device, dtype=torch.float32)
+        self._bias_idx = torch.as_tensor(prog, device=self.device)
+        print(f"model bias correction: {path} ({len(names)} prognostic outputs)")
+
+    def _model_output_prognostic(self, names):
+        """Model-output indices of the prognostic outputs, checked against `names`."""
+        import json
+        import zipfile
+        with zipfile.ZipFile(self.checkpoint.path) as zf:
+            member = [n for n in zf.namelist() if n.endswith("anemoi-metadata/anemoi.json")][0]
+            meta = json.loads(zf.read(member))
+        di = meta["data_indices"][self._dataset]
+        variables = meta["dataset"][self._dataset]["variables"]
+        out_names = [variables[i] for i in di["data"]["output"]["full"]]
+        prog = list(di["model"]["output"]["prognostic"])
+        got = [out_names[i] for i in prog]
+        if got != names:
+            raise ValueError(f"bias correction channels {names[:5]}... != the model's prognostic outputs {got[:5]}...")
+        return prog
+
+    @staticmethod
+    def _bias_harmonics(date: datetime.datetime) -> np.ndarray:
+        y0 = datetime.datetime(date.year, 1, 1, tzinfo=date.tzinfo)
+        doy = (date - y0).total_seconds() / 86400.0
+        hr = date.hour + date.minute / 60.0
+        a, d = 2 * np.pi * doy / 365.25, 2 * np.pi * hr / 24.0
+        return np.array([1.0, np.cos(a), np.sin(a), np.cos(d), np.sin(d)])
+
+    def _add_bias_correction(self, y_pred: torch.Tensor, date: datetime.datetime) -> torch.Tensor:
+        if self._bias_B is None:
+            return y_pred
+        h = torch.as_tensor(self._bias_harmonics(date), device=y_pred.device, dtype=torch.float32)
+        delta = torch.zeros(y_pred.shape[-2:], device=y_pred.device, dtype=y_pred.dtype)
+        delta[:, self._bias_idx] = (self._bias_B @ h).to(y_pred.dtype)
+        return y_pred + delta
+
     def _add_pending_increment(self, module, args, output):
         if self._pending_increment is None:
             return output
@@ -177,6 +236,7 @@ class AIFS3Model(AIFSModel):
             y_pred = self._predict_step_with_grad(state)
         else:
             y_pred = self._predict_step_with_grad_latent(state, latent_increment)
+        y_pred = self._add_bias_correction(y_pred, date)
         y_pred = self._fix_dry_mass(y_pred)
 
         check = self._reset.copy()

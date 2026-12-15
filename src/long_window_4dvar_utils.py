@@ -969,6 +969,11 @@ def get_model(exp):
             **kwargs,
         )
         model.set_dry_mass_fixer(_dry_mass_fixer_hpa(exp))
+        if exp.get('model_bias_correction'):
+            # a fixed additive correction of every model step (AIFS3 only; aifs3_model.set_bias_correction)
+            if not hasattr(model, 'set_bias_correction'):
+                raise ValueError('exp.model_bias_correction needs the aifs3 env (AIFS3Model)')
+            model.set_bias_correction(exp['model_bias_correction'])
         return model
     elif backend == 'fcn3':
         _ensure_backend_on_path('fcn3')
