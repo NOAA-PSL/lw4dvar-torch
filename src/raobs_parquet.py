@@ -441,7 +441,14 @@ def _profile_records(
                 # levels from different soundings.
                 # Genuinely repeated rows of the SAME launch still share one
                 # report_time, so they keep merging as before.
-                profile_key = (station_key, report_time)
+                # The time goes into the key as plain int seconds, never as
+                # the numpy datetime64 scalar: hash() of a datetime64 scalar
+                # leaks ~170 B per call in numpy 2.2.x (the aifs3 env has
+                # 2.2.6; 1.26 and 2.5 are fine), and this key is hashed for
+                # every level row and variable -- ~1.5 GB of host memory per
+                # cycle with raobs on, until SLURM's OOM killer stepped in
+                # (issue #43). Same seconds, so sorting is unchanged.
+                profile_key = (station_key, int(report_time.astype(np.int64)))
                 elevation_m = elevation[report_row]
                 record = None
                 if time_accepted:
