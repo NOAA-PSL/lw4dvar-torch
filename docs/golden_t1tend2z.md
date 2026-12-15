@@ -14,14 +14,15 @@ Files:
 |---|---|
 | `tests/gpu/aifs_t1tend2z_golden.py` | configs, run, summary, tolerance; CLI `check` / `regen` / `ref` |
 | `tests/gpu/test_golden_aifs_t1tend2z.py` | the pytest wrapper (marker `gpu`); its CPU config test is in `make check` |
-| `tests/data/golden/aifs_t1tend2z_{ps,all}.json` | the golden summaries |
-| `configs/config_golden_aifs_t1tend2z_{ps,all}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
+| `tests/data/golden/aifs_t1tend2z_{ps,all,wc}.json` | the golden summaries |
+| `configs/config_golden_aifs_t1tend2z_{ps,all,wc}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
 | `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa H100 |
 | `diagnostics/score_cycling.py` | scores a cycled run against ERA5 and the obs |
+| `diagnostics/compare_scores.py` | an experiment's scores vs its baseline (tables, intervals, figures); two golden summaries side by side |
 
-## The two variants
+## The variants
 
-Both variants run two 6-h cycles from 2025-12-01T00, with the settings of
+All variants run two cycles from 2025-12-01T00, with the settings of
 our Jan-Jun 2015 T1-TEND2Z cycling:
 
 - a 5-day window, 50 iterations;
@@ -34,6 +35,14 @@ our Jan-Jun 2015 T1-TEND2Z cycling:
   surface pressure plus radiosonde t, u, v and q. A PR that adds an
   observation type adds it to `all` (in `config()`), regenerates
   `aifs_t1tend2z_all.json` and reports the change.
+- **`wc`**: `all` with weak-constraint 4D-Var (`exp.weak_constraint`,
+  `docs/weak_constraint.md`): a model-error correction every 24 h of the
+  window (learn_rate_factor 0.75, weight_decay 1e-3, as in our 2015 T1
+  cycling), **cycled every 24 h** (`ps` and `all` cycle every 6 h). With
+  `dt_init == every_hours` the hand-off carries the +24 h correction into
+  the next background; 6-h cycling never exercises it. Its summary adds the
+  saved corrections. Its reference run is 31 cycles (December 2025). A PR
+  that adds an observation type to `all` regenerates this file too.
 
 The summary holds:
 

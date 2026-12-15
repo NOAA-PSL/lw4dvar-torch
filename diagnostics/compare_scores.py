@@ -304,7 +304,10 @@ def compare_golden(a, b, labels):
     L = labels
     lines = [f'# Golden summaries: `{L[0]}` vs `{L[1]}`', '']
     for ca, cb in zip(a['cycles'], b['cycles']):
-        lines += [f'## Cycle {ca["date"]}', '',
+        same = ca['date'] == cb['date']
+        lines += [f'## Cycle {ca["date"]}' if same else
+                  f'## Cycle {ca["date"]} (`{L[0]}`) / {cb["date"]} (`{L[1]}`): different cycle intervals, so the '
+                  'backgrounds (O-B, first cost) of cycles after the first are forecasts of different lengths', '',
                   f'| | {L[0]} | {L[1]} |', '|---|---|---|',
                   f'| cost, first epoch | {ca["loss"][0]:.1f} | {cb["loss"][0]:.1f} |',
                   f'| cost, last epoch | {ca["loss"][-1]:.1f} | {cb["loss"][-1]:.1f} |',
