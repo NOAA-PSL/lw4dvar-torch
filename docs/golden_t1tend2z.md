@@ -48,8 +48,9 @@ The summary holds:
 
 ## Running it
 
-Run `check` and `regen` on an Ursa H100 only: the golden files come from
-`u1-h100`, and an MI300x is not expected to match (see "Other GPUs").
+Run `check` and `regen` on an Ursa H100 or GH200: the golden files come
+from `u1-h100`, GH200 reproduces them, and an MI300x does not (see "Other
+GPUs").
 
 ```
 sbatch slurm/run_golden_aifs_t1tend2z.sh check          # both variants, ~25 min
@@ -68,8 +69,12 @@ why. The `ref` run below shows whether the change helps.
 
 ## Other GPUs: MI300X and GH200
 
-The golden files are H100-only, so `check` and `regen` refuse to run on
-any other GPU (`check --any-gpu` runs anyway, to measure the difference).
+The golden files come from `u1-h100`. GH200 reproduces them bit for bit
+(`check all`, job 29171990), so `check` and `regen` run on `u1-h100` and
+`u1-gh` and refuse to run on any other GPU. `check --any-gpu` runs anyway,
+to measure the difference. On MI300X, 2127 values of `all` differ (job
+29171968): area means by ~1e-4 relative, and the analysis z500 rms error by
+at most 0.08 m in a region and 0.03 m globally.
 The reference run and experiments can run on any of Ursa's GPU
 partitions. Override the launcher's `#SBATCH` lines, and
 `slurm/aifs3_env.sh` picks that partition's env:
@@ -78,7 +83,7 @@ partitions. Override the launcher's `#SBATCH` lines, and
 sbatch -p u1-mi300x --gres=gpu:mi300x:1 -c 12 --mem=240g -A gsienkf -q gpuwf -t 24:00:00 \
     slurm/run_golden_aifs_t1tend2z.sh ref all --workdir DIR
 sbatch -p u1-mi300x --gres=gpu:mi300x:1 -c 12 --mem=240g -A gsienkf -q gpuwf slurm/run_aifs3.sh CONFIG
-sbatch -p u1-gh --gres=gpu:1 -A gpu-ai4wp -q gpuwf slurm/run_aifs3.sh CONFIG
+sbatch -p u1-gh --gres=gpu:gh200:1 --mem=180g -A gpu-ai4wp -q gpuwf slurm/run_aifs3.sh CONFIG
 ```
 
 | Partition | Env | Attention |
@@ -92,10 +97,11 @@ run the same anemoi-models code as `aifs3-r2t1`: the only difference
 between their anemoi-core checkout and the T1 snapshot is an added class
 (`PrescribedOceanSurface`) that T1 doesn't use.
 
-bf16 results differ between GPU types (the H100 vs MI300x difference is
-0.1-1.7% in the cost, as in "Inputs" below). Compare an experiment with a
-baseline run on the same partition. The December 2025 baseline in this
-document comes from `u1-h100`.
+Results on MI300X differ from those on H100 and GH200 at the level above,
+so compare an MI300X experiment with a baseline run on MI300X. The December
+2025 baseline in this document comes from `u1-h100`; a GH200 run is
+directly comparable with it. Two cycles take about 13 min on both GH200
+and MI300X.
 
 ## Tolerance
 

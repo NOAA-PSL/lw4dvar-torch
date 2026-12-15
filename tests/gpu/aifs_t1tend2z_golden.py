@@ -401,8 +401,10 @@ def main(argv=None):
         return 0
     if a.mode in ('check', 'regen'):
         gpu = gpu_name()
-        if 'H100' not in gpu and not (a.mode == 'check' and a.any_gpu):
-            ap.error(f'{a.mode}: the golden files are H100-only and this GPU is {gpu!r}; run it on u1-h100 '
+        # GH200 reproduces the H100 golden files bit for bit (check all, job 29171990, 2026-12-15); MI300X does not
+        if 'H100' not in gpu and 'GH200' not in gpu and not (a.mode == 'check' and a.any_gpu):
+            ap.error(f'{a.mode}: the golden files are from H100 (GH200 reproduces them) and this GPU is {gpu!r}; '
+                     'run it on u1-h100 or u1-gh '
                      '(ref runs and experiments may use any partition; check --any-gpu measures the difference)')
     if a.mode == 'ref' and not a.workdir:
         ap.error('ref needs --workdir')
