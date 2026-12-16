@@ -97,15 +97,18 @@ def obs_period(cyc):
 
 def block_bootstrap_ratio(mse_base, mse_exp, block, n_boot=2000, seed=0):
     """95% interval of 100*(sqrt(mean mse_exp)/sqrt(mean mse_base) - 1) by a
-    moving-block bootstrap over cycles (paired)."""
+    circular block bootstrap over cycles (paired).
+
+    Circular (indices wrap), so every cycle is drawn equally often: a plain moving-block
+    resample under-draws the first and last cycles, and with few blocks its interval can
+    miss the point estimate. The block is capped at n // 3 so a resample has >= 3 blocks."""
     rng = np.random.default_rng(seed)
     n = len(mse_base)
-    block = max(1, min(block, n))
-    starts = np.arange(n - block + 1)
+    block = max(1, min(block, n // 3))
     nb = int(np.ceil(n / block))
     vals = np.empty(n_boot)
     for b in range(n_boot):
-        idx = np.concatenate([np.arange(s, s + block) for s in rng.choice(starts, nb)])[:n]
+        idx = np.concatenate([(s + np.arange(block)) % n for s in rng.integers(0, n, nb)])[:n]
         vals[b] = 100 * (np.sqrt(mse_exp[idx].mean() / mse_base[idx].mean()) - 1)
     return np.percentile(vals, [2.5, 97.5])
 
@@ -193,7 +196,7 @@ def fig_rmse_change(res, path):
             ci = np.array([res['fields'][n][r]['ci'][k] for n in names])
             yy = y + (k - (nexp - 1) / 2) * h
             ax.barh(yy, ch, height=h * 0.9, color=COLORS[1 + k], label=L[1 + k])
-            ax.errorbar(ch, yy, xerr=[ch - ci[:, 0], ci[:, 1] - ch], fmt='none', ecolor='k', lw=0.8, capsize=2)
+            ax.errorbar(ch, yy, xerr=[np.clip(ch - ci[:, 0], 0, None), np.clip(ci[:, 1] - ch, 0, None)], fmt='none', ecolor='k', lw=0.8, capsize=2)
         ax.axvline(0, color='k', lw=0.8)
         ax.set_title(r)
         ax.set_xlabel(f'rmse change vs {L[0]} (%)')
