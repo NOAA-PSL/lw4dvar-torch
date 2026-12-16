@@ -18,15 +18,17 @@ case "${SLURM_JOB_PARTITION:-}" in
       source $SF/eagle/latent/EAGLE/conda/etc/profile.d/conda.sh; conda activate anemoi-rocm; PY=python; fi
     rocm-smi --showproductname 2>/dev/null | grep -m1 'Card SKU' || true ;;
   u1-gh)
-    E=$SF/envs/anemoi-gh200
-    export PATH=$E/bin:$PATH
-    # the env's own site-packages win over ~/.local (x86 pyarrow there); do not set PYTHONNOUSERSITE=1
-    # (with it Triton's flex-attention build fails, cuda.h not found)
-    export PYTHONPATH=$SF/envs/gh200-lwatms-extra:$E/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}
+    # an AIFS3_GH_PYTHON override brings its own packages: anemoi-gh200's PATH/PYTHONPATH only for the default
+    if [ -n "${AIFS3_GH_PYTHON:-}" ]; then PY=$AIFS3_GH_PYTHON; else
+      E=$SF/envs/anemoi-gh200
+      export PATH=$E/bin:$PATH
+      # the env's own site-packages win over ~/.local (x86 pyarrow there); do not set PYTHONNOUSERSITE=1
+      # (with it Triton's flex-attention build fails, cuda.h not found)
+      export PYTHONPATH=$SF/envs/gh200-lwatms-extra:$E/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}
+      PY=python; fi
     module load cuda/12.9.1 >/dev/null 2>&1   # cuda.h for Triton's helper (flex-attention backward)
     CH=${CUDA_HOME:-$(dirname "$(dirname "$(command -v nvcc 2>/dev/null || echo /x/bin/nvcc)")")}
     export CPATH=$CH/include${CPATH:+:$CPATH}
-    PY=${AIFS3_GH_PYTHON:-python}
     nvidia-smi -L ;;
   *)
     # Triton (anemoi-models' graph-attention kernel) compiles a helper that needs cuda.h
