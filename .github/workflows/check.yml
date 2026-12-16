@@ -21,10 +21,12 @@ jobs:
       # The mini-ACE2 goldens come in a pair, one per CPU vendor (tests/README.md),
       # and ace2-mini checks only the one its runner's vendor picks, so a PR that
       # regenerates one but not the other would pass here and fail later PRs.
+      # Modified files only (--diff-filter=M): adding a vendor's golden for the first
+      # time (as when the Intel file was introduced) is not a one-sided regeneration.
       - name: mini-ACE2 goldens changed together
         if: github.event_name == 'pull_request'
         run: |
-          changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" -- tests/data/golden/)
+          changed=$(git diff --name-only --diff-filter=M "origin/${{ github.base_ref }}...HEAD" -- tests/data/golden/)
           amd=$(echo "$changed" | grep -c '/mini_ace2\.json$' || true)
           intel=$(echo "$changed" | grep -c '/mini_ace2_intel\.json$' || true)
           if [ "$amd" != "$intel" ]; then
