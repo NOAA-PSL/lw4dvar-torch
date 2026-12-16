@@ -14,14 +14,15 @@ Files:
 |---|---|
 | `tests/gpu/aifs_t1tend2z_golden.py` | configs, run, summary, tolerance; CLI `check` / `regen` / `ref` |
 | `tests/gpu/test_golden_aifs_t1tend2z.py` | the pytest wrapper (marker `gpu`); its CPU config test is in `make check` |
-| `tests/data/golden/aifs_t1tend2z_{ps,all}.json` | the golden summaries |
-| `configs/config_golden_aifs_t1tend2z_{ps,all}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
+| `tests/data/golden/aifs_t1tend2z_{ps,all,wc}.json` | the golden summaries |
+| `configs/config_golden_aifs_t1tend2z_{ps,all,wc}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
 | `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa H100 |
 | `diagnostics/score_cycling.py` | scores a cycled run against ERA5 and the obs |
+| `diagnostics/compare_scores.py` | an experiment's scores vs its baseline (tables, intervals, figures); two golden summaries side by side |
 
-## The two variants
+## The variants
 
-Both variants run two 6-h cycles from 2025-12-01T00, with the settings of
+All variants run two cycles from 2025-12-01T00, with the settings of
 our Jan-Jun 2015 T1-TEND2Z cycling:
 
 - a 5-day window, 50 iterations;
@@ -34,6 +35,14 @@ our Jan-Jun 2015 T1-TEND2Z cycling:
   surface pressure plus radiosonde t, u, v and q. A PR that adds an
   observation type adds it to `all` (in `config()`), regenerates
   `aifs_t1tend2z_all.json` and reports the change.
+- **`wc`**: `all` with weak-constraint 4D-Var (`exp.weak_constraint`,
+  `docs/weak_constraint.md`): a model-error correction every 24 h of the
+  window (learn_rate_factor 0.75, weight_decay 1e-3, as in our 2015 T1
+  cycling), **cycled every 24 h** (`ps` and `all` cycle every 6 h). With
+  `dt_init == every_hours` the hand-off carries the +24 h correction into
+  the next background; 6-h cycling never exercises it. Its summary adds the
+  saved corrections. Its reference run is 31 cycles (December 2025). A PR
+  that adds an observation type to `all` regenerates this file too.
 
 The summary holds:
 
@@ -168,6 +177,25 @@ Fit to the obs at +6 h, rms of O-B / O-A:
 The full numbers, by cycle and raob level, are in the runs' `scores.json`:
 `/scratch4/BMC/gsienkf/whitaker/golden/ref2025/{ps,all}/scores.json`.
 
+## Check of the `wc` variant over 70 daily cycles (2026-12-16)
+
+`all` and `wc`, both with `dt_init: 24`, cycled 2025-12-01 .. 2026-02-08 on
+GH200 (record: lw4dvar-torch-experiments `frolovsa/wc-golden-t1tend2z`).
+
+- The feature works mechanically: corrections are nonzero, carried and
+  handed off, and their size stays flat over 70 cycles. WC costs +14% per
+  cycle.
+- Skill is mixed. Against SC24, analysis minus ERA5 rmse:
+  - NH z500 -17.5% and t250 -10%, and the NH z500 low bias is removed
+    (-3.2 -> +0.2 m);
+  - tropics t850 +28%, sp +35%, z500 +20%, and global q850 +10%;
+  - fit to the obs at +6 h is 25-35% better.
+- With these settings (weight decay 1e-3, i.e. almost no prior on the
+  corrections) WC is not a default skill improvement. A sized Q is the next
+  test.
+- SC24 vs the 6-h SC reference (December): global z500 +5%, NH z500 +17%,
+  t850 -4%, q850 -6%.
+
 ## Running an experiment against the baseline
 
 `configs/config_golden_aifs_t1tend2z_ps.yml` and `..._all.yml` are the
@@ -198,7 +226,16 @@ algorithm change):
        --era5-sfc /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr
    ```
 
-5. Compare `scores.json` with the baseline's.
+5. Compare `scores.json` with the baseline's:
+
+   ```
+   python diagnostics/compare_scores.py scores BASE/scores.json scores.json \
+       --labels BASE EXP --out report/exp_vs_base [--wc-rundir output/<exp_name>]
+   ```
+
+   It writes rmse changes with 95% intervals (circular block bootstrap over
+   cycles, paired), biases, obs fits, and figures. Compare like with like:
+   same cycles, same `dt_init`, same GPU type.
 
 Run experiment configs from untracked copies, as with any one-off config.
 If the change becomes the new default, it goes into the harness's
