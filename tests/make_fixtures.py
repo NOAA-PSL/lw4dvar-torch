@@ -45,6 +45,7 @@ golden -- the golden outputs (layer 4; tests/golden/, tests/ace2/):
   data/golden/toy_obs.json  the toy runs' frozen obs values: written only
       with --toy-obs (or if missing), never to absorb a solver change
   data/golden/mini_ace2.json  with --ace2: the mini-ACE2 run's summary
+                              (mini_ace2_intel.json on an Intel CPU)
       (tests/ace2/mini_ace2.py; needs fme and the checkpoint, as
       `make check-ace2` does)
 Regenerating is a deliberate change: run it in the CI env
@@ -378,11 +379,12 @@ def golden(args):
             if rc != 0:
                 sys.exit(f'mini-ACE2 run failed:\n{log[-4000:]}')
             summary = mini_ace2.summarize(exp, windows, out)
-        os.makedirs(os.path.dirname(mini_ace2.GOLDEN), exist_ok=True)
-        with open(mini_ace2.GOLDEN, 'w') as fh:
+        golden_file = mini_ace2.golden_path()      # this machine's CPU vendor
+        os.makedirs(os.path.dirname(golden_file), exist_ok=True)
+        with open(golden_file, 'w') as fh:
             json.dump(summary, fh, indent=1)
             fh.write('\n')
-        print(f'wrote {mini_ace2.GOLDEN}')
+        print(f'wrote {golden_file}')
 
 
 def main():
