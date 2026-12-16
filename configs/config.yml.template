@@ -635,7 +635,8 @@ exp:
   # 'aifs_autocast_dtype' is a deprecated alias for this key.
   #autocast_dtype: 'bfloat16'
   # aifs_attention: AIFS only. Unset (default) keeps the checkpoint's own
-  # attention (flash-attn). 'block_sliding_window' swaps in an exact
+  # attention (flash-attn) on CUDA, and on ROCm (no flash-attn build) means
+  # 'flex_sliding_window', so one config runs on both. 'block_sliding_window' swaps in an exact
   # flash-attn-free sliding-window attention
   # (backends/aifs/aifs_attention.py), for platforms without flash-attn
   # (ROCm/MI300X, env lwaifs2-rocm). 'flex_sliding_window' is the same
