@@ -143,7 +143,7 @@ def write_markdown(res, path, block, sources):
     lines = [f'# {" vs ".join(L)}: {len(dates)} common cycles, {dates[0]} .. {dates[-1]}', '',
              'Sources: ' + ', '.join(f'`{L[i]}` = `{s}`' for i, s in enumerate(sources)), '',
              f'## Analysis minus ERA5: rmse, and the change from `{L[0]}` in % '
-             f'(95% interval: moving-block bootstrap over cycles, blocks of {block})', '']
+             f'(95% interval: circular block bootstrap over cycles, blocks of {block})', '']
     hdr = '| field | region | ' + ' | '.join(L) + ' | ' + ' | '.join(f'{x} change % [95%]' for x in L[1:]) + ' |'
     lines += [hdr, '|' + '---|' * (2 + len(L) + len(L) - 1)]
     for name, regs in res['fields'].items():
