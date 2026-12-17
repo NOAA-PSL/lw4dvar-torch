@@ -22,7 +22,7 @@ from radiance_toy import make_bundle, operator_inputs, reference
 
 SRC = os.path.join(os.path.dirname(__file__), '..', '..', 'src')
 # sha256 of radianced/operator.py and radianced/scene_bc.py at the commit
-# tagged decoders-lw4dvar-2026-12 (6e1ebfc)
+# tagged decoders-lw4dvar-2026-12 (e4da46a)
 RELEASED = {
     'obs_radiance_operator.py': '5d9af42f051701e0432da41572fd38d5fb7b239b07c729f9fabd3e6ab085440e',
     'scene_bc.py': '3d27f4338944be629527b4c89e56ff7be589d4f3286a371fc3e13964e243edb2',
