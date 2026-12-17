@@ -177,3 +177,37 @@ def test_detach_q_channels(tmp_path):
     p.traj['detach_q_ch'] = None
     me_ref = radiance_obs.hx_at_time(p.model, d, p.traj, p.grid_interp, 0)[1]
     assert torch.equal(me.detach(), me_ref.detach())
+
+
+def test_withheld_obs_stay_out_of_the_emissivity_fit(tmp_path):
+    """With the emissivity control and window_state_scenes, a withheld ob's
+    window channels fit neither z nor the state (they are scored only)."""
+    p = make_problem(tmp_path, {'emis_control': 'per_obs', 'window_state_scenes': ALL_EMIS})
+    x0 = p.random_increment(seed=7)
+    zeta = p.zeta0(scale=0.5)
+    wh = p.traj['withheld'] & p.traj['z_active']
+    assert wh.any()
+    J, g_x, g_z = p.cost_and_grads(x0, zeta)
+    for j, i in torch.nonzero(wh).tolist():
+        p.traj['y'][j, i, p.traj['emis_idx']] += 3.0
+    J2, g_x2, g_z2 = p.cost_and_grads(x0, zeta)
+    assert float(J2) == pytest.approx(float(J), rel=1e-14)
+    assert torch.equal(g_x, g_x2) and torch.equal(g_z, g_z2)
+
+
+def test_detach_q_channels_on_window_state_obs(tmp_path):
+    """A window channel in detach_q_channels keeps its T-only gradient on the
+    obs whose window channels act on the state (window_state_scenes)."""
+    def q_grad(detach):
+        p = make_problem(tmp_path, {'emis_control': 'per_obs', 'window_state_scenes': ALL_EMIS,
+                                    'detach_q_channels': detach})
+        p.traj['zeta'] = p.zeta0(scale=0.5)
+        p.traj['assimilate_idx'] = []   # window channels only
+        d = {k: v.detach().clone().requires_grad_(k == 'q') if torch.is_tensor(v) else v
+             for k, v in p.model.decode_state(p.state).items()}
+        J = sum(radiance_obs.cost_at_time(p.model, d, p.traj, p.grid_interp, j)
+                for j in range(len(p.psobs_traj['step_lo'])))
+        (gq,) = torch.autograd.grad(J, d['q'])
+        return gq
+    assert torch.count_nonzero(q_grad([])) > 0
+    assert torch.count_nonzero(q_grad([1, 2])) == 0

@@ -122,9 +122,9 @@ class RadianceOperator(torch.nn.Module):
 
     def assemble(self, fields, obs):
         """Stack the decoder inputs, in `input_features` order, physical units -> (n_obs, n_in)."""
-        t, q, sp = fields["t"], fields["q"], fields["sp"]
         if self.layered:
             return self._assemble_layers(fields, obs)
+        t, q, sp = fields["t"], fields["q"], fields["sp"]
         if t.shape[0] != len(self.t_levels_hpa):
             raise ValueError(f"t has {t.shape[0]} levels, expected {len(self.t_levels_hpa)} ({self.t_levels_hpa})")
         n_obs = sp.shape[0]

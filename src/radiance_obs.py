@@ -605,6 +605,16 @@ def zeta_to_z(traj, zeta, oind, log_sig):
 # forward operator + QC
 # ---------------------------------------------------------------------------
 
+def _detach_q_channels(traj, x, z, model_equivalent):
+    """`detach_q_channels`: on those channels, the same values with no
+    gradient through the decoder's q inputs (T-only gradient)."""
+    if traj.get('detach_q_ch') is None or not model_equivalent.requires_grad:
+        return model_equivalent
+    x_nq = torch.where(traj['q_input_cols'], x.detach(), x)   # same values, no gradient through q
+    me_nq, _, _ = traj['op'](x_nq, z)
+    return torch.where(traj['detach_q_ch'], me_nq, model_equivalent)
+
+
 def hx_at_time(model, decoded, traj, grid_interp, oind, z=None, return_inputs=False):
     """H(x) and QC at obs slot `oind`.
 
@@ -639,10 +649,7 @@ def hx_at_time(model, decoded, traj, grid_interp, oind, z=None, return_inputs=Fa
     if z is None and traj.get('zeta_eval') is not None:
         z = zeta_to_z(traj, traj['zeta_eval'], oind, log_sig)
         model_equivalent, _, _ = op(x, z)
-    if traj.get('detach_q_ch') is not None and model_equivalent.requires_grad:
-        x_nq = torch.where(traj['q_input_cols'], x.detach(), x)   # same values, no gradient through q
-        me_nq, _, _ = op(x_nq, z)
-        model_equivalent = torch.where(traj['detach_q_ch'], me_nq, model_equivalent)
+    model_equivalent = _detach_q_channels(traj, x, z, model_equivalent)
     innovation = traj['y'][oind] - model_equivalent
 
     scene = traj['scene'][oind]
@@ -717,13 +724,16 @@ def cost_at_time(model, decoded, traj, grid_interp, oind, log_prefix=None):
         ws = traj['window_state'][oind]
         if ws.any():
             tb_s, _, _ = traj['op'](x, z)
+            tb_s = _detach_q_channels(traj, x, z, tb_s)
             tb_e = torch.where(ws[:, None], tb_s, tb_e)
             if traj['oberr_model'] != 'none':
                 ws = ws & traj['cloud_ok'][oind]
             act = act | ws
         innov_e = traj['y'][oind][:, e] - tb_e[:, e]
         sig_e = sigma[..., e]
-        ok = screened[:, None] & act[:, None] & (innov_e.abs() <= traj['bg_check'] * sig_e).detach()
+        # `used` (hx_at_time, same values as tb_e) also drops withheld obs and
+        # scenes that `channel_scenes` excludes, so those never fit z or the state
+        ok = used[:, e] & act[:, None]
         rn_e = torch.where(ok, innov_e, torch.zeros_like(innov_e)) / sig_e
         We = traj['corr_whiten_e']
         if We is not None:

@@ -16,9 +16,10 @@ when the obs are read, like `extra_bc`:
     sat_k (k = 1..nsat-1)         per-satellite offsets
 Scenes as in long_window_4dvar_utils._atms_scene_codes (ocean_clear, land, snow, seaice, ocean_cloudy).
 
-Coefficients are fitted on the 2015-16 ERA5 pair files by a37tmp/scene_bc/fit_scene_bc.py and stored as JSON
-({sensor, target, predictors, scenes, channels, beta[scene][channel][k], ...}). `apply(json, frame, date)` returns the
-(nobs, nch) bias to subtract from y (NaN-free; 0 where a scene has no fit).
+Coefficients are fitted on the 2015-16 ERA5 pair files by scripts/lw4dvar_tables/fit_scene_bc.py and stored as JSON
+({sensor, target, predictors, scenes, channels, beta[scene][channel][k], ...}). `apply(table, scene, P)` takes the
+loaded table, the scene codes (nobs,) and the predictors P (nobs, npred) and returns the (nobs, nch) bias to subtract
+from y (0 where a scene has no fit).
 """
 import json
 import math

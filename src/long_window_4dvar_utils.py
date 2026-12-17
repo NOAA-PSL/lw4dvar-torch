@@ -3302,13 +3302,14 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
 
         torch.nn.utils.clip_grad_norm_([control], max_norm=1.0)
 
-        optimizer.step()
-        scheduler.step()
         # the emissivity control keeps a constant rate: its per-ob problem is
-        # small and is re-fit from zero every window
+        # small and is re-fit from zero every window. Set before every step:
+        # building the warmup scheduler already scaled it by start_factor
         for group in optimizer.param_groups:
             if group.get('zeta'):
                 group['lr'] = group['initial_lr']
+        optimizer.step()
+        scheduler.step()
         logger.info(f'epoch={epoch}, lr={scheduler.get_last_lr()[0]}, loss={loss.item()}')
 
     if increment_best is not None:
