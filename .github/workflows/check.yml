@@ -17,6 +17,22 @@ jobs:
         with:
           submodules: false
           lfs: false
+          fetch-depth: 0     # the golden-pair guard diffs against the base branch
+      # The mini-ACE2 goldens come in a pair, one per CPU vendor (tests/README.md),
+      # and ace2-mini checks only the one its runner's vendor picks, so a PR that
+      # regenerates one but not the other would pass here and fail later PRs.
+      # Modified files only (--diff-filter=M): adding a vendor's golden for the first
+      # time (as when the Intel file was introduced) is not a one-sided regeneration.
+      - name: mini-ACE2 goldens changed together
+        if: github.event_name == 'pull_request'
+        run: |
+          changed=$(git diff --name-only --diff-filter=M "origin/${{ github.base_ref }}...HEAD" -- tests/data/golden/)
+          amd=$(echo "$changed" | grep -c '/mini_ace2\.json$' || true)
+          intel=$(echo "$changed" | grep -c '/mini_ace2_intel\.json$' || true)
+          if [ "$amd" != "$intel" ]; then
+            echo "::error::mini_ace2.json and mini_ace2_intel.json must be regenerated together (tests/README.md)"
+            exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -63,3 +79,13 @@ jobs:
           echo "ISA: $(grep -o -w -E 'avx2|avx512f' /proc/cpuinfo | sort -u | tr '\n' ' ')"
           python -c "import torch; print('torch', torch.__version__, 'default ATen capability', torch.backends.cpu.get_cpu_capability())"
       - run: make check-ace2
+        env:
+          LW4DVAR_SUMMARY_OUT: ${{ github.workspace }}/mini_ace2_summary.json
+      # this run's summary, to compare with the golden or to make a new one
+      # (one golden per CPU vendor: tests/README.md)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mini-ace2-summary
+          path: mini_ace2_summary.json
+          if-no-files-found: ignore

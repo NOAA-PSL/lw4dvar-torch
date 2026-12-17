@@ -349,7 +349,7 @@ def test_get_raobs_q_error_rh_percent_table_not_merged_with_defaults(tmp_path):
     tp = [math.log(500.), math.log(1000.)]
     tv = [10., 20.]
     expected_rh_fraction = np.interp(math.log(850.), tp, tv) / 100.
-    expected = expected_rh_fraction * _saturation_specific_humidity(293.15, 1000.)
+    expected = expected_rh_fraction * _saturation_specific_humidity(293.15, 850.)
     assert raobs_traj['default_error_q'].item() == pytest.approx(expected, rel=1e-6)
 
 
@@ -578,6 +578,10 @@ def test_observations_raobs_obs_density_box_deg(tmp_path):
     ({'model_backend': 'ace2', 'aifs_ic_source': 'training_zarr'}, 'model_backend: aifs only'),
     ({'reset_ocean_vars': ['siconc']}, 'set reset_skt_ocean'),
     ({'model_backend': 'fcn3', 'reset_all_vars': ['sd']}, 'aifs and aurora only'),
+    ({'model_backend': 'ace2', 'hydrostatic_rebuild_z': True}, 'hydrostatic_rebuild_z'),
+    ({'model_backend': 'fcn3', 'reset_sp_from_z': True}, 'reset_sp_from_z'),
+    ({'hydrostatic_rebuild_z': True, 'hydrostatic_p_top': 0}, 'hydrostatic_p_top'),
+    ({'hydrostatic_p_top': '100'}, 'hydrostatic_p_top'),
 ])
 def test_aifs_ic_source_validation(tmp_path, extra, match):
     with pytest.raises(ValueError, match=match):

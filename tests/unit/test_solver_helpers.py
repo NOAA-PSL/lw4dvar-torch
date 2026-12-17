@@ -592,3 +592,16 @@ def test_reset_skt_over_ocean_with_extra_vars():
     assert torch.equal(out[0, :, :, [0, 1, 3]], state[0, :, :, [0, 1, 3]])
     with pytest.raises(ValueError, match='reset_all_vars'):
         utils.reset_vars_from_era5(model, SimpleNamespace(state=state, date='d'), verif, ['sd'])
+
+
+@pytest.mark.parametrize('hip, configured, expected', [
+    (None, None, None),                                    # CUDA: the checkpoint's own (flash) attention
+    (None, 'block_sliding_window', 'block_sliding_window'),
+    ('7.0.51831', None, 'flex_sliding_window'),            # ROCm: no flash-attn build
+    ('7.0.51831', 'block_sliding_window', 'block_sliding_window'),
+])
+def test_aifs_attention_default_by_platform(monkeypatch, hip, configured, expected):
+    import torch
+    monkeypatch.setattr(torch.version, 'hip', hip, raising=False)
+    exp = {} if configured is None else {'aifs_attention': configured}
+    assert utils.aifs_attention(exp) == expected
