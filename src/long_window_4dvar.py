@@ -59,6 +59,7 @@ import numpy as np
 import torch
 
 import long_window_4dvar_utils as utils
+import radiance_obs
 
 # initialize logger
 logger = utils.get_logger()
@@ -229,10 +230,14 @@ for k in range(exp_config['n_init']):
         # exp.raobs_enabled is True, in which case every call below just
         # assimilates surface pressure, unchanged (see get_raobs).
         raobs_traj = utils.get_raobs(exp_config, model, logger, grid_interp, psobs_traj)
+        # satellite radiances (ATMS, AMSU-A, IASI; docs/radiances.md) -- None
+        # unless an observations.<sensor> block is enabled
+        rad_trajs = radiance_obs.get_radobs(exp_config, model, logger, grid_interp, psobs_traj)
 
         # call the optimization routine
         analysis_state, lsave = utils.compute_optimal(
             exp_config, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj,
+            rad_trajs=rad_trajs,
         )
         # optional hydrostatic reset of the analysis before it is saved and
         # seeds the next cycle: z rebuilt from T and q, and/or sp diagnosed
@@ -244,7 +249,7 @@ for k in range(exp_config['n_init']):
         # save initial and final trajectory in model and observation space.
         utils.save_trajectory_diagnostics(
             exp_config, model, input_encoded, analysis_state, verif_ic, psobs_traj,
-            exp_config['save_levs'], grid_interp, logger, raobs_traj,
+            exp_config['save_levs'], grid_interp, logger, raobs_traj, rad_trajs=rad_trajs,
         )
         # print z500 error before and after optimization. The latent
         # analysis_state is always valid at window_start + dt_verif, not
