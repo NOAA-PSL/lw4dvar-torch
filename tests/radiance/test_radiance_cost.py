@@ -185,7 +185,11 @@ def test_withheld_obs_stay_out_of_the_emissivity_fit(tmp_path):
     p = make_problem(tmp_path, {'emis_control': 'per_obs', 'window_state_scenes': ALL_EMIS})
     x0 = p.random_increment(seed=7)
     zeta = p.zeta0(scale=0.5)
-    wh = p.traj['withheld'] & p.traj['z_active']
+    # the toy's withheld rows are clear ocean: withhold the first z-active ob of every slot
+    z_act = p.traj['z_active']
+    first = z_act & (z_act.long().cumsum(-1) == 1)
+    p.traj['withheld'] = p.traj['withheld'] | first
+    wh = p.traj['withheld'] & z_act
     assert wh.any()
     J, g_x, g_z = p.cost_and_grads(x0, zeta)
     for j, i in torch.nonzero(wh).tolist():
