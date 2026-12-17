@@ -854,3 +854,25 @@ def test_use_drift_position_falls_back_to_launch_position_when_missing(tmp_path)
     assert data['mask_t'][0][0, 0]
     assert data['lat_t'][0][0, 0] == pytest.approx(10.)
     assert data['lon_t'][0][0, 0] == pytest.approx(20.)
+
+
+def test_profile_key_time_is_plain_int_not_numpy_datetime64(tmp_path, monkeypatch):
+    # Issue #43: hash() of a numpy datetime64 scalar leaks ~170 B per call
+    # in numpy 2.2.x, and the profile key is hashed for every level row and
+    # variable -- about 1.5 GB of host memory per cycle with raobs on. The
+    # key's launch time must be plain int seconds.
+    import raobs_parquet
+    captured = {}
+    original = raobs_parquet._profile_records
+
+    def capture(*args, **kwargs):
+        captured['records'], skipped = original(*args, **kwargs)
+        return captured['records'], skipped
+
+    monkeypatch.setattr(raobs_parquet, '_profile_records', capture)
+    t0 = datetime(2015, 1, 1, 0)
+    write_cycle(tmp_path, t0, [report(1, time=t0)], [level(1, pressure=850.)])
+    load(tmp_path, [t0], {'t': [850.]}, ['t'])
+    (slot_index, (station_key, launch_time)), = captured['records']
+    assert type(launch_time) is int
+    assert launch_time == int(np.datetime64(t0, 's').astype(np.int64))

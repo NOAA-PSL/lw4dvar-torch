@@ -37,6 +37,46 @@ def test_mini_ace2_tolerance_routing(path, expected):
     assert mini_ace2.tolerance(path) == expected
 
 
+
+@pytest.mark.parametrize('vendor, filename', [
+    ('AuthenticAMD', 'mini_ace2.json'),
+    ('GenuineIntel', 'mini_ace2_intel.json'),
+])
+def test_mini_ace2_golden_path_per_vendor(vendor, filename, monkeypatch):
+    expected = os.path.join(mini_ace2.REPO_ROOT, 'tests', 'data', 'golden', filename)
+    assert mini_ace2.golden_path(vendor) == expected
+    assert os.path.exists(expected)
+    # the automatic path: no vendor given, so it asks cpu_vendor()
+    monkeypatch.setattr(mini_ace2, 'cpu_vendor', lambda: vendor)
+    assert mini_ace2.golden_path() == expected
+
+
+def test_mini_ace2_golden_path_unknown_vendor():
+    with pytest.raises(RuntimeError, match='no mini-ACE2 golden file'):
+        mini_ace2.golden_path('HygonGenuine')
+
+
+# the automatic path, when cpu_vendor() finds an unknown vendor or none at all
+@pytest.mark.parametrize('vendor', ['HygonGenuine', None])
+def test_mini_ace2_golden_path_unknown_detected_vendor(vendor, monkeypatch):
+    monkeypatch.setattr(mini_ace2, 'cpu_vendor', lambda: vendor)
+    with pytest.raises(RuntimeError, match='no mini-ACE2 golden file'):
+        mini_ace2.golden_path()
+
+
+@pytest.mark.parametrize('cpuinfo, expected', [
+    ('processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: x\n', 'GenuineIntel'),
+    ('processor\t: 0\nvendor_id\t: AuthenticAMD\n', 'AuthenticAMD'),
+    ('processor\t: 0\n', None),
+])
+def test_mini_ace2_cpu_vendor_parses_cpuinfo(cpuinfo, expected, monkeypatch):
+    import builtins
+    import io
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, 'open',
+                        lambda f, *a, **k: io.StringIO(cpuinfo) if f == '/proc/cpuinfo' else real_open(f, *a, **k))
+    assert mini_ace2.cpu_vendor() == expected
+
 def test_compare_callable_absolute_tolerance():
     def tol(path):
         return (0.0, 0.5) if path.startswith('/a') else (0.0, 0.0)

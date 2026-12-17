@@ -223,8 +223,8 @@ class AIFS3ZarrModel(AIFS3Model):
         import training_zarr
 
         md = self.handler.metadata
-        spec = training_zarr.join_spec(load_metadata(checkpoint_path)["config"], self._dataset)
-        self.training_zarr = training_zarr.TrainingZarr(spec, zarr_paths)
+        segments = training_zarr.dataset_spec(load_metadata(checkpoint_path)["config"], self._dataset)
+        self.training_zarr = training_zarr.open_training_zarr(segments, zarr_paths)
         if not (np.allclose(self.training_zarr.latitudes, self.lats)
                 and np.allclose(self.training_zarr.longitudes, self.lons)):
             raise ValueError("the training zarrs' grid differs from the checkpoint's")

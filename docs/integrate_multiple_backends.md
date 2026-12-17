@@ -1931,7 +1931,8 @@ cycles; H100 against the original MI300x run):
 - Costs agree to within 1.3%: 284,813 -> 124,415 against 283,066 -> 125,189
   in cycle 1.
 - The z rebuild and sp reset changes agree to about 0.01 m and 0.001 hPa.
-- z500 RMSE after the analysis is 10.96 / 11.47 m, against 11.00 / 11.49 m.
+- NH z500 RMSE after the analysis is 10.96 / 11.47 m, against 11.00 / 11.49 m
+  (the driver prints NH, tropics, SH, global; global is 8.24 / 8.80 m on H100).
 - The differences are the bf16 arithmetic of the two GPUs over the 5-day
   rollout.
 

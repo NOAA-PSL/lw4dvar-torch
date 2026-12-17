@@ -28,11 +28,13 @@ cd "$(dirname "$(dirname "$SCRIPT")")"
 # Triton (used by anemoi-models' graph-attention kernel) compiles a small
 # CUDA driver-API helper with the system gcc on first use and needs cuda.h,
 # which the conda env doesn't ship -- the cuda module provides it via CPATH.
-module load cuda/12.8.1
+# Other partitions (MI300X, GH200): slurm/aifs3_env.sh.
+AIFS3_DEFAULT_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3/bin/python
+source slurm/aifs3_env.sh
 CONFIG=${1:-configs/config_test_aifs3.yml}
 # AIFS3_PYTHON: another interpreter for checkpoints that need one. The 37-level
 # T1 family (aifs-r2-t1, T1-TEND2Z) pickles classes from S. Frolov's
 # anemoi-core fork: use the aifs3-r2t1 venv, a frozen snapshot of that
 # models/ package on top of aifs3 (--system-site-packages):
 #   AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python sbatch slurm/run_aifs3.sh CONFIG
-${AIFS3_PYTHON:-/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3/bin/python} -u src/long_window_4dvar.py $CONFIG
+"$PY" -u src/long_window_4dvar.py $CONFIG

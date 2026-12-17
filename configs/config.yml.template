@@ -727,7 +727,8 @@ exp:
   # 'aifs_autocast_dtype' is a deprecated alias for this key.
   #autocast_dtype: 'bfloat16'
   # aifs_attention: AIFS only. Unset (default) keeps the checkpoint's own
-  # attention (flash-attn). 'block_sliding_window' swaps in an exact
+  # attention (flash-attn) on CUDA, and on ROCm (no flash-attn build) means
+  # 'flex_sliding_window', so one config runs on both. 'block_sliding_window' swaps in an exact
   # flash-attn-free sliding-window attention
   # (backends/aifs/aifs_attention.py), for platforms without flash-attn
   # (ROCm/MI300X, env lwaifs2-rocm). 'flex_sliding_window' is the same
@@ -742,6 +743,8 @@ exp:
   # fsr), from the zarrs the checkpoint was trained on, as recorded in its
   # metadata (backends/aifs/training_zarr.py; aifs3_model.AIFS3ZarrModel):
   # no GRIB, no network, exactly the fields training saw. ic_cache is unused.
+  # A training dataset that is a concat of joins in time (e.g. 1979-2023 plus
+  # the 2024+ extensions) is read from whichever segment holds each date.
   #aifs_ic_source: training_zarr
   # aifs_zarr_paths: with aifs_ic_source: training_zarr, remap zarrs that have
   # moved since training, keyed by the zarr's base name. Default: the paths
