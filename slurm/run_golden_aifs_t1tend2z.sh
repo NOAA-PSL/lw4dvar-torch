@@ -12,8 +12,10 @@
 #   sbatch slurm/run_golden_aifs_t1tend2z.sh regen [ps|all]          # an intended change: rewrite the golden files
 #   sbatch -t 15:00:00 slurm/run_golden_aifs_t1tend2z.sh ref ps --workdir DIR   # the December 2025 reference run
 # Runs in the aifs3-r2t1 venv (T1-family checkpoints pickle classes from S. Frolov's anemoi-core fork).
+# ref on an MI300X or GH200: override the #SBATCH lines (slurm/aifs3_env.sh), e.g.
+#   sbatch -p u1-mi300x --gres=gpu:mi300x:1 -c 12 --mem=240g -A gsienkf -q gpuwf -t 24:00:00 \
+#       slurm/run_golden_aifs_t1tend2z.sh ref all --workdir DIR
 SCRIPT=$(readlink -f "$(scontrol show job "$SLURM_JOB_ID" | grep -oP 'Command=\S+' | cut -d= -f2)")
 cd "$(dirname "$(dirname "$SCRIPT")")"
-module load cuda/12.8.1
-nvidia-smi -L
-${AIFS3_PYTHON:-/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python} -u tests/gpu/aifs_t1tend2z_golden.py "$@"
+source slurm/aifs3_env.sh   # the env for this partition (H100, MI300X, GH200)
+"$PY" -u tests/gpu/aifs_t1tend2z_golden.py "$@"

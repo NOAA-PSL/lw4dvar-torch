@@ -83,8 +83,9 @@ network access, in a few seconds. `make check` runs:
   the cost falls by at least 40% (observed 47%), and that its outputs match
   the golden summary (below); not analysis quality (the model is far too
   small). About a minute and a half of compute, pinned to one thread and to
-  AVX2 code paths (`mini_ace2.ISA_ENV`), so every runner CPU gives the same
-  numbers. Needs
+  AVX2 code paths (`mini_ace2.ISA_ENV`), so every runner of one CPU vendor
+  gives the same numbers; Intel and AMD differ, so each has its golden file
+  (below). Needs
   fme and pyarrow: `pip install -r envs/requirements-ci-ace2.txt`. The run,
   its config and its summary are in `tests/ace2/mini_ace2.py`.
 
@@ -99,7 +100,15 @@ CI env and say in the PR what moved and why:
 ```
 python tests/make_fixtures.py golden          # the toy-model files
 python tests/make_fixtures.py golden --ace2   # also mini_ace2.json (needs fme)
+gh workflow run golden-intel --ref <your-branch>   # then mini_ace2_intel.json, see below
 ```
+
+`--ace2` writes the golden file of the machine's CPU vendor (our machines
+are AMD: `mini_ace2.json`). Commit the Intel one, `mini_ace2_intel.json`,
+from the `golden-intel` workflow: it starts 8 jobs, each that lands on an
+Intel runner regenerates the file, and uploads it as an artifact
+(`gh run download <run-id> -n mini-ace2-intel-golden-<n>`; all Intel jobs
+give the same file). If none lands on Intel, run it again.
 
 The toy runs' obs values are frozen in `toy_obs.json`, one set per forward
 operator (`logpinterp`, `ps`), each made with its own operator; `--toy-obs` rewrites
@@ -139,7 +148,11 @@ comparator and the mini-ACE2 tolerance routing have their own unit tests
   amplifies fp32 rounding to ~2e-3 by epoch 50. Different instruction sets
   (AVX2 vs AVX-512) differ by more than that (background Jo ~1.6e-5), so the
   run is pinned to AVX2: an AVX-512 machine then reproduces an AVX2-only
-  one exactly, and the golden file can be regenerated on either. So the background, QC and
+  one exactly. Intel and AMD CPUs still differ (the same background Jo, then
+  ~1% in the final cost; no MKL, oneDNN or ATen setting removed it), so
+  there is one file per vendor: `mini_ace2.json` (AMD) and
+  `mini_ace2_intel.json` (Intel), chosen by `mini_ace2.golden_path`. Each
+  vendor's runners reproduce their file exactly. So the background, QC and
   the first five epochs are checked tightly (1e-5 / 1e-4), later epochs
   and the analysis to 1e-2. Checked against planted changes: `bg_check`
   4 -> 3.5 moves 76 values (first-epoch Jo by 4-14%), `jc_ps_weight`

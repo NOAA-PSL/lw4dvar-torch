@@ -245,6 +245,12 @@ def run(workdir, variant, ckpt, overrides=None, timeout=3 * 3600):
 
 
 
+def gpu_name():
+    """The GPU this process sees (torch.cuda also names ROCm devices), or ''."""
+    import torch
+    return torch.cuda.get_device_name(0) if torch.cuda.is_available() else ''
+
+
 def tolerance(path):
     """(rtol, atol) for a summary value, by its path.
 
@@ -419,10 +425,19 @@ def main(argv=None):
     ap.add_argument('variants', nargs='*', default=list(VARIANTS))
     ap.add_argument('--workdir', help='keep the runs here (default for check/regen: a temporary directory)')
     ap.add_argument('--cycles', type=int, help='ref: number of cycles (default: December 2025, ref_cycles())')
+    ap.add_argument('--any-gpu', action='store_true',
+                    help='check: run on a GPU other than an H100 anyway, to measure how far it is from the golden files')
     a = ap.parse_args(argv)
     if a.mode == 'configs':
         write_tracked_configs()
         return 0
+    if a.mode in ('check', 'regen'):
+        gpu = gpu_name()
+        # GH200 reproduces the H100 golden files bit for bit (check all, job 29171990, 2026-12-15); MI300X does not
+        if 'H100' not in gpu and 'GH200' not in gpu and not (a.mode == 'check' and a.any_gpu):
+            ap.error(f'{a.mode}: the golden files are from H100 (GH200 reproduces them) and this GPU is {gpu!r}; '
+                     'run it on u1-h100 or u1-gh '
+                     '(ref runs and experiments may use any partition; check --any-gpu measures the difference)')
     if a.mode == 'ref' and not a.workdir:
         ap.error('ref needs --workdir')
     ckpt = checkpoint_path()

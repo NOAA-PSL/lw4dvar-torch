@@ -909,6 +909,18 @@ def _aifs_ic_reader(model):
     return importlib.import_module(getattr(model, 'ic_module', 'aifs_ic'))
 
 
+def aifs_attention(exp):
+    """exp.aifs_attention, or, when unset on ROCm (no flash-attn build),
+    'flex_sliding_window': the same sliding-window attention without
+    flash-attn (backends/aifs/aifs_attention.py), so one config runs on an
+    H100 and on an MI300X."""
+    attention = exp.get('aifs_attention')
+    if attention is None and getattr(torch.version, 'hip', None):
+        attention = 'flex_sliding_window'
+        logging.getLogger(__name__).info('aifs_attention: flex_sliding_window (ROCm, no flash-attn)')
+    return attention
+
+
 def get_model(exp):
     backend = exp['model_backend']
     if backend == 'aifs':
@@ -938,7 +950,7 @@ def get_model(exp):
             device=exp.get('device', 'cuda'),
             autocast_dtype=_autocast_torch_dtype(exp, 'aifs'),
             compile_wrapper=exp.get('compile_wrapper', False),
-            attention=exp.get('aifs_attention'),
+            attention=aifs_attention(exp),
             **kwargs,
         )
         model.set_dry_mass_fixer(_dry_mass_fixer_hpa(exp))
