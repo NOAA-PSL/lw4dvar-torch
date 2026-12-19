@@ -3910,15 +3910,21 @@ def _save_xr_state(model, decoded, date=None):
 
 
 def make_forecasts(exp, model, input_encoded, analysis_state, save_levs, logger):
+    """Long forecast from the analysis (`exp.dt_forecast`, `exp.n_forecast`).
+    Under weak constraint (`exp['wc_state']`) it takes the model-error
+    corrections on their window steps, so inside the window it is the
+    trajectory the cost saw, and runs free after the last correction."""
     max_epoch = exp['max_epoch']
     dt_forecast = exp['dt_forecast']
     steps_per_output = int(round(dt_forecast / (model.timestep.total_seconds() / 3600)))
+    step_start = int(round((analysis_state.date - input_encoded.date) / model.timestep))   # the analysis' window step
     logger.info('optimal forecast...')
     outputs = {}
     state = analysis_state
     with torch.no_grad():
         for n in range(exp['n_forecast']):
-            state = model.advance(state, steps=steps_per_output, use_checkpoint=False)
+            state = advance_with_corrections(model, state, step_start + n * steps_per_output, steps_per_output,
+                                             exp.get('wc_state'))
             decoded = model.decode_state(state)
             for k, v in decoded.items():
                 outputs.setdefault(k, []).append(v.detach().cpu().numpy())

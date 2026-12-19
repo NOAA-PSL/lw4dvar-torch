@@ -279,3 +279,30 @@ def test_restart_without_corrections_file_is_an_error(tmp_path):
     exp = {**p.exp, **OPT, 'weak_constraint': WC, 'rpath': str(tmp_path) + os.sep, 'ic_suffix': '48h_8it'}
     with pytest.raises(FileNotFoundError, match='no corrections file'):
         utils.load_wc_state(exp, p.model, T0, p.state, LOG)
+
+
+@pytest.mark.parametrize('weak', [True, False], ids=['weak', 'strong'])
+def test_long_forecast_takes_the_corrections(monkeypatch, weak):
+    """The driver's long forecast (dt_forecast, n_forecast) starts from the
+    analysis at +6 h (step 1): it takes the corrections on their steps and runs
+    free past the window end. Strong constraint: a plain advance."""
+    p = Problem(**WINDOW)
+    m = p.model
+    eta = _random_corrections(p, seed=3)
+    with torch.no_grad():
+        analysis = m.advance(p.state, steps=1, use_checkpoint=False)
+        state, expected = analysis, []
+        for s in range(2, 12):                            # steps 2..11: 12 h to 66 h, the window ends at 48 h
+            inc = eta[STEPS.index(s)] if weak and s in STEPS else None
+            state = m.advance(state, steps=1, use_checkpoint=False, latent_increment=inc)
+            if s % 2:                                     # every 12 h from the analysis: steps 3, 5, ..., 11
+                expected.append(m.decode_state(state))
+    saved = {}
+    monkeypatch.setattr(utils, 'save_xr_trajectory', lambda model, outputs, *a, **k: saved.update(outputs))
+    exp = {**p.exp, **OPT, 'date': T0, 'path_output': '', 'dt_forecast': 12, 'n_forecast': 5,
+           'wc_state': _wc(p, eta) if weak else None}
+    utils.make_forecasts(exp, m, p.state, analysis, 'all', LOG)
+    assert saved
+    for name, got in saved.items():
+        want = torch.stack([d[name] for d in expected])
+        torch.testing.assert_close(torch.as_tensor(got), want, rtol=0, atol=0)

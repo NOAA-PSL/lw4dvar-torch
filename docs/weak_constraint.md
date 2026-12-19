@@ -89,6 +89,9 @@ Per cycle, next to the usual files:
 `optimal_inputs` is still the analysis at `+dt_verif`. Forecasts meant to
 start from the end of the window must start from `wcend_inputs`: advancing
 `optimal_inputs` without the corrections drops them.
+The driver's own long forecast (`dt_forecast`, `n_forecast`) starts from the
+analysis at `+dt_verif` and takes the corrections on their steps, then runs
+free after the last one.
 `save_trajectory_diagnostics` advances the analysis with the corrections, so
 the saved analysis H(x) is the one the cost function saw.
 
