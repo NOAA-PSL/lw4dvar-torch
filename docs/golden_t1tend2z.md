@@ -14,15 +14,15 @@ Files:
 |---|---|
 | `tests/gpu/aifs_t1tend2z_golden.py` | configs, run, summary, tolerance; CLI `check` / `regen` / `ref` |
 | `tests/gpu/test_golden_aifs_t1tend2z.py` | the pytest wrapper (marker `gpu`); its CPU config test is in `make check` |
-| `tests/data/golden/aifs_t1tend2z_{ps,all,wc}.json` | the golden summaries |
-| `configs/config_golden_aifs_t1tend2z_{ps,all,wc}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
+| `tests/data/golden/aifs_t1tend2z_{ps,all,wc,wc_ps}.json` | the golden summaries |
+| `configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
 | `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa H100 |
 | `diagnostics/score_cycling.py` | scores a cycled run against ERA5 and the obs |
 | `diagnostics/compare_scores.py` | an experiment's scores vs its baseline (tables, intervals, figures); two golden summaries side by side |
 
 ## The variants
 
-All variants run two cycles from 2025-12-01T00, with the settings of
+All variants run two 6-h cycles from 2025-12-01T00, with the settings of
 our Jan-Jun 2015 T1-TEND2Z cycling:
 
 - a 5-day window, 50 iterations;
@@ -38,11 +38,15 @@ our Jan-Jun 2015 T1-TEND2Z cycling:
 - **`wc`**: `all` with weak-constraint 4D-Var (`exp.weak_constraint`,
   `docs/weak_constraint.md`): a model-error correction every 24 h of the
   window (learn_rate_factor 0.75, weight_decay 1e-3, as in our 2015 T1
-  cycling), **cycled every 24 h** (`ps` and `all` cycle every 6 h). With
-  `dt_init == every_hours` the hand-off carries the +24 h correction into
-  the next background; 6-h cycling never exercises it. Its summary adds the
-  saved corrections. Its reference run is 31 cycles (December 2025). A PR
-  that adds an observation type to `all` regenerates this file too.
+  cycling). The weak constraint is its only difference from `all`, so the
+  two compare directly. With 6-h cycling the corrections are carried to the
+  next cycle, but none falls between the analysis and the next start, so
+  this run does not exercise the hand-off; the toy cycling test in
+  `tests/math/test_weak_constraint.py` does. Its summary adds the saved
+  corrections. A PR that adds an observation type to `all` regenerates this
+  file too.
+- **`wc_ps`**: `ps` with the same weak constraint, its only difference from
+  `ps`.
 
 The summary holds:
 
@@ -62,9 +66,9 @@ from `u1-h100`, GH200 reproduces them, and an MI300x does not (see "Other
 GPUs").
 
 ```
-sbatch slurm/run_golden_aifs_t1tend2z.sh check          # both variants, ~25 min
+sbatch slurm/run_golden_aifs_t1tend2z.sh check          # all variants, ~55 min
 sbatch slurm/run_golden_aifs_t1tend2z.sh check ps       # one variant
-sbatch slurm/run_golden_aifs_t1tend2z.sh regen [ps|all] # an intended change: rewrite the golden file(s)
+sbatch slurm/run_golden_aifs_t1tend2z.sh regen [ps|all|wc|wc_ps] # an intended change: rewrite the golden file(s)
 ```
 
 It runs in the `aifs3-r2t1` venv, because T1-family checkpoints pickle
@@ -114,8 +118,8 @@ and MI300X.
 
 ## Tolerance
 
-On Ursa's H100 NVL, repeat runs give bitwise-identical summaries for both
-variants. This held on the same GPU and on three different nodes, in 2015
+On Ursa's H100 NVL, repeat runs give bitwise-identical summaries for `ps`
+and `all`. This held on the same GPU and on three different nodes, in 2015
 trials and for the 2025 dates. So `tolerance()` is rtol 1e-6, with the
 config and the checkpoint sha compared exactly.
 
@@ -168,7 +172,7 @@ environment variable:
 ## The reference run (score baseline)
 
 ```
-sbatch -t 15:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all] --workdir DIR
+sbatch -t 15:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all|wc|wc_ps] --workdir DIR
 ```
 
 This cycles the variant through December 2025 (124 cycles; about 3.5 min per cycle for `ps` and 4.8 min for `all` on an H100, so 7 and 10 h) and scores it
@@ -181,7 +185,7 @@ with `diagnostics/score_cycling.py` into `DIR/<variant>/scores.json`:
 A science PR runs the same month with its change and reports both sets of
 scores (next section). Its last window needs obs through 2026-01-05.
 
-For `all`, add `--mem=256g`. The raob reader leaks about 1.5 GB per cycle
+For `all` and `wc`, add `--mem=256g`. The raob reader leaks about 1.5 GB per cycle
 (issue #43), so the month runs out of memory at the script's 96 GB.
 
 ### Baseline: December 2025 (124 cycles, 2025-12-01T00..12-31T18)
@@ -216,7 +220,8 @@ The full numbers, by cycle and raob level, are in the runs' `scores.json`:
 
 ## Check of the `wc` variant over 70 daily cycles (2026-12-16)
 
-`all` and `wc`, both with `dt_init: 24`, cycled 2025-12-01 .. 2026-02-08 on
+`all` and `wc`, both with `dt_init: 24` (the `wc` golden run itself now
+cycles every 6 h), cycled 2025-12-01 .. 2026-02-08 on
 GH200 (record: lw4dvar-torch-experiments `frolovsa/wc-golden-t1tend2z`).
 
 - The feature works mechanically: corrections are nonzero, carried and

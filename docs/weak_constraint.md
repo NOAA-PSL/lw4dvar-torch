@@ -62,7 +62,7 @@ supported.
 
 **Hand-off.** The next cycle's background is this cycle's analysis advanced
 to `+dt_init` **with** the corrections on the way. With
-`every_hours == dt_init` (the golden run), the correction at `dt_init` lands
+`every_hours == dt_init`, the correction at `dt_init` lands
 on the step arriving at the new window start. The new background therefore
 contains `η1`, so it is not lost between cycles (green in the figure).
 
