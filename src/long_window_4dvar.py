@@ -165,7 +165,12 @@ for k in range(exp_config['n_init']):
                         f"dt_init ({exp_config['dt_init']}h) must be >= the restart analysis's shift past its "
                         f"filename date ({shift_hours}h, the latent +dt_verif shift) to cycle"
                     )
-                input_encoded = model.advance(input_encoded, steps=steps_for_hours(max(remaining_hours, 0.0)))
+                if exp_config.get('weak_constraint'):
+                    # the restart cycle's corrections, handed on to +dt_init as in the cycling branch below
+                    exp_config['wc_state'] = utils.load_wc_state(exp_config, model, date, input_encoded, logger)
+                input_encoded = utils.advance_with_corrections(
+                    model, input_encoded, steps_for_hours(shift_hours),
+                    steps_for_hours(max(remaining_hours, 0.0)), exp_config.get('wc_state'))
                 # advance init time to reflect the forecast
                 date = utils.add_hours(date, exp_config['dt_init'])
                 exp_config['date'] = date
@@ -196,7 +201,12 @@ for k in range(exp_config['n_init']):
                     f"dt_init ({exp_config['dt_init']}h) must be >= the analysis's shift past window start "
                     f"({shift_hours}h, the latent +dt_verif shift) to cycle"
                 )
-            input_encoded = model.advance(analysis_state, steps=steps_for_hours(max(remaining_hours, 0.0)))
+            # weak constraint: the previous window's corrections up to the new start
+            # (the correction at +dt_init sits on the step arriving there, so the new
+            # background carries it -- see utils._resolve_weak_constraint)
+            input_encoded = utils.advance_with_corrections(
+                model, analysis_state, steps_for_hours(shift_hours),
+                steps_for_hours(max(remaining_hours, 0.0)), exp_config.get('wc_state'))
             is_new_analysis_time = True
         else:
             # window-to-window within one cycle -- analysis_state is already
@@ -265,6 +275,8 @@ for k in range(exp_config['n_init']):
         # save the inputs and loss info
         utils.save_inputs_pkl(exp_config, input_encoded, analysis_state, lsave)
         utils.save_inputs_nc(exp_config, model, input_encoded, analysis_state, logger)
+        if exp_config.get('wc_state'):
+            utils.save_window_end_state(exp_config, model, input_encoded, analysis_state, logger)
         # longer forecast, if desired.
         if 'dt_forecast' in exp_config and 'n_forecast' in exp_config:
             utils.make_forecasts(exp_config, model, input_encoded, analysis_state, exp_config['save_levs'], logger)
