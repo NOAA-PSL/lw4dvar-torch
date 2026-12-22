@@ -242,11 +242,14 @@ for k in range(exp_config['n_init']):
         # aircraft (AIRCAR/AIRCFT) temperature/wind/humidity -- None unless
         # observations.aircraft.enabled (see get_aircraft).
         aircraft_traj = utils.get_aircraft(exp_config, model, logger, grid_interp, psobs_traj)
+        # GPSRO bending angles -- None unless observations.gpsro.enabled (see
+        # get_gpsro).
+        gpsro_traj = utils.get_gpsro(exp_config, model, logger, grid_interp, psobs_traj)
 
         # call the optimization routine
         analysis_state, lsave = utils.compute_optimal(
             exp_config, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj,
-            aircraft_traj,
+            aircraft_traj, gpsro_traj=gpsro_traj,
         )
         # optional hydrostatic reset of the analysis before it is saved and
         # seeds the next cycle: z rebuilt from T and q, and/or sp diagnosed
@@ -258,7 +261,7 @@ for k in range(exp_config['n_init']):
         # save initial and final trajectory in model and observation space.
         utils.save_trajectory_diagnostics(
             exp_config, model, input_encoded, analysis_state, verif_ic, psobs_traj,
-            exp_config['save_levs'], grid_interp, logger, raobs_traj, aircraft_traj,
+            exp_config['save_levs'], grid_interp, logger, raobs_traj, aircraft_traj, gpsro_traj=gpsro_traj,
         )
         # print z500 error before and after optimization. The latent
         # analysis_state is always valid at window_start + dt_verif, not

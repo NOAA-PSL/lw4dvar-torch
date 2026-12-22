@@ -61,7 +61,7 @@ def _wc(p, scaled):
 
 def _cost(p, x, eta):
     p.model._prime_noise()            # as compute_optimal, every epoch
-    J, _, _, _ = utils.compute_loss_4dvar(
+    J, _, _, _, _ = utils.compute_loss_4dvar(
         p.model, x, 1.0, p.state, p.verif_ic, p.psobs_traj, 1, p.exp, p.grid_interp, -1, p.interp_specs,
         p.keep_mask, p.ref_state1, p.jc_ref, p.jcz_ref, p.raobs_traj, wc=_wc(p, eta))
     return J

@@ -185,7 +185,7 @@ class Problem:
             if bg_check is not None:
                 traj['bg_check_threshold_'+base] = bg_check
         self.model._prime_noise()
-        _, _, _, background = utils.compute_ps_observation_hx(
+        _, _, _, background, _ = utils.compute_ps_observation_hx(
             m, self.state, self.verif_ic, self.psobs_traj, self.exp, self.grid_interp,
             self.interp_specs, step_start=0, aircraft_traj=traj,
         )
@@ -194,7 +194,7 @@ class Problem:
             traj['values_'+base] = torch.as_tensor(
                 background[base]['model_equivalent'] + rng.normal(0., noise_std, (n_slots, capacity)))
         if frozen_qc:
-            _, _, _, background = utils.compute_ps_observation_hx(
+            _, _, _, background, _ = utils.compute_ps_observation_hx(
                 m, self.state, self.verif_ic, self.psobs_traj, self.exp, self.grid_interp,
                 self.interp_specs, step_start=0, aircraft_traj=traj,
             )
@@ -286,7 +286,7 @@ class Problem:
             # derivation (psobs_traj.get('bg_used') is not None) naturally
             # picks the live-recompute branch instead.
             self.model._prime_noise()  # no-op for ToyModel; matches compute_optimal's own call
-            _, _, raobs_background_hx, _ = utils.compute_ps_observation_hx(
+            _, _, raobs_background_hx, _, _ = utils.compute_ps_observation_hx(
                 self.model, self.state, self.verif_ic, self.psobs_traj, self.exp, self.grid_interp,
                 self.interp_specs, step_start=0, raobs_traj=traj,
             )
@@ -315,7 +315,7 @@ class Problem:
 
     def cost(self, increment):
         """The solver's Jo (+ Jc) for a latent increment."""
-        J, _, _, _ = utils.compute_loss_4dvar(
+        J, _, _, _, _ = utils.compute_loss_4dvar(
             self.model, increment, 1.0, self.state, self.verif_ic, self.psobs_traj, 1, self.exp,
             self.grid_interp, -1, self.interp_specs, self.keep_mask, self.ref_state1, self.jc_ref,
             self.jcz_ref, self.raobs_traj, self.aircraft_traj)

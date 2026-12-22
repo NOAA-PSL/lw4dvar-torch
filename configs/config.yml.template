@@ -483,6 +483,36 @@ exp:
       #  rate_scale_ms: 10.               # optimizer-internal rescaling only (results unchanged)
       #  learn_rate: 0.01                 # AdamW rate for the scaled beta (~max change per epoch)
       #  init_file: null                  # coefficient JSON to start from (default: zeros)
+    gpsro:
+      enabled: False
+      # GPSRO bending angles (src/gpsro_parquet.py, src/gpsro_operator.py;
+      # docs/integrate_gpsro.md), following GDASApp gnssro*.yaml.j2 and UFO
+      # GnssroBndNBAM. Backends with t, q, z and surface pressure on
+      # pressure levels (not graphcast). Every model level enters the
+      # operator: an exponential-layer Abel integral of the model's own
+      # refractivity/height column (heights from the model's z).
+      # path (required when enabled): root of the gpsro_parquet archive
+      # (year=/month=/day=/gdas.YYYYMMDD.tHHz.gpsro.parquet).
+      path: './gpsro_parquet'
+      #satellites: null           # null = GDASApp's list (MetOp, COSMIC-2, commercial 265-269, ...)
+      #monitor_satellites: [768]  # simulated and written to the diagnostics, no Jo weight
+      #time_tolerance_hours: null # default dt_obs/2; whole profiles go to the nearest obs slot
+      #impact_height_range_km: [0., 55.0001]   # GDASApp Domain Check (impact height, geoid removed)
+      #satellite_height_limits_km: null  # null = GDASApp's: 265-269 max 45.0001, 3-5 min 8.0001; {} = none
+      #pccf_satellites: null      # null = GDASApp's list: profiles with PCCF 0 rejected
+      #qfro_satellites: null      # null = EUMETSAT-processed (3-5, 421, 440, 821): QFRO & qfro_reject_mask rejected
+      #qfro_reject_mask: 3072     # bits 5 and 6 (bufr2ioda_gnssro.py)
+      #thinning_km: null          # optional thinning in impact height per profile (null/0 = off)
+      #refractivity_constants: rueger2002   # or bevis1994, ropp (NBAM use_compress 1 = rueger2002)
+      #top_extrapolation_m: 10000.          # exponential extrapolation above the model top (NBAM skips instead)
+      #min_model_level: 3                   # NBAM ModelsigLevelcheck, counted from the first level above the surface
+      #super_refraction: True               # NBAM super-refraction check
+      #sr_steps: 2
+      #bg_check: True                       # GDASApp Background Check RONBAM
+      #error_inflation: True                # GDASApp RONBAMErrInflate (x sqrt(obs per profile and model layer))
+      #frozen_qc: False                     # False: QC and inflation reevaluated every iteration (no gradient)
+      #checkpoint: True                     # per-slot activation checkpointing (~1.2 GiB/slot without it)
+      #capacity: null                       # obs per slot (default: the largest slot)
   ic_suffix: '96h_100it' # pkl file info for restart
   sdate: '2015-01-01T00' # experiment start date; if restart, use date in pkl filename
   n_init: 24 # number of DA cycles

@@ -557,11 +557,11 @@ def _resolve_observations_config(exp):
     flat `exp[...]` keys that type's own reader function expects.
     """
     observations = exp.get('observations', {}) or {}
-    unknown = set(observations) - {'psobs', 'raobs', 'aircraft'}
+    unknown = set(observations) - {'psobs', 'raobs', 'aircraft', 'gpsro'}
     if unknown:
         raise ValueError(
             f"exp.observations has unknown keys {sorted(unknown)} "
-            "(expected 'psobs', 'raobs' and/or 'aircraft')"
+            "(expected 'psobs', 'raobs', 'aircraft' and/or 'gpsro')"
         )
 
     psobs = observations.get('psobs', {}) or {}
@@ -610,6 +610,19 @@ def _resolve_observations_config(exp):
             'aircraft_variables',
             ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
         )
+
+    # gpsro: optional; its own archive (`path` required, no fallback)
+    gpsro = observations.get('gpsro', {}) or {}
+    unknown_gpsro = set(gpsro) - set(_GPSRO_CONFIG_KEYS) - {'enabled'}
+    if unknown_gpsro:
+        raise ValueError(f"exp.observations.gpsro has unknown keys {sorted(unknown_gpsro)}")
+    exp['gpsro_enabled'] = bool(gpsro.get('enabled', False))
+    if exp['gpsro_enabled']:
+        if 'path' not in gpsro:
+            raise ValueError("exp.observations.gpsro.path is required (the gpsro_parquet archive root)")
+        for src_key, dst_key in _GPSRO_CONFIG_KEYS.items():
+            if src_key in gpsro:
+                exp[dst_key] = gpsro[src_key]
 
 
 def _check_obs_density_box_deg(value, name):
@@ -857,6 +870,131 @@ def _validate_aircraft_config(exp, backend):
         raise ValueError("observations.aircraft.bias_correction.enabled needs 'temperature' in "
                          "observations.aircraft.variables (only temperature is bias-corrected)")
     exp['aircraft_bias_correction'] = bias_correction
+
+
+# GPSRO bending angles (the gpsro_parquet archive -- see src/gpsro_parquet.py,
+# src/gpsro_operator.py and docs/integrate_gpsro.md). Read-time QC and
+# errors as GDASApp gnssro*.yaml.j2 (in gpsro_parquet.py); the operator's
+# background-dependent QC as JEDI UFO GnssroBndNBAM and the GDASApp filters
+# Background Check RONBAM / RONBAMErrInflate (in the forward operator). The
+# forward operator needs t, q, z on pressure levels and surface pressure.
+GPSRO_SUPPORTED_BACKENDS = tuple(b for b in RAOBS_SUPPORTED_BACKENDS if b not in _BACKENDS_WITHOUT_SURFACE_PRESSURE)
+_GPSRO_CONFIG_KEYS = {
+    'path': 'gpsro_path',
+    'satellites': 'gpsro_satellites',
+    'monitor_satellites': 'gpsro_monitor_satellites',
+    'time_tolerance_hours': 'gpsro_time_tolerance_hours',
+    'impact_height_range_km': 'gpsro_impact_height_range_km',
+    'satellite_height_limits_km': 'gpsro_satellite_height_limits_km',
+    'pccf_satellites': 'gpsro_pccf_satellites',
+    'qfro_satellites': 'gpsro_qfro_satellites',
+    'qfro_reject_mask': 'gpsro_qfro_reject_mask',
+    'thinning_km': 'gpsro_thinning_km',
+    'refractivity_constants': 'gpsro_refractivity_constants',
+    'top_extrapolation_m': 'gpsro_top_extrapolation_m',
+    'min_model_level': 'gpsro_min_model_level',
+    'super_refraction': 'gpsro_super_refraction',
+    'sr_steps': 'gpsro_sr_steps',
+    'bg_check': 'gpsro_bg_check',
+    'error_inflation': 'gpsro_error_inflation',
+    'frozen_qc': 'gpsro_frozen_qc',
+    'checkpoint': 'gpsro_checkpoint',
+    'capacity': 'gpsro_capacity',
+}
+
+
+def _validate_gpsro_config(exp, backend):
+    """load_config's checks for `observations.gpsro` (only when enabled);
+    fills every default so later code reads plain values."""
+    import gpsro_operator
+    import gpsro_parquet
+    name = 'observations.gpsro'
+    if backend not in GPSRO_SUPPORTED_BACKENDS:
+        raise ValueError(f"{name}.enabled is only supported for model_backend in {GPSRO_SUPPORTED_BACKENDS} "
+                         f"(the operator needs t, q, z on pressure levels and surface pressure), got {backend!r}")
+
+    def _ids(value, key, default):
+        value = default if value is None and f'gpsro_{key}' not in exp else value
+        value = () if value is None else value
+        if not isinstance(value, (list, tuple)) or not all(
+                isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in value):
+            raise ValueError(f"{name}.{key} must be a list of integer satellite identifiers, got {value!r}")
+        return tuple(int(v) for v in value)
+
+    def _number(x):
+        return not isinstance(x, bool) and isinstance(x, (int, float, np.number)) and np.isfinite(x)
+
+    exp['gpsro_satellites'] = _ids(exp.get('gpsro_satellites'), 'satellites', gpsro_parquet.DEFAULT_SATELLITES)
+    exp['gpsro_monitor_satellites'] = _ids(exp.get('gpsro_monitor_satellites'), 'monitor_satellites',
+                                           gpsro_parquet.DEFAULT_MONITOR_SATELLITES)
+    both = set(exp['gpsro_satellites']) & set(exp['gpsro_monitor_satellites'])
+    if both:
+        raise ValueError(f"{name}: satellites {sorted(both)} are in both satellites and monitor_satellites")
+    if not exp['gpsro_satellites'] and not exp['gpsro_monitor_satellites']:
+        raise ValueError(f"{name}.satellites and monitor_satellites are both empty")
+    exp['gpsro_pccf_satellites'] = _ids(exp.get('gpsro_pccf_satellites'), 'pccf_satellites',
+                                        gpsro_parquet.DEFAULT_PCCF_SATELLITES)
+    exp['gpsro_qfro_satellites'] = _ids(exp.get('gpsro_qfro_satellites'), 'qfro_satellites',
+                                        gpsro_parquet.DEFAULT_QFRO_SATELLITES)
+    mask = exp.get('gpsro_qfro_reject_mask', gpsro_parquet.DEFAULT_QFRO_REJECT_MASK)
+    if isinstance(mask, bool) or not isinstance(mask, (int, np.integer)) or mask < 0:
+        raise ValueError(f"{name}.qfro_reject_mask must be a non-negative integer bit mask, got {mask!r}")
+    exp['gpsro_qfro_reject_mask'] = int(mask)
+
+    rng = exp.get('gpsro_impact_height_range_km', gpsro_parquet.DEFAULT_IMPACT_HEIGHT_RANGE_KM)
+    if (not isinstance(rng, (list, tuple)) or len(rng) != 2 or not all(_number(v) for v in rng)
+            or not rng[0] < rng[1]):
+        raise ValueError(f"{name}.impact_height_range_km must be [min, max] km with min < max, got {rng!r}")
+    exp['gpsro_impact_height_range_km'] = (float(rng[0]), float(rng[1]))
+    limits = exp.get('gpsro_satellite_height_limits_km')
+    if limits is None:
+        limits = gpsro_parquet.DEFAULT_SATELLITE_HEIGHT_LIMITS_KM if 'gpsro_satellite_height_limits_km' not in exp \
+            else {}
+    if not isinstance(limits, dict):
+        raise ValueError(f"{name}.satellite_height_limits_km must be a {{satellite: [min_km, max_km]}} dict, "
+                         f"got {limits!r}")
+    resolved = {}
+    for sat, bounds in limits.items():
+        if (isinstance(sat, bool) or not isinstance(sat, (int, np.integer)) or not isinstance(bounds, (list, tuple))
+                or len(bounds) != 2 or not all(b is None or _number(b) for b in bounds)):
+            raise ValueError(f"{name}.satellite_height_limits_km[{sat!r}] must be [min_km or null, max_km or null], "
+                             f"got {bounds!r}")
+        resolved[int(sat)] = (None if bounds[0] is None else float(bounds[0]),
+                              None if bounds[1] is None else float(bounds[1]))
+    exp['gpsro_satellite_height_limits_km'] = resolved
+
+    thinning = exp.get('gpsro_thinning_km') or 0.
+    if not (_number(thinning) and thinning >= 0):
+        raise ValueError(f"{name}.thinning_km must be >= 0 (0 or null = off), got {thinning!r}")
+    exp['gpsro_thinning_km'] = float(thinning)
+    constants = exp.get('gpsro_refractivity_constants') or gpsro_operator.DEFAULT_REFRACTIVITY_CONSTANTS
+    gpsro_operator.refractivity_constants(constants)
+    exp['gpsro_refractivity_constants'] = constants
+    top = exp.get('gpsro_top_extrapolation_m', gpsro_operator.DEFAULT_TOP_EXTRAPOLATION_M)
+    if not (_number(top) and top >= 0):
+        raise ValueError(f"{name}.top_extrapolation_m must be >= 0, got {top!r}")
+    exp['gpsro_top_extrapolation_m'] = float(top)
+    level = exp.get('gpsro_min_model_level', gpsro_operator.DEFAULT_MIN_MODEL_LEVEL)
+    if isinstance(level, bool) or not isinstance(level, (int, np.integer)) or level < 1:
+        raise ValueError(f"{name}.min_model_level must be an integer >= 1, got {level!r}")
+    exp['gpsro_min_model_level'] = int(level)
+    steps = exp.get('gpsro_sr_steps', 2)
+    if steps not in (1, 2):
+        raise ValueError(f"{name}.sr_steps must be 1 or 2, got {steps!r}")
+    exp['gpsro_sr_steps'] = int(steps)
+    for key, default in (('super_refraction', True), ('bg_check', True), ('error_inflation', True),
+                         ('frozen_qc', False), ('checkpoint', True)):
+        value = exp.get('gpsro_'+key, default)
+        if not isinstance(value, bool):
+            raise ValueError(f"{name}.{key} must be true or false, got {value!r}")
+        exp['gpsro_'+key] = value
+    tolerance = exp.get('gpsro_time_tolerance_hours')
+    if tolerance is not None and not (_number(tolerance) and tolerance > 0):
+        raise ValueError(f"{name}.time_tolerance_hours must be positive (or null: dt_obs / 2), got {tolerance!r}")
+    capacity = exp.get('gpsro_capacity')
+    if capacity is not None and (isinstance(capacity, bool) or not isinstance(capacity, (int, np.integer))
+                                 or capacity < 1):
+        raise ValueError(f"{name}.capacity must be a positive integer (or null), got {capacity!r}")
 
 
 def load_config(config_path='config.yml'):
@@ -1179,6 +1317,8 @@ def load_config(config_path='config.yml'):
     if exp.get('aircraft_enabled', False):
         _validate_aircraft_config(exp, backend)
         _resolve_aircraft_bias_hessian_factor(exp, windows)
+    if exp.get('gpsro_enabled', False):
+        _validate_gpsro_config(exp, backend)
     return exp, windows
 
 
@@ -1281,6 +1421,20 @@ def log_window(exp, logger):
             f"Jo weight min(1, {density['cap']:g}/n) per ({density['box_deg']:g} deg box, model level, "
             + (f"{density['time_hours']:g} h bin" if density['time_hours'] else 'obs slot')
             + f") for {density['variables']}" if density else '(off)'))
+    logger.info('   gpsro_enabled: ' + ('bending angle' if exp.get('gpsro_enabled', False) else '(off)'))
+    if exp.get('gpsro_enabled', False):
+        logger.info(f"   gpsro satellites: {list(exp['gpsro_satellites'])}, monitored only: "
+                    f"{list(exp['gpsro_monitor_satellites'])}")
+        logger.info(f"   gpsro impact_height_range_km: {list(exp['gpsro_impact_height_range_km'])}, per satellite "
+                    f"{exp['gpsro_satellite_height_limits_km']}, thinning_km: "
+                    + (str(exp['gpsro_thinning_km']) if exp['gpsro_thinning_km'] else '(off)'))
+        logger.info(f"   gpsro operator: refractivity {exp['gpsro_refractivity_constants']}, top_extrapolation_m "
+                    f"{exp['gpsro_top_extrapolation_m']:g}, min_model_level {exp['gpsro_min_model_level']}, "
+                    f"super_refraction " + (f"NBAM (sr_steps {exp['gpsro_sr_steps']})"
+                                            if exp['gpsro_super_refraction'] else '(off)'))
+        logger.info(f"   gpsro bg_check (RONBAM): {exp['gpsro_bg_check']}, error_inflation (RONBAMErrInflate): "
+                    f"{exp['gpsro_error_inflation']}, frozen_qc: {exp['gpsro_frozen_qc']}, checkpoint: "
+                    f"{exp['gpsro_checkpoint']}")
     if exp['model_backend'] == 'aifs':
         pdry = _dry_mass_fixer_hpa(exp)
         logger.info('   dry_mass_fixer: ' + (f'{pdry} hPa (global-mean sp - g*tcw)' if pdry is not None else '(off)'))
@@ -2581,6 +2735,127 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
     return traj
 
 
+def get_gpsro(exp, model, logger, grid_interp, psobs_traj):
+    """Read GPSRO bending angles for the SAME obs-slot grid `get_psobs` built
+    (`step_lo`/`alpha`), as flat per-slot observation sets
+    (src/gpsro_parquet.py: GDASApp read-time QC and NBAM errors). Returns
+    None unless `exp['gpsro_enabled']`.
+
+    Every bending angle is its own observation at its own tangent-point
+    position, with its own model column (k-NN/bilinear weights from
+    `grid_interp.weights`, computed once here). The operator works on the
+    t levels bottom-to-top; z must be on the same levels; q, where the model
+    has fewer humidity levels (AIFS T1: 1000-70 hPa), is zero above its top.
+    Per-slot tensors are padded to a common `capacity` (the largest slot, or
+    observations.gpsro.capacity); padding has `valid` False and its own
+    record, so it never counts in a profile's checks.
+    """
+    if not exp.get('gpsro_enabled', False):
+        return None
+    import gpsro_parquet
+    if getattr(model, 'humidity_family', None) == 'specific_total_water':
+        raise ValueError("observations.gpsro needs water-vapor specific humidity, but this checkpoint's humidity is "
+                         "specific_total_water (vapor + condensate)")
+    p_t = np.asarray(model.pressure_levels('t'), dtype=np.float64)
+    p_z = np.asarray(model.pressure_levels('z'), dtype=np.float64)
+    p_q = np.asarray(model.pressure_levels('q'), dtype=np.float64)
+    order = np.argsort(-p_t, kind='stable')
+    pressure = p_t[order]
+    z_index = np.array([int(np.flatnonzero(np.isclose(p_z, p))[0]) if np.isclose(p_z, p).any() else -1
+                        for p in pressure])
+    if (z_index < 0).any():
+        raise ValueError(f"observations.gpsro: geopotential has no level at {pressure[z_index < 0].tolist()} hPa "
+                         "(z must be on every temperature level)")
+    q_index = np.array([int(np.flatnonzero(np.isclose(p_q, p))[0]) if np.isclose(p_q, p).any() else -1
+                        for p in pressure])
+    if q_index[0] < 0:
+        raise ValueError('observations.gpsro: specific humidity has no level at the lowest temperature level')
+    missing_q = pressure[q_index < 0]
+    if missing_q.size and missing_q.max() > 100.:
+        raise ValueError(f"observations.gpsro: specific humidity missing below 100 hPa, at {missing_q.tolist()} hPa")
+
+    dt_obs = exp['dt_obs']
+    vdate = copy.copy(exp['date'])
+    verification_times = []
+    for _ in range(len(psobs_traj['step_lo'])):
+        verification_times.append(vdate)
+        vdate = add_hours(vdate, dt_obs)
+    data = gpsro_parquet.load_gpsro_parquet(
+        exp['gpsro_path'], verification_times, exp.get('gpsro_time_tolerance_hours') or dt_obs / 2.,
+        satellites=exp['gpsro_satellites'], monitor_satellites=exp['gpsro_monitor_satellites'],
+        impact_height_range_km=exp['gpsro_impact_height_range_km'],
+        satellite_height_limits_km=exp['gpsro_satellite_height_limits_km'],
+        pccf_satellites=exp['gpsro_pccf_satellites'], qfro_satellites=exp['gpsro_qfro_satellites'],
+        qfro_reject_mask=exp['gpsro_qfro_reject_mask'], thinning_km=exp['gpsro_thinning_km'], logger=logger)
+
+    device = model.device
+    n_obs = len(verification_times)
+    counts = [arr.size for arr in data['lat']]
+    capacity = int(exp.get('gpsro_capacity') or max(max(counts), 1))
+    if max(counts) > capacity:
+        raise ValueError(f"gpsro observation count {max(counts)} exceeds configured observations.gpsro.capacity "
+                         f"{capacity}")
+
+    def padded(name, dtype, fill):
+        out = np.full((n_obs, capacity), fill, dtype=dtype)
+        for j in range(n_obs):
+            out[j, :counts[j]] = data[name][j]
+        return out
+
+    valid = np.arange(capacity)[None, :] < np.asarray(counts)[:, None]
+    record = padded('record', np.int64, 0)
+    n_records = np.array([int(r.max()) + 1 if r.size else 0 for r in data['record']])
+    record = np.where(valid, record, n_records[:, None])   # padding: one extra record per slot
+    lat = padded('lat', np.float32, 0.)
+    lon = padded('lon', np.float32, 0.)
+    traj = {
+        'n_valid': torch.as_tensor(counts, dtype=torch.int32, device=device),
+        'n_steps': psobs_traj['n_steps'],
+        'step_lo': psobs_traj['step_lo'],
+        'alpha': psobs_traj['alpha'],
+        'pressure_hpa': torch.as_tensor(pressure, dtype=torch.float32, device=device),
+        't_index': torch.as_tensor(order, dtype=torch.int64, device=device),
+        'z_index': torch.as_tensor(z_index, dtype=torch.int64, device=device),
+        'q_index': torch.as_tensor(np.maximum(q_index, 0), dtype=torch.int64, device=device),
+        'q_present': torch.as_tensor(q_index >= 0, device=device),
+        'valid': torch.as_tensor(valid, device=device),
+        'lat': torch.as_tensor(lat, device=device),
+        'lon': torch.as_tensor(lon, device=device),
+        'impact_height': torch.as_tensor(padded('impact_height', np.float32, 10000.), device=device),
+        'radius_base': torch.as_tensor(padded('radius_base', np.float32, 6371000.), device=device),
+        'geoid': torch.as_tensor(padded('geoid', np.float32, 0.), device=device),
+        'values': torch.as_tensor(padded('bending_angle', np.float32, 0.), device=device),
+        'error': torch.as_tensor(padded('error', np.float32, np.nan), device=device),
+        'satellite_id': torch.as_tensor(padded('satellite_id', np.int32, -1), device=device),
+        'record': torch.as_tensor(record, device=device),
+        'monitor': torch.as_tensor(padded('monitor', bool, False), device=device),
+        'refractivity_constants': exp['gpsro_refractivity_constants'],
+        'top_extrapolation_m': exp['gpsro_top_extrapolation_m'],
+        'min_model_level': exp['gpsro_min_model_level'],
+        'super_refraction': exp['gpsro_super_refraction'],
+        'sr_steps': exp['gpsro_sr_steps'],
+        'bg_check': exp['gpsro_bg_check'],
+        'error_inflation': exp['gpsro_error_inflation'],
+        'checkpoint': exp['gpsro_checkpoint'],
+        # Diagnostics-only metadata stays on the CPU.
+        'meta': {
+            'profile_id': padded('profile_id', object, ''),
+            'time_offset_hours': padded('time_offset_hours', np.float32, np.nan),
+        },
+    }
+    idx_list, wts_list = [], []
+    for j in range(n_obs):
+        idx, wts = grid_interp.weights(lon[j], lat[j], k=4, device=device)
+        idx_list.append(idx)
+        wts_list.append(wts)
+    traj['interp_idx'] = torch.stack(idx_list, dim=0)
+    traj['interp_wts'] = torch.stack(wts_list, dim=0).to(torch.float32)
+    if logger is not None:
+        logger.info(f'gpsro: {len(pressure)} operator levels {pressure[0]:g}-{pressure[-1]:g} hPa '
+                    f'(q on {int((q_index >= 0).sum())}, zero above), capacity {capacity} per slot')
+    return traj
+
+
 def _setup_aircraft_bias(exp, traj, bias_cfg, tail, rate, logger):
     """Install the VarBC tables (`traj['bias_t']`) for this window (src/
     aircraft_bias.py, JEDI UFO VarBC). `error_t` already carries every
@@ -3165,6 +3440,125 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
     return results
 
 
+def _gpsro_columns(t_field, q_field, z_field, gpsro_traj, oind):
+    """Model t, q, z columns (capacity, n_levels), bottom-to-top, at slot
+    `oind`'s GPSRO observations (q zero above its top level)."""
+    idx = gpsro_traj['interp_idx'][oind]
+    wts = gpsro_traj['interp_wts'][oind]
+    t = t_field[gpsro_traj['t_index']]
+    z = z_field[gpsro_traj['z_index']]
+    q = q_field[gpsro_traj['q_index']] * gpsro_traj['q_present'][:, None].to(q_field.dtype)
+    return tuple(((f[:, idx] * wts.to(f.dtype)).sum(-1)).transpose(0, 1) for f in (t, q, z))
+
+
+def _compute_gpsro_observation_diagnostics_at_time(model, decoded, gpsro_traj, oind, frozen_qc=False,
+                                                   use_checkpoint=False):
+    """GPSRO bending-angle H(x) and QC at slot `oind` (src/gpsro_operator.py).
+
+    QC, evaluated at the current state (no gradients): the column must be
+    integrable (`gpsro_operator.column_validity`); NBAM's level checks and
+    super-refraction steps (`gpsro_operator.nbam_screen`); then GDASApp's
+    Background Check RONBAM (reject |H(x) - y| > y x cutoff, cutoff from
+    the impact height, latitude, satellite and the model Tv at the
+    observation) and RONBAMErrInflate (error x sqrt(N), N = observations
+    still used in the same profile and model layer; observations.gpsro.
+    error_inflation). `frozen_qc`: RONBAM's decision and the inflation are
+    `gpsro_traj['bg_used']`/`['bg_inflation']`, resolved once against the
+    background in `compute_optimal`; the operator's own checks stay live.
+
+    `use_checkpoint`: wrap the gather + Abel integral in
+    torch.utils.checkpoint (recomputed in the backward pass) -- without it
+    the graph of a slot of ~2e5 observations keeps ~1.2 GB until backward.
+
+    Returns a dict of (capacity,) tensors: 'innovation' (y - H(x), 0 where
+    not simulated), 'model_equivalent' (NaN where not simulated),
+    'effective_error' (inflated), 'used' (passes every check; includes
+    monitored satellites), 'assimilated' (used and not monitored -- the Jo
+    observations), 'qc_flag' (gpsro_parquet.QC_* background-dependent bits),
+    'layer' (NBAM modelLayerIndex), 'inflation' (the error factor).
+    """
+    import gpsro_operator as op
+    import gpsro_parquet
+    traj = gpsro_traj
+    t_field, q_field, z_field = decoded['t'], decoded['q'], decoded['z']
+    sp_field = decoded['sp'] if 'sp' in decoded else decoded['surface_pressure']
+    pressure = traj['pressure_hpa']
+    lat = traj['lat'][oind]
+    radius_base = traj['radius_base'][oind]
+    impact = traj['impact_height'][oind]
+    observation = traj['values'][oind]
+    valid = traj['valid'][oind]
+    record = traj['record'][oind]
+    constants = traj['refractivity_constants']
+    n_levels = int(pressure.numel())
+
+    with torch.no_grad():
+        t, q, z = _gpsro_columns(t_field.detach(), q_field.detach(), z_field.detach(), traj, oind)
+        idx, wts = traj['interp_idx'][oind], traj['interp_wts'][oind]
+        sp_hpa = (sp_field.detach()[idx] * wts.to(sp_field.dtype)).sum(-1) / 100.
+        n_below = op.levels_below_surface(pressure, sp_hpa)
+        zs = op.surface_geopotential_height_m(z, pressure, sp_hpa)
+        refractivity, height, refractional_height = op.column_geometry(t, q, z, pressure, lat, radius_base, constants)
+        column_ok = op.column_validity(t, q, z, refractivity, refractional_height, radius_base, n_below)
+        screen = op.nbam_screen(
+            refractivity, height, refractional_height, impact, observation, record, n_below, zs, t * (1. + FV * q),
+            min_model_level=traj['min_model_level'], top_extrapolation_m=traj['top_extrapolation_m'],
+            super_refraction=traj['super_refraction'], sr_steps=traj['sr_steps'])
+        simulate = (valid & column_ok & ~screen['below_model_levels'] & ~screen['above_model_top']
+                    & ~screen['super_refraction'] & ~screen['super_refraction_step2'])
+
+    def _hx(t_full, q_full, z_full):
+        tc, qc, zc = _gpsro_columns(t_full, q_full, z_full, traj, oind)
+        return op.simulate_bending_angles(tc, qc, zc, pressure, lat, radius_base, impact, simulate, constants)
+
+    if use_checkpoint and torch.is_grad_enabled():
+        from torch.utils.checkpoint import checkpoint as torch_checkpoint
+        model_equivalent = torch_checkpoint(_hx, t_field, q_field, z_field, use_reentrant=False)
+    else:
+        model_equivalent = _hx(t_field, q_field, z_field)
+
+    with torch.no_grad():
+        finite = torch.isfinite(model_equivalent) & (model_equivalent > 0)
+        used = simulate & finite
+        qc_flag = torch.zeros(observation.shape, dtype=torch.int16, device=observation.device)
+        for bit, failed in ((gpsro_parquet.QC_COLUMN_INVALID, valid & ~column_ok),
+                            (gpsro_parquet.QC_BELOW_MODEL_LEVELS, valid & screen['below_model_levels']),
+                            (gpsro_parquet.QC_ABOVE_MODEL_TOP, valid & screen['above_model_top']),
+                            (gpsro_parquet.QC_SUPER_REFRACTION, valid & screen['super_refraction']),
+                            (gpsro_parquet.QC_SUPER_REFRACTION_STEP2, valid & screen['super_refraction_step2'])):
+            qc_flag = qc_flag | torch.where(failed, bit, 0).to(torch.int16)
+        if traj['bg_check']:
+            imp_km = (impact + traj['geoid'][oind]) / 1000.   # impact parameter - curvature (UFO's)
+            cutoff = op.ronbam_relative_cutoff(imp_km, lat, screen['virtual_temperature'], traj['satellite_id'][oind])
+            ronbam_fail = used & ((model_equivalent.detach() - observation).abs() > observation * cutoff)
+            qc_flag = qc_flag | torch.where(ronbam_fail, gpsro_parquet.QC_BACKGROUND_CHECK, 0).to(torch.int16)
+        else:
+            ronbam_fail = torch.zeros_like(used)
+        monitor = traj['monitor'][oind]
+        if frozen_qc:
+            used = used & traj['bg_used'][oind]
+            inflation = traj['bg_inflation'][oind]
+        else:
+            used = used & ~ronbam_fail
+            inflation = (op.layer_inflation_factor(used & ~monitor, record, screen['layer'], n_levels)
+                         if traj['error_inflation'] else torch.ones_like(observation))
+        effective_error = traj['error'][oind] * inflation.to(traj['error'].dtype)
+        used = used & torch.isfinite(effective_error) & (effective_error > 0)
+
+    safe = torch.where(simulate & finite, model_equivalent, torch.zeros_like(model_equivalent))
+    return {
+        'innovation': torch.where(simulate & finite, observation - safe, torch.zeros_like(safe)),
+        'model_equivalent': torch.where(simulate & finite, model_equivalent.detach(),
+                                        torch.full_like(safe, float('nan'))),
+        'effective_error': effective_error,
+        'used': used,
+        'assimilated': used & ~monitor,
+        'qc_flag': qc_flag,
+        'layer': screen['layer'],
+        'inflation': inflation,
+    }
+
+
 def _resolve_loss_interp_specs(model, exp):
     """Which decoded fields must be linearly time-interpolated between the two
     bracketing 6h model states for a sub-6h obs slot.
@@ -3202,6 +3596,10 @@ def _resolve_loss_interp_specs(model, exp):
     # aircraft shares the same obs-slot grid (see get_aircraft).
     if exp.get('aircraft_enabled', False):
         names |= {RAOBS_VARIABLE_MODEL_BASE[v] for v in exp['aircraft_variables']}
+    # gpsro (same obs-slot grid): refractivity and heights from t, q, z; the
+    # surface pressure for its model-surface checks
+    if exp.get('gpsro_enabled', False):
+        names |= {'t', 'q', 'z', 'sp'}
     specs = []
     for base in sorted(names):
         if not model.is_known_variable(base):
@@ -3277,15 +3675,16 @@ def _resolve_control_mask(model, exp, n_vars, device):
 
 @torch.no_grad()
 def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, grid_interp,
-                              interp_specs, step_start=0, raobs_traj=None, aircraft_traj=None, wc_state=None):
+                              interp_specs, step_start=0, raobs_traj=None, aircraft_traj=None, wc_state=None,
+                              gpsro_traj=None):
     """Evaluate a trajectory at every surface-pressure observation slot.
     `wc_state` (an analysis under weak constraint, `exp['wc_state']`): the
     model-error corrections added along the way (see `_wc_step`).
     Post-optimization diagnostics only -- no gradients anywhere here.
 
-    Returns four values: `obs_trajectory`, `model_trajectory`,
-    `raobs_trajectory` and `aircraft_trajectory` (the last two `None` when
-    the matching traj is None).
+    Returns five values: `obs_trajectory`, `model_trajectory`,
+    `raobs_trajectory`, `aircraft_trajectory` and `gpsro_trajectory` (the
+    last three `None` when the matching traj is None).
       - `model_trajectory`: the decoded model state at every 6h step, from
         `step_start` to `n_steps` inclusive (native rollout cadence).
       - `obs_trajectory`: H(x)/QC at every obs slot `j` with
@@ -3299,6 +3698,10 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
       - `aircraft_trajectory`: the same for `aircraft_traj` (`{base: {name:
         (slot, capacity) array}}`), from
         `_compute_aircraft_observation_diagnostics_at_time`.
+      - `gpsro_trajectory`: `{name: (slot, capacity) array}` from
+        `_compute_gpsro_observation_diagnostics_at_time` (model_equivalent,
+        effective_error, used, assimilated, qc_flag, layer, inflation), QC
+        live (the background pass is what frozen_qc freezes).
 
     `step_start`: the 6h-step index `model_state` sits at. 0 for the
     background; `dt_verif // 6` for a latent analysis (valid at
@@ -3333,6 +3736,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     model_outputs = {}
     raobs_diagnostics = {base: {} for base in raobs_traj['variables']} if raobs_traj is not None else None
     aircraft_diagnostics = {base: {} for base in aircraft_traj['variables']} if aircraft_traj is not None else None
+    gpsro_diagnostics = {}
+    gpsro_fields = ('model_equivalent', 'effective_error', 'used', 'assimilated', 'qc_flag', 'layer', 'inflation')
 
     def _record_obs(j, decoded_j):
         innovation, model_equivalent, effective_error, available, used, qc_flag = \
@@ -3364,6 +3769,11 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
                 fields['bias'] = _aircraft_t_bias(aircraft_traj, j, dtype=model_equivalent.dtype)
             for name, value in fields.items():
                 aircraft_diagnostics[base].setdefault(name, []).append(value.detach().cpu().numpy())
+
+    def _record_gpsro(j, decoded_j):
+        results = _compute_gpsro_observation_diagnostics_at_time(model, decoded_j, gpsro_traj, j)
+        for name in gpsro_fields:
+            gpsro_diagnostics.setdefault(name, []).append(results[name].detach().cpu().numpy())
 
     resolve_below_surface = (aircraft_traj is not None and aircraft_traj.get('below_surface') is not None
                              and step_start == 0 and not aircraft_traj.get('below_surface_resolved', False))
@@ -3397,6 +3807,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
                     _resolve_aircraft_below_surface(aircraft_traj, j, _aircraft_slot_surface_pressure_hpa(
                         aircraft_traj, j, decoded_prev, decoded_cur, a, grid_interp))
                 _record_aircraft(j, decoded_j)
+            if gpsro_traj is not None:
+                _record_gpsro(j, decoded_j)
         decoded_prev = decoded_cur
     if resolve_below_surface:
         aircraft_traj['below_surface_resolved'] = True
@@ -3446,7 +3858,16 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             }
             for base, fields in aircraft_diagnostics.items()
         }
-    return obs_trajectory, model_trajectory, raobs_trajectory, aircraft_trajectory
+    gpsro_trajectory = None
+    if gpsro_traj is not None:
+        capacity = gpsro_traj['values'].shape[-1]
+        dtypes = {'used': bool, 'assimilated': bool, 'qc_flag': np.int16, 'layer': np.int64}
+        gpsro_trajectory = {
+            name: (np.stack(gpsro_diagnostics[name], axis=0) if gpsro_diagnostics.get(name) else
+                   np.empty((0, capacity), dtype=dtypes.get(name, np.float32)))
+            for name in gpsro_fields
+        }
+    return obs_trajectory, model_trajectory, raobs_trajectory, aircraft_trajectory, gpsro_trajectory
 
 
 # ---------------------------------------------------------------------------
@@ -3805,15 +4226,18 @@ def save_window_end_state(exp, model, input_encoded, analysis_state, logger):
 def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif_ic,
                        psobs_traj, epoch, exp, grid_interp, print_every, interp_specs,
                        keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None,
-                       aircraft_traj=None, wc=None):
+                       aircraft_traj=None, wc=None, gpsro_traj=None):
     """Latent-space 4D-Var cost function, with sub-6h observations.
 
-    Returns `(J, Jol_np, Jraobs_np, Jaircraft_np)`: the scalar total, and
-    the per-obs-slot ps, raobs and aircraft Jo (the last two None when that
-    observation type is off). Aircraft Jo (`_aircraft_term`) is, like
-    raobs's, a sum of (innovation / error)^2 over every used (variable,
-    point), weighted only with observations.aircraft.density_control or
-    obs_density_box_deg.
+    Returns `(J, Jol_np, Jraobs_np, Jaircraft_np, Jgpsro_np)`: the scalar
+    total, and the per-obs-slot ps, raobs, aircraft and GPSRO Jo (the last
+    three None when that observation type is off). Aircraft Jo
+    (`_aircraft_term`) is, like raobs's, a sum of (innovation / error)^2
+    over every used (variable, point), weighted only with
+    observations.aircraft.density_control or obs_density_box_deg. GPSRO Jo
+    (`_gpsro_term`) is the same sum over the assimilated bending angles,
+    with each error inflated by RONBAMErrInflate's sqrt(N); each slot's
+    operator is checkpointed (observations.gpsro.checkpoint).
 
     `wc` (weak constraint, from `compute_optimal`): the model-error corrections,
     latent increments injected on later window steps the way
@@ -3924,6 +4348,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     Jol = [None] * n_obs
     Jraobs = [None] * n_obs if raobs_traj is not None else None
     Jaircraft = [None] * n_obs if aircraft_traj is not None else None
+    Jgpsro = [None] * n_obs if gpsro_traj is not None else None
+    gpsro_frozen_qc = gpsro_traj is not None and gpsro_traj.get('bg_used') is not None
     aircraft_frozen_qc = aircraft_traj is not None and aircraft_traj.get('bg_used') is not None
     obs_density_box_deg = float(exp.get('obs_density_box_deg', 0.0))
     raobs_density_box_deg = float(exp.get('raobs_obs_density_box_deg') or 0.0) if raobs_traj is not None else 0.0
@@ -4045,6 +4471,21 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
                   f"{Jt.item() if torch.is_tensor(Jt) else Jt}, obs used {counts}{wtag}")
         return Jt
 
+    def _gpsro_term(j, decoded_j):
+        results = _compute_gpsro_observation_diagnostics_at_time(
+            model, decoded_j, gpsro_traj, j, frozen_qc=gpsro_frozen_qc, use_checkpoint=gpsro_traj['checkpoint'])
+        assimilated = results['assimilated']
+        innov = torch.where(assimilated, results['innovation'], torch.zeros_like(results['innovation']))
+        err = torch.where(assimilated, results['effective_error'], torch.ones_like(results['effective_error']))
+        Jt = ((innov / err) ** 2).sum()
+        if do_print:
+            n_valid = int(gpsro_traj['n_valid'][j])
+            n_used = int(assimilated.sum().item())
+            mean_inflation = (results['inflation'][assimilated].mean().item() if n_used else float('nan'))
+            print(f"epoch {epoch}, oind {j} (t+{j * dt_obs}h): gpsro J {Jt.item()}, {n_used} bending angles "
+                  f"used (out of {n_valid}), mean error inflation {mean_inflation:.2f}")
+        return Jt
+
     jc_sp = {}
     jcz = {}
     # increment_at_start (JAX backends: the latent is the state): the
@@ -4107,6 +4548,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
                 Jraobs[j] = _raobs_term(j, decoded_j)
             if aircraft_traj is not None:
                 Jaircraft[j] = _aircraft_term(j, decoded_j)
+            if gpsro_traj is not None:
+                Jgpsro[j] = _gpsro_term(j, decoded_j)
         decoded_prev = decoded_cur
 
     J = sum(Jol)
@@ -4114,6 +4557,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
         J = J + sum(Jraobs)
     if aircraft_traj is not None:
         J = J + sum(Jaircraft)
+    if gpsro_traj is not None:
+        J = J + sum(Jgpsro)
     if jc_ref is not None:
         jc_field, bg1, bg2, jc_w, jc_factor = jc_ref   # background at jc_steps
         delta = ((jc_sp[jc_steps[1]] - bg2) - (jc_sp[jc_steps[0]] - bg1)) / 100.0   # hPa
@@ -4142,7 +4587,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     # values are unaffected.
     Jraobs_np = np.array([j.item() for j in Jraobs]) if raobs_traj is not None else None
     Jaircraft_np = np.array([float(j) for j in Jaircraft]) if aircraft_traj is not None else None
-    return J, Jol_np, Jraobs_np, Jaircraft_np
+    Jgpsro_np = np.array([float(j) for j in Jgpsro]) if gpsro_traj is not None else None
+    return J, Jol_np, Jraobs_np, Jaircraft_np, Jgpsro_np
 
 
 _JB_CACHE = {}
@@ -4243,7 +4689,7 @@ def _lr_scheduler(optimizer, exp):
 
 
 def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj=None,
-                    aircraft_traj=None):
+                    aircraft_traj=None, gpsro_traj=None):
     """Optimize a latent-space increment against the ps obs.
 
     No backend's encoder/decoder is used to produce a corrected t=0
@@ -4335,10 +4781,10 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     # Set observations.psobs.frozen_qc / observations.raobs.frozen_qc:
     # True (independently) to close it off for a given run.
     model._prime_noise()  # no-op for AIFS
-    background_hx, background_model_trajectory, raobs_background_hx, aircraft_background_hx = \
+    background_hx, background_model_trajectory, raobs_background_hx, aircraft_background_hx, gpsro_background_hx = \
         compute_ps_observation_hx(
             model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj,
+            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, gpsro_traj=gpsro_traj,
         )
     psobs_traj['background_hx'] = background_hx
     psobs_traj['background_model_trajectory'] = background_model_trajectory
@@ -4368,6 +4814,14 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             }
         if aircraft_traj.get('below_surface') is not None:
             _log_aircraft_below_surface(aircraft_traj, logger)
+    if gpsro_traj is not None:
+        gpsro_traj['background_hx'] = gpsro_background_hx
+        if exp.get('gpsro_frozen_qc', False):
+            # RONBAM and the RONBAMErrInflate factor, resolved once against
+            # the uncorrected background (the operator's checks stay live)
+            gpsro_traj['bg_used'] = torch.as_tensor(gpsro_background_hx['used'], device=device)
+            gpsro_traj['bg_inflation'] = torch.as_tensor(gpsro_background_hx['inflation'], device=device)
+        _log_gpsro_background(gpsro_traj, gpsro_background_hx, logger)
 
     jb_op = get_jb_operator(exp, model, logger) if exp.get('jb_samples') else None
     jb_weight = float(exp.get('jb_weight', 1.0))
@@ -4552,9 +5006,10 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             bias_t['beta'] = beta_eff
         wc = None if eta is None else {'step_index': {s: k for k, s in enumerate(wc_steps)},
                                        'scaled': eta / latent_scale, 'keep_mask': keep_mask}
-        loss, all_loss, all_loss_raobs, all_loss_aircraft = compute_loss_4dvar(
+        loss, all_loss, all_loss_raobs, all_loss_aircraft, all_loss_gpsro = compute_loss_4dvar(
             model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp,
-            print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, aircraft_traj, wc=wc)
+            print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, aircraft_traj, wc=wc,
+            gpsro_traj=gpsro_traj)
         if jb_op is not None:
             Jb = jb_weight * control.pow(2).sum()
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
@@ -4614,6 +5069,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             'all_loss': all_loss.tolist(),
             'all_loss_raobs': all_loss_raobs.tolist() if all_loss_raobs is not None else None,
             'all_loss_aircraft': all_loss_aircraft.tolist() if all_loss_aircraft is not None else None,
+            'all_loss_gpsro': all_loss_gpsro.tolist() if all_loss_gpsro is not None else None,
             **({'J_aircraft_bias': float(Jbeta.item())} if Jbeta is not None else {}),
         })
         with open(json_file, 'w') as f:
@@ -4713,6 +5169,22 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     return analysis_state, lsave
 
 
+def _log_gpsro_background(gpsro_traj, background, logger):
+    """One log line of the GPSRO background QC: observations read, rejected
+    by each background-dependent check, used, and the mean error inflation."""
+    import gpsro_parquet
+    valid = gpsro_traj['valid'].detach().cpu().numpy()
+    qc = background['qc_flag']
+    names = gpsro_parquet.QC_FLAG_MEANINGS.split()
+    rejected = ', '.join(f'{name} {int((valid & ((qc & int(bit)) != 0)).sum())}'
+                         for bit, name in zip(gpsro_parquet.QC_FLAG_MASKS, names))
+    assimilated = background['assimilated'].astype(bool)
+    n_used = int(assimilated.sum())
+    inflation = float(background['inflation'][assimilated].mean()) if n_used else float('nan')
+    logger.info(f'gpsro background QC: {int(valid.sum())} bending angles, rejected: {rejected}; '
+                f'{int(background["used"].sum())} pass, {n_used} assimilated (mean error inflation {inflation:.2f})')
+
+
 def _finish_aircraft_bias(exp, bias_t, beta_best, max_epoch, logger):
     """After the minimization: the best epoch's VarBC coefficients become the
     analysis coefficients (`bias_t['beta']`, read by the analysis
@@ -4757,7 +5229,7 @@ def _pad_leading(arr, n_lead, fill):
 
 
 def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif_ic, psobs_traj, save_levs, grid_interp, logger, raobs_traj=None,
-                                aircraft_traj=None):
+                                aircraft_traj=None, gpsro_traj=None):
     interp_specs = _resolve_loss_interp_specs(model, exp)
     timestep_h = int(round(model.timestep.total_seconds() / 3600))
     dt_obs = exp['dt_obs']
@@ -4777,11 +5249,13 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         initial_traj = psobs_traj['background_model_trajectory']
         raobs_background = raobs_traj.get('background_hx') if raobs_traj is not None else None
         aircraft_background = aircraft_traj.get('background_hx') if aircraft_traj is not None else None
+        gpsro_background = gpsro_traj.get('background_hx') if gpsro_traj is not None else None
     else:
-        background, initial_traj, raobs_background, aircraft_background = compute_ps_observation_hx(
-            model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj,
-        )
+        background, initial_traj, raobs_background, aircraft_background, gpsro_background = \
+            compute_ps_observation_hx(
+                model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
+                raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, gpsro_traj=gpsro_traj,
+            )
 
     # The latent analysis_state is valid at input_encoded.date + dt_verif
     # (see compute_optimal). compute_ps_observation_hx starts its trajectory
@@ -4791,9 +5265,9 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
     shift_hours = (analysis_state.date - input_encoded.date).total_seconds() / 3600.0
     step_start = int(round(shift_hours / timestep_h))
     j_start = sum(1 for s in step_lo if s < step_start)
-    analysis, final_traj, raobs_analysis, aircraft_analysis = compute_ps_observation_hx(
+    analysis, final_traj, raobs_analysis, aircraft_analysis, gpsro_analysis = compute_ps_observation_hx(
         model, analysis_state, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=step_start,
-        raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, wc_state=exp.get('wc_state'),
+        raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, wc_state=exp.get('wc_state'), gpsro_traj=gpsro_traj,
     )
     analysis['model_equivalent'] = _pad_leading(analysis['model_equivalent'], j_start, np.nan)
     analysis['used'] = _pad_leading(analysis['used'], j_start, False)
@@ -4808,6 +5282,10 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
             aircraft_analysis[base]['used'] = _pad_leading(aircraft_analysis[base]['used'], j_start, False)
             if 'bias' in aircraft_analysis[base]:
                 aircraft_analysis[base]['bias'] = _pad_leading(aircraft_analysis[base]['bias'], j_start, np.nan)
+    if gpsro_traj is not None:
+        for name, fill in (('model_equivalent', np.nan), ('effective_error', np.nan), ('used', False),
+                           ('assimilated', False), ('qc_flag', 0), ('layer', 0), ('inflation', np.nan)):
+            gpsro_analysis[name] = _pad_leading(gpsro_analysis[name], j_start, fill)
 
     available = background['available'].astype(bool)
     used = background['used'].astype(bool)
@@ -4902,6 +5380,13 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         save_aircraft_diagnostics(
             exp, aircraft_traj, aircraft_background, aircraft_analysis, valid_times, lead_hours, ofile_aircraft, logger,
         )
+    if gpsro_traj is not None:
+        ofile_gpsro = (
+            exp['path_output'] + exp['date'] + '_gpsro_diagnostics_' + exp['window_name'] + 'h'
+            + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
+        )
+        save_gpsro_diagnostics(exp, gpsro_traj, gpsro_background, gpsro_analysis, valid_times, lead_hours,
+                               ofile_gpsro, logger)
 
     ofile2 = exp['path_output'] + exp['date'] + '_control_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
     ofile3 = exp['path_output'] + exp['date'] + '_optimal_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
@@ -5169,6 +5654,111 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
                 if ds[name].dtype != object and name not in ('station_id', 'bias_tail')}
     ds.to_netcdf(ofile, encoding=encoding)
     logger.info('saved aircraft diagnostics: ' + ofile)
+    return ofile
+
+
+def save_gpsro_diagnostics(exp, gpsro_traj, background, analysis, valid_times, lead_hours, ofile, logger):
+    """Save GPSRO bending-angle O-B/O-A diagnostics: one netCDF with dims
+    (time, obs_slot), `obs_slot` a plain per-time index (padding is NaN /
+    0). Per observation: tangent-point position, impact height (impact
+    parameter - curvature - geoid), satellite, profile (record and
+    profile_id), time offset; observation, H(x_b), H(x_a), O-B, O-A, the
+    NBAM error before (`error_std`) and after RONBAMErrInflate
+    (`error_std_inflated`, background), the background-dependent QC bits,
+    model layer, monitored flag, and use in the background / analysis loss.
+    Every observation here passed read-time QC (src/gpsro_parquet.py)."""
+    import gpsro_parquet
+    meta = gpsro_traj['meta']
+    n_obs, capacity = gpsro_traj['values'].shape
+    dims = ('time', 'obs_slot')
+    ds = xarray.Dataset(
+        coords={
+            'time': ('time', valid_times),
+            'obs_slot': ('obs_slot', np.arange(capacity, dtype=np.int32)),
+            'lead_time_hours': ('time', lead_hours),
+        },
+        attrs={
+            'title': '4D-Var GPSRO bending-angle observation diagnostics',
+            'window_start': str(exp['date']),
+            'window_length_hours': int(exp['n_verif'] * exp['dt_verif']),
+            'dt_obs_hours': int(exp['dt_obs']),
+            'innovation_convention': 'observation_minus_model',
+            'forward_operator': ('1D exponential-layer Abel integral on the model pressure levels (refractivity '
+                                 f"constants {gpsro_traj['refractivity_constants']}, exponential extrapolation "
+                                 f"{gpsro_traj['top_extrapolation_m']:g} m above the top); see src/gpsro_operator.py"),
+            'quality_control_reference': (
+                'GDASApp gnssro*.yaml.j2 (pccf, qfro, domain checks, ROobserror NBAM'
+                + (', Background Check RONBAM' if gpsro_traj['bg_check'] else '')
+                + (', RONBAMErrInflate' if gpsro_traj['error_inflation'] else '')
+                + ') and UFO GnssroBndNBAM (model level check'
+                + (f", super-refraction NBAM, sr_steps {gpsro_traj['sr_steps']}" if gpsro_traj['super_refraction']
+                   else '') + ')'),
+            'monitor_satellites': str(list(exp.get('gpsro_monitor_satellites', ()))),
+            'history': 'Created by long_window_4dvar.py',
+        },
+    )
+    valid = gpsro_traj['valid'].detach().cpu().numpy()
+    for name, key, long_name, units in (
+        ('lat', 'lat', 'tangent-point latitude', 'degrees_north'),
+        ('lon', 'lon', 'tangent-point longitude', 'degrees_east'),
+        ('impact_height', 'impact_height', 'impact height (impact parameter - earth local radius of curvature '
+                                           '- geoid undulation)', 'm'),
+        ('geoid_undulation', 'geoid', 'geoid undulation', 'm'),
+    ):
+        values = gpsro_traj[key].detach().cpu().numpy().astype(np.float32)
+        ds[name] = (dims, np.where(valid, values, np.nan))
+        ds[name].attrs.update({'long_name': long_name, 'units': units})
+    ds['satellite_id'] = (dims, np.where(valid, gpsro_traj['satellite_id'].detach().cpu().numpy(), -1).astype(np.int32))
+    ds['satellite_id'].attrs.update({'long_name': 'BUFR satellite identifier'})
+    ds['record'] = (dims, np.where(valid, gpsro_traj['record'].detach().cpu().numpy(), -1).astype(np.int32))
+    ds['record'].attrs.update({'long_name': 'profile index within the time slot'})
+    ds['profile_id'] = (dims, np.where(valid, meta['profile_id'], '').astype(str))
+    ds['profile_id'].attrs.update({'long_name': 'archive profile identifier'})
+    ds['time_offset_hours'] = (dims, np.where(valid, meta['time_offset_hours'], np.nan).astype(np.float32))
+    ds['time_offset_hours'].attrs.update({'long_name': 'profile time minus slot time', 'units': 'h'})
+    ds['monitored'] = (dims, (valid & gpsro_traj['monitor'].detach().cpu().numpy()).astype(np.int8))
+    ds['monitored'].attrs.update({'long_name': 'monitored satellite: simulated, no Jo weight'})
+
+    observation = gpsro_traj['values'].detach().cpu().numpy().astype(np.float32)
+    error = gpsro_traj['error'].detach().cpu().numpy().astype(np.float32)
+    background_hx = background['model_equivalent'].astype(np.float32)
+    analysis_hx = analysis['model_equivalent'].astype(np.float32)
+    for name, values, long_name in (
+        ('bending_angle_observation', observation, 'observed bending angle'),
+        ('bending_angle_background', background_hx, 'background model equivalent H(x_b)'),
+        ('bending_angle_analysis', analysis_hx, 'analysis model equivalent H(x_a)'),
+        ('bending_angle_omb', observation - background_hx, 'observation minus background'),
+        ('bending_angle_oma', observation - analysis_hx, 'observation minus analysis'),
+        ('bending_angle_error_std', error, 'observation-error standard deviation (ROobserror NBAM)'),
+        ('bending_angle_error_std_inflated', background['effective_error'].astype(np.float32),
+         'observation-error standard deviation after RONBAMErrInflate, at the background'),
+    ):
+        ds[name] = (dims, np.where(valid, values, np.nan))
+        ds[name].attrs.update({'long_name': long_name, 'units': 'rad'})
+    flag = {'flag_values': np.array([0, 1], dtype=np.int8), 'flag_meanings': 'not_used used'}
+    for name, values, long_name in (
+        ('bending_angle_used', background['assimilated'], 'observation used in the background loss'),
+        ('bending_angle_analysis_used', analysis['assimilated'], 'observation used when reevaluated at the analysis'),
+        ('bending_angle_qc_pass', background['used'], 'observation passing every check at the background '
+                                                      '(includes monitored satellites)'),
+    ):
+        ds[name] = (dims, (valid & values.astype(bool)).astype(np.int8))
+        ds[name].attrs.update({'long_name': long_name, **flag})
+    for name, values, long_name in (
+        ('bending_angle_qc_flag', background['qc_flag'], 'background-dependent quality-control bit mask'),
+        ('bending_angle_analysis_qc_flag', analysis['qc_flag'], 'quality-control bit mask reevaluated at the '
+                                                                'analysis'),
+    ):
+        ds[name] = (dims, np.where(valid, values, 0).astype(np.int16))
+        ds[name].attrs.update({'long_name': long_name, 'flag_masks': gpsro_parquet.QC_FLAG_MASKS,
+                               'flag_meanings': gpsro_parquet.QC_FLAG_MEANINGS})
+    ds['model_layer'] = (dims, np.where(valid, background['layer'], 0).astype(np.int16))
+    ds['model_layer'].attrs.update({'long_name': 'model layer of the impact parameter at the background (NBAM '
+                                                 'modelLayerIndex, 1 = lowest, on the operator levels bottom-up)'})
+    encoding = {name: {'zlib': True, 'complevel': 2} for name in ds.data_vars
+                if ds[name].dtype != object and name != 'profile_id'}
+    ds.to_netcdf(ofile, encoding=encoding)
+    logger.info('saved gpsro diagnostics: ' + ofile)
     return ofile
 
 
