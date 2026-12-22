@@ -247,9 +247,10 @@ balance. With every ob on one level it reduces exactly to the ps weights.
 Reference: GDASApp's operational
 `parm/jcb-gdas/observations/atmosphere/aircraft.yaml.j2` (NOAA-EMC GDASApp
 develop, read 2026-12-09) for the QC filters, observation errors and VarBC.
-Not implemented from it: `ObsErrorFactorPressureCheck` (t x8, u/v x4, q x8
-inflation of obs below the model surface / outside its vertical range;
-needs the model's surface height), `SurfaceWindScalingPressure` (H(x) wind
+Its `ObsErrorFactorPressureCheck` (t x8, u/v x4, q x8 per model level below
+the surface) is the `below_surface` check ("Below the model surface"
+below; on by default since 2026-12-22). Not implemented from it:
+`SurfaceWindScalingPressure` (H(x) wind
 scaling near the surface), its humidity errors (relative to the model's
 saturation q, via that pressure check), the `KX130` VarBC record for AIREP
 (see VarBC below) and its wind/q QM rule (rejects only QM 9-15; we keep QM
@@ -367,6 +368,102 @@ reject u where |u_o - u_b| > cgross x clamp(error, 1.4, 6.1) x |u_o - u_b|
 / |V_o - V_b| -- i.e. the vector O-B exceeds cgross x clamp(error), unless
 u's own O-B is 0 -- and v likewise; cgross 6.0/6.5/7.0/7.5/7.5/7.5 for
 230-235, x0.7 (QM 3). No direction check.
+
+**Below the model surface** (`observations.aircraft.below_surface`, ON by
+default -- absent, `true` or `{}`; `false`/null = off; `_resolve_aircraft_below_surface`).
+Runs from before 2026-12-22 (including every acftexp and aifs37-t1 run so far)
+did not have it; a restart of one with the current code does, unless its
+config sets `below_surface: false`. GDASApp's
+`ObsErrorFactorPressureCheck` (UFO `ObsErrorFactorPressureCheck.cc`; for
+aircraft, whose obs carry no reported height) adds `inflation factor` x rlow
+to the error, rlow = the number of model levels the ob lies below the model
+surface, both located in ln p on the model's full levels by `grdcrd1`, which
+extrapolates linearly from the lowest two levels. GDASApp's factors are t 8
+K, u/v 4 m/s and q 8 -- the q one in kg/kg on an absolute (qsat-scaled)
+error, so any q below the surface is effectively dropped. Nothing is
+rejected: the background check then uses the inflated error.
+
+A pressure-level model has no terrain-following levels to count, so rlow is
+counted on GFS L127's (`global_hyblev.l128.txt`): its lowest levels are pure
+sigma, 0.002553 apart in ln p at any surface pressure (2.55 hPa at 1000
+hPa), so for any ob below level 1 UFO's count is exactly
+`rlow = max(ln(p_obs / sp_b), 0) / level_dlnp`. One GFS level is ~2.5 hPa,
+so the GDASApp factors leave a t ob 1 level down ~2% of its weight and a
+wind ob ~16% (at 1.4 K / 2.6 m/s errors); 10 hPa down, ~0.2% and ~3%.
+`max_depth_hpa` (default 10; not in GDASApp, null = inflation only) also
+rejects obs more than that below sp_b (`qc_flag` bit 64,
+`below_model_surface`), so the diagnostics' used counts carry only obs with
+weight, and the deepest obs -- whose inflated error would otherwise pass
+almost any background check -- are out.
+
+sp_b is the BACKGROUND surface pressure (`decode_state`'s
+`surface_pressure`, linear in time between the 6 h states and bilinear at
+the point, as the loss), resolved once per window in the first background
+pass (`compute_ps_observation_hx` with `step_start == 0`) and fixed through
+the minimization -- UFO runs its filters once per outer loop -- so frozen or
+live QC, the inflation and rejection do not move with the analysis. It is
+applied before the background check and the wind gross check, which use the
+inflated error (GDASApp defers it to the post filters ahead of them). VarBC's
+window (n, H) is built at read time, before it, as for the background check
+("Deliberate differences" in `src/aircraft_bias.py`). The diagnostics carry
+`below_surface_hpa` (p - sp_b) per point; `<var>_error_std` includes the
+inflation. Needs the model's surface pressure: off by default for
+`graphcast`, an error if set there.
+
+How many obs it touches (exp5/exp6 of the aifs37-t1 set, 2015-01-01T00 to
+01-12T18, first 6 h of each window, obs used by the run): 1.5-1.6% of the
+used t and u/v obs are below the background surface (median 11-12 hPa, 90%
+37 hPa), ~0.9% more than 10 hPa; 70% ascents, 29% descents, 83% over North
+America, mostly at low coastal airports whose smoothed O96 terrain is
+higher than the runway (Los Angeles, Phoenix, Denver, Anchorage, Seattle).
+Their O-B grows with depth -- t RMS 1.62 K at 0-5 hPa, 2.12 K at 10-25,
+2.62 K at 25-50, 4.31 K beyond 50 hPa, with a cold (O-B < 0) bias from -0.55
+K at 10-25 hPa to -3.1 K beyond 50 hPa (the model's below-ground
+temperatures are too warm); winds only 3.77 -> 4.16 m/s (vector RMS)
+over 0-50 hPa. QM-rejected q (none usable in 2015) shows no clear trend
+(0.5-0.76 g/kg). The scripts are outside the repo, in the sibling
+`add-parquet-acft-dev/diag_below_surface/`.
+
+**Density control** (`observations.aircraft.density_control`, default
+null = off; `_density_cap_weights`). Aircraft obs crowd: on exp3 (aifs37-t1,
+2015-01-01T00 to 01-07T06, first 6 h of each window) ~118 k wind and ~114 k t
+reports are used per 6 h (radiosondes ~7.7 k / 6.7 k), 76% of them over
+CONUS; per (1 deg box, nearest of the 37 model levels, hourly slot) the
+typical used aircraft ob shares its cell with ~5 others (median cell 6, 90%
+of obs in cells of <= 21; 58% in cells of >= 5), worst at 925-1000 hPa
+(airport ascents/descents, median 9-11) and at 700 and 200 hPa; radiosondes
+are 1 per cell. Their Jo was 55-79% of J (exp5, exp2).
+
+Operational GSI global (`read_prepbufr.f90` -> `phil2.f90:denest`, applied
+in `setupw.f90`; X. Su 2019) down-weights aircraft WINDS (uv 230/231/233,
+convinfo `ithin=20`: dentrip 2, rmesh 100 km, pmesh 800 m, ptime 1 h; p >=
+100 hPa): a randomized-Hilbert-curve estimate of the number of obs per
+100 km x 100 km x 800 m volume, per 1-h bin of the window, and Jo weight
+min(1, 2 / density) (`ratio_errors *= sqrt(w)`). `setupt` never reads the
+weight, so aircraft t has none; no documented reason. Here the density is a
+plain count per (box_deg box, the model level the point is compared at
+(`level_idx_<var>`), obs slot -- or `time_hours` bin of it, from
+`time_offset_hours`), of one variable's USED obs, and the Jo weight is
+min(1, cap / n). Defaults: 1 deg, cap 2 (about GSI's volume and dentrip;
+100 km x 800 m is ~1 AIFS level aloft, 3-4 in the boundary layer), t, u, v
+and q (each counted on its own obs; t too, unlike GSI -- it is as crowded).
+Unlike `obs_density_box_deg` (the two are exclusive) nothing is rescaled,
+so the total aircraft weight drops; every ob keeps its own error, QC and
+VarBC tail (thinning or superobbing would not). The weights follow the used
+mask -- fixed with frozen QC, live otherwise, as the other density options
+-- and enter the aircraft Jo term only (`<var>_error_std` is unchanged;
+the diagnostics' `<var>_density_weight` holds w at the background, the
+effective error being error_std / sqrt(w)); the log prints the share of the
+used obs' weight kept per slot.
+
+Expected effect, from exp3/exp5 (1 deg, hourly cells): the weight kept is
+30% (cap 1), 47% (cap 2), 65% (cap 4) of the obs -- at cap 2, 36% over
+CONUS and 79% elsewhere -- but exp5's aircraft wind Jo (background and
+analysis alike) only drops to 47 / 65 / 82%: the untouched isolated obs
+(oceans, polar, SH) have the larger normalized O-B. To first order that
+moves aircraft's share of J from ~55% to ~44% (cap 2) / ~37% (cap 1) in
+exp5, ~79% to ~71% / ~64% in exp2. The scripts are outside the repo, in the
+sibling `add-parquet-acft-dev/diag_obs_density/`.
 
 **GDASApp vs. the old aircraft_gfs_qc QC on 2015 data** (reader on the 2015-01-05 00-05Z
 window; wind QC on exp6's real background O-B, 2015-01-03/05/07 cycles,
@@ -870,6 +967,42 @@ Caveats: one week; ERA5 assimilated these aircraft and the raobs are
 assimilated in every run, so neither reference is independent (they agree
 in sign). VarBC's 0.5-2% differences need a longer exp4/exp5 pair.
 
+### GDASApp-QC experiment sets: acftexp8/9 and aifs37-t1 acftexp1-4 (2026-12-10)
+
+The first trials with the aircraft implementation following GDASApp
+throughout (JEDI `VertInterp` log-linear operator, GDASApp
+`aircraft.yaml.j2` errors/QC/VarBC, QM <= 3; see "Aircraft" above). Every
+aircraft config spells out the full `error_std` / `error_inflation` /
+`bg_check` / `wind_gross_check` block with the GDASApp defaults, ready for
+tuning. Configs and launchers are local (gitignored `configs/config*longcyc*.yml`,
+`slurm/*longcyc*.sh`).
+
+- **AIFS-1.0deg acftexp8/9** (`config_test_aifs2-1.0deg-v1.0-longcyc-obsint-1hour-acftexp{8,9}-*.yml`):
+  acftexp6/7 (ps + raobs `exact` + aircraft t/u/v/q log-linear, without/with
+  VarBC) with the GDASApp QC instead of aircraft_gfs_qc.yaml's -- the only
+  change, so acftexp8 vs. 6 and 9 vs. 7 isolate the QC. Prepared, not yet run.
+- **37-level AIFS (T1) aifs37-t1 acftexp1-4**
+  (`config_test_aifs37-t1-longcyc-obsint-1hour-acftexp{1..4}-*.yml`,
+  `slurm/run_aifs37-t1-longcyc-obsint-1hour-acftexp{1..4}-*.sh`): the
+  acftexp7 settings (120 h window, 1-hourly obs slots, 6 h cycling from
+  2015-01-01T00, learn_rate 2e-3, 100 iterations, ps + raobs t/u/v/q) on
+  the 37-level O96 T1 checkpoint (`AIFS3ZarrModel`, `aifs3` env,
+  `aifs_ic_source: training_zarr` -- ERA5 ICs/verification from its
+  training zarrs, no `ic_cache`; `reset_ocean_vars: [siconc]`, as
+  `configs/config_test_aifs37.yml`). Raobs use `vertical_interpolation:
+  log-linear` too (37 levels are not the mandatory levels, so `exact` would
+  keep few):
+  1. ps + raobs (no aircraft);
+  2. + aircraft u/v;
+  3. + aircraft t/u/v/q, no VarBC;
+  4. + aircraft t/u/v/q, VarBC for temperature.
+
+  Submitted 2026-12-10 as 7 h jobs (28649392-95; they stop at the walltime,
+  continue with `-1rst` restart pairs). Untested before submission: GPU
+  memory and time per cycle with 37 levels and 1-hourly slots (the T1
+  cycling runs elsewhere used 6-hourly obs); if it runs out of memory, try
+  `checkpoint_stride` first. Exp names `test_aifs37-t1-5d_6h_100it-longcyc-obsint-1hour-acftexp{1..4}-*`.
+
 ### Remaining work
 
 1. **Evaluate t2 and t3** -- done, see "t2 and t3" above.
@@ -941,28 +1074,33 @@ in sign). VarBC's 0.5-2% differences need a longer exp4/exp5 pair.
 4. **Error inflations.** GDASApp's read-time ones (x1.2 for QM 3/7, t x1.2
    at p <= 100 hPa, x10 for ObsType 130 at p >= 500 hPa, x1.5 for altitude
    rate >= 30 m/s, winds x1.2 at p <= 50 hPa) are implemented
-   (2026-12-09). Still missing from GDASApp:
-   `ObsErrorFactorPressureCheck` (needs the model's surface height; mainly
-   low-level ascent/descent obs over terrain) and `SurfaceWindScalingPressure`
-   for winds. From GSI (not in GDASApp): `errormod_aircraft` (`qcmod.f90`;
+   (2026-12-09). `ObsErrorFactorPressureCheck` is the `below_surface`
+   check (2026-12-22, on by default; see "Below the model surface" above),
+   not yet run in an experiment. Still missing from
+   GDASApp: `SurfaceWindScalingPressure` for winds. From GSI (not in GDASApp): `errormod_aircraft` (`qcmod.f90`;
    within an ascent/descent, inflate levels closer than about half a model
    layer, ignoring neighbours > 60 km away) and its `sqrt(dup)` duplicate
    inflation (`setupt.f90`); `ObsErrorFactorConventional`.
-5. **Thinning: deferred.** Neither GSI global (`global_convinfo.txt`:
-   aircraft t `ithin=0`; uv 230/231/233 `ithin=20`, outside
-   `read_prepbufr.F90`'s `0 < ithin < 5` thinning branch) nor GDASApp nor
-   the UFO aircraft test yamls thin aircraft. ACE2's 8 native layers make
-   the density issue acute; revisit after the AIFS aircraft tests,
-   including a 37-pressure-level AIFS model (to be added).
+5. **Density: `density_control` (2026-12-22, off by default; "Density
+   control" above), not yet run in an experiment.** No GFS/regional JEDI
+   config thins or down-weights aircraft (GDASApp, UFO's aircraft test
+   yamls, RDASApp: only RDASApp's `DuplicateThinning` of exact duplicates).
+   Operational GSI global does not thin them either, but it DOES
+   down-weight aircraft winds: `ithin=20` for uv 230/231/233 is outside
+   `read_prepbufr.f90`'s `0 < ithin < 5` thinning branch but is its
+   Hilbert-curve density weighting (an earlier version of this item missed
+   that). Still open: superobbing, thinning proper (`DuplicateThinning`,
+   `Gaussian_Thinning`-style), and the regional GSI convinfo.
 6. **AIFS aircraft tests** (aifs2-1.0deg-v1.0: 14 pressure levels,
    1000-10 hPa, 13 for q, top 50 hPa): done as acftexp1-7, see above. With
    `exact` (5 hPa) only aircraft near 300/250/200/150 hPa are kept (50 hPa
    apart at cruise level), so ~84% of the points fail the pressure match.
-   Still open: the same set on a 37-level AIFS model (to be added); a 3-4
-   week run of the exact set; the log-linear set again with the GDASApp QC
-   (acftexp8/9 = acftexp6/7 + GDASApp QC; the JEDI operator and QC -- the first trial that
-   follows GDASApp throughout; acftexp3/6/7's loglin deficit may come from
-   the ~6x larger obs count on 14 levels rather than the operator); aircraft q with
+   Still open: evaluate the 37-level T1 set (aifs37-t1 acftexp1-4, all
+   log-linear with the GDASApp QC, running since 2026-12-10, see above) --
+   whether log-linear on 37 levels removes acftexp3/6/7's loglin deficit
+   (which may come from the ~6x larger obs count on 14 levels rather than
+   the operator); run acftexp8/9 (prepared); a 3-4 week run of the exact
+   set; aircraft q with
    `quality_mark_max: {q: 9}` plus a ~2.4x q error inflation (needs item 4);
    why the tropics get worse with aircraft t.
 7. **Housekeeping:** shrink the aircraft diagnostics (used points only,

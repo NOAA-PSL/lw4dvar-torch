@@ -467,6 +467,51 @@ AIRCRAFT_DEFAULT_QUALITY_MARK_MAX = 3
 # observations.aircraft.pressure_match_tolerance_hpa default ('exact' mode
 # only) -- the same as raobs's own default.
 AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA = 0.05
+# observations.aircraft.below_surface (ON by default -- absent, true or {} =
+# these values; false/null = off; default off for a backend without surface
+# pressure, _BACKENDS_WITHOUT_SURFACE_PRESSURE): GDASApp's
+# ObsErrorFactorPressureCheck (UFO ObsErrorFactorPressureCheck.cc, obs
+# without a reported height) for points below the BACKGROUND surface
+# pressure sp_b. UFO adds `inflation factor` x rlow to the error, rlow = how
+# many model levels the point lies below the model surface, both positions
+# taken in ln p on the model's full levels (grdcrd1, extrapolated from the
+# lowest two levels below level 1). A pressure-level model has no
+# terrain-following levels, so rlow is counted on GFS L127's: its lowest
+# levels are pure sigma, 0.002553 apart in ln p (global_hyblev.l128.txt), so
+#   rlow = max(ln(p_obs / sp_b), 0) / level_dlnp
+# exactly as UFO gets it for any point below level 1. inflation_per_level is
+# GDASApp's (t 8 K, u/v 4 m/s, q 8 kg/kg -- UFO adds q's factor in kg/kg to
+# an absolute error, so any q below the surface is effectively dropped).
+# max_depth_hpa (not in GDASApp; null = inflation only): additionally reject
+# points with p_obs - sp_b > max_depth_hpa (qc_flag bit QC_BELOW_SURFACE).
+# Resolved once per window from the background, like UFO's once-per-outer-
+# loop filters; configured keys replace the default's (inflation_per_level
+# per variable).
+AIRCRAFT_BELOW_SURFACE = {
+    'level_dlnp': 0.002553,
+    'inflation_per_level': {'t': 8.0, 'u': 4.0, 'v': 4.0, 'q': 8.0},
+    'max_depth_hpa': 10.0,
+}
+
+# observations.aircraft.density_control (default null = off): GSI-style
+# density down-weighting (operational GSI global applies it to aircraft winds
+# 230/231/233 only: read_prepbufr.f90's Hilbert-curve `denest`, convinfo
+# ithin=20 / rmesh 100 km / pmesh 800 m / ptime 1 h, weight
+# min(1, 2 / density) applied in setupw.f90). Here the density is a plain
+# count: used obs of one variable are binned per (box_deg x box_deg lat-lon
+# box, the model level each is compared at, obs slot -- or time_hours
+# sub-bin of it), and an ob in a cell of n gets Jo weight min(1, cap / n):
+# a crowded cell counts as at most `cap` obs, a sparse one is unchanged, and
+# total aircraft weight DROPS (unlike obs_density_box_deg, which only
+# redistributes it). Every ob keeps its own error, QC and VarBC tail.
+# Applied to `variables` (each counted on its own used obs; t too, unlike
+# GSI -- aircraft t is as crowded as the winds). Not in GDASApp or RDASApp.
+AIRCRAFT_DENSITY_CONTROL = {
+    'box_deg': 1.0,
+    'cap': 2.0,
+    'variables': ['t', 'u', 'v', 'q'],
+    'time_hours': None,
+}
 
 _AIRCRAFT_CONFIG_KEYS = {
     'path': 'aircraft_path',
@@ -485,6 +530,8 @@ _AIRCRAFT_CONFIG_KEYS = {
     'pressure_match_tolerance_hpa': 'aircraft_pressure_match_tolerance_hpa',
     'obs_density_box_deg': 'aircraft_obs_density_box_deg',
     'bias_correction': 'aircraft_bias_correction',
+    'below_surface': 'aircraft_below_surface',
+    'density_control': 'aircraft_density_control',
 }
 
 
@@ -575,6 +622,106 @@ def _check_obs_density_box_deg(value, name):
     if value > 180:
         raise ValueError(f"{name} must be at most 180 degrees, got {value!r}")
     return float(value)
+
+
+# Backends whose decode_state has no 'surface_pressure' (the below-surface
+# check needs the background's).
+_BACKENDS_WITHOUT_SURFACE_PRESSURE = ('graphcast',)
+
+
+def _resolve_aircraft_below_surface_config(value, backend, explicit=True):
+    """`observations.aircraft.below_surface`: true or a dict over
+    AIRCRAFT_BELOW_SURFACE's keys ({} and true = every default), or
+    false/null (off). ON by default: load_config passes true when the key is
+    absent (`explicit=False`), except for a backend without surface pressure,
+    where the default is off (set explicitly there, it is an error). Returns
+    the resolved dict or None."""
+    if value is None or value is False:
+        return None
+    name = 'observations.aircraft.below_surface'
+    if value is True:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be true, false, null or a dict, got {value!r}")
+    extra = set(value) - set(AIRCRAFT_BELOW_SURFACE)
+    if extra:
+        raise ValueError(f"{name} has unknown keys {sorted(extra)}")
+    if backend in _BACKENDS_WITHOUT_SURFACE_PRESSURE:
+        if not explicit:
+            return None
+        raise ValueError(f"{name} needs the model's surface pressure, which model_backend {backend!r} "
+                         "does not provide; set it to false")
+
+    def _number(x):
+        return (not isinstance(x, bool) and isinstance(x, (int, float, np.number)) and np.isfinite(x))
+
+    dlnp = value.get('level_dlnp', AIRCRAFT_BELOW_SURFACE['level_dlnp'])
+    if not (_number(dlnp) and dlnp > 0):
+        raise ValueError(f"{name}.level_dlnp must be positive and finite, got {dlnp!r}")
+    inflation = dict(AIRCRAFT_BELOW_SURFACE['inflation_per_level'])
+    configured = value.get('inflation_per_level', {})
+    if configured is None:
+        configured = {b: 0.0 for b in inflation}
+    if not isinstance(configured, dict):
+        raise ValueError(f"{name}.inflation_per_level must be a {{variable: value}} dict, got {configured!r}")
+    bad = set(configured) - set(inflation)
+    if bad:
+        raise ValueError(f"{name}.inflation_per_level keys must be a subset of {tuple(inflation)}, got {sorted(bad)}")
+    for base, c in configured.items():
+        c = 0.0 if c is None else c
+        if not (_number(c) and c >= 0):
+            raise ValueError(f"{name}.inflation_per_level[{base!r}] must be >= 0 and finite (or null), got {c!r}")
+        inflation[base] = float(c)
+    max_depth = value.get('max_depth_hpa', AIRCRAFT_BELOW_SURFACE['max_depth_hpa'])
+    if max_depth is not None and not (_number(max_depth) and max_depth >= 0):
+        raise ValueError(f"{name}.max_depth_hpa must be >= 0 and finite (or null: no rejection), got {max_depth!r}")
+    return {
+        'level_dlnp': float(dlnp),
+        'inflation_per_level': inflation,
+        'max_depth_hpa': None if max_depth is None else float(max_depth),
+    }
+
+
+def _resolve_aircraft_density_control_config(value):
+    """`observations.aircraft.density_control`: null/false (off, the default),
+    true or a dict over AIRCRAFT_DENSITY_CONTROL's keys ({} and true = every
+    default). Returns the resolved dict or None. `time_hours` is checked
+    against dt_obs later, in get_aircraft (dt_obs is per window)."""
+    if value is None or value is False:
+        return None
+    name = 'observations.aircraft.density_control'
+    if value is True:
+        value = {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be true, false, null or a dict, got {value!r}")
+    extra = set(value) - set(AIRCRAFT_DENSITY_CONTROL)
+    if extra:
+        raise ValueError(f"{name} has unknown keys {sorted(extra)}")
+
+    def _number(x):
+        return (not isinstance(x, bool) and isinstance(x, (int, float, np.number)) and np.isfinite(x))
+
+    box = value.get('box_deg', AIRCRAFT_DENSITY_CONTROL['box_deg'])
+    if not (_number(box) and 0 < box <= 180):
+        raise ValueError(f"{name}.box_deg must be in (0, 180] degrees, got {box!r}")
+    cap = value.get('cap', AIRCRAFT_DENSITY_CONTROL['cap'])
+    if not (_number(cap) and cap > 0):
+        raise ValueError(f"{name}.cap must be positive and finite, got {cap!r}")
+    variables = value.get('variables', AIRCRAFT_DENSITY_CONTROL['variables'])
+    if (not isinstance(variables, (list, tuple)) or not variables
+            or not set(variables) <= set(AIRCRAFT_DENSITY_CONTROL['variables'])
+            or len(set(variables)) != len(variables)):
+        raise ValueError(f"{name}.variables must be a non-empty list of distinct names from "
+                         f"{AIRCRAFT_DENSITY_CONTROL['variables']}, got {variables!r}")
+    time_hours = value.get('time_hours', AIRCRAFT_DENSITY_CONTROL['time_hours'])
+    if time_hours is not None and not (_number(time_hours) and time_hours > 0):
+        raise ValueError(f"{name}.time_hours must be positive (or null: one bin per obs slot), got {time_hours!r}")
+    return {
+        'box_deg': float(box),
+        'cap': float(cap),
+        'variables': list(variables),
+        'time_hours': None if time_hours is None else float(time_hours),
+    }
 
 
 def _validate_aircraft_config(exp, backend):
@@ -698,6 +845,12 @@ def _validate_aircraft_config(exp, backend):
     exp['aircraft_pressure_match_tolerance_hpa'] = float(tolerance)
     exp['aircraft_obs_density_box_deg'] = _check_obs_density_box_deg(
         exp.get('aircraft_obs_density_box_deg'), 'observations.aircraft.obs_density_box_deg')
+    exp['aircraft_below_surface'] = _resolve_aircraft_below_surface_config(
+        exp.get('aircraft_below_surface', True), backend, explicit='aircraft_below_surface' in exp)
+    exp['aircraft_density_control'] = _resolve_aircraft_density_control_config(exp.get('aircraft_density_control'))
+    if exp['aircraft_density_control'] is not None and exp['aircraft_obs_density_box_deg'] > 0:
+        raise ValueError("observations.aircraft.density_control and observations.aircraft.obs_density_box_deg "
+                         "are alternative Jo weightings; set only one")
     import aircraft_bias
     bias_correction = aircraft_bias.validate_config(exp.get('aircraft_bias_correction'))
     if bias_correction['enabled'] and 'temperature' not in exp['aircraft_variables']:
@@ -1101,6 +1254,16 @@ def log_window(exp, logger):
         logger.info('   aircraft vertical_interpolation: ' + vint)
         logger.info('   aircraft obs_density_box_deg: ' + (str(exp['aircraft_obs_density_box_deg']) + ' (per box and level)'
                                                             if exp.get('aircraft_obs_density_box_deg') else '(off)'))
+        below = exp.get('aircraft_below_surface')
+        logger.info('   aircraft below_surface: ' + (
+            f"error + c x ln(p/sp_b)/{below['level_dlnp']:g} (GFS levels below the background surface), "
+            f"c {below['inflation_per_level']}; reject below {below['max_depth_hpa']} hPa"
+            if below else '(off)'))
+        density = exp.get('aircraft_density_control')
+        logger.info('   aircraft density_control: ' + (
+            f"Jo weight min(1, {density['cap']:g}/n) per ({density['box_deg']:g} deg box, model level, "
+            + (f"{density['time_hours']:g} h bin" if density['time_hours'] else 'obs slot')
+            + f") for {density['variables']}" if density else '(off)'))
     if exp['model_backend'] == 'aifs':
         pdry = _dry_mass_fixer_hpa(exp)
         logger.info('   dry_mass_fixer: ' + (f'{pdry} hPa (global-mean sp - g*tcw)' if pdry is not None else '(off)'))
@@ -2379,6 +2542,21 @@ def get_aircraft(exp, model, logger, grid_interp, psobs_traj):
         logger.warning('aircraft: only one wind component assimilated -- the WindsSPDBCheck gross check '
                        'needs both and is skipped')
 
+    # GDASApp's ObsErrorFactorPressureCheck (+ the optional hard reject):
+    # background-dependent, so it is resolved later, on the first background
+    # pass (compute_ps_observation_hx, _resolve_aircraft_below_surface), which
+    # writes the depth below the background surface here.
+    traj['below_surface'] = exp.get('aircraft_below_surface')
+    if traj['below_surface'] is not None:
+        traj['below_surface_resolved'] = False
+        traj['meta']['below_surface_hpa'] = np.full((n_obs, capacity), np.nan, dtype=np.float32)
+
+    # observations.aircraft.density_control: the Jo weights themselves follow
+    # the used mask, so they are computed in the loss
+    # (_aircraft_density_weights); here only each point's time bin.
+    traj['density_control'] = _setup_aircraft_density_time_bins(
+        exp.get('aircraft_density_control'), float(dt_obs), traj, device)
+
     bias_cfg = exp.get('aircraft_bias_correction') or {}
     if bias_cfg.get('enabled') and 't' in bases:
         _setup_aircraft_bias(exp, traj, bias_cfg, padded('bias_tail', object, ''),
@@ -2788,6 +2966,99 @@ def _aircraft_t_bias(aircraft_traj, oind, dtype=None):
     return torch.where(idx >= 0, bias, torch.zeros_like(bias))
 
 
+def _aircraft_below_surface_depth(pressure_hpa, sp_hpa, cfg):
+    """Depth of each point below the surface pressure `sp_hpa` (both hPa,
+    same shape): returns (depth_hpa = p - sp, rlow, reject).
+    rlow = max(ln(p / sp), 0) / cfg['level_dlnp'], UFO
+    ObsErrorFactorPressureCheck's number of model levels below the surface
+    (see AIRCRAFT_BELOW_SURFACE); reject = depth_hpa > cfg['max_depth_hpa']
+    (all False when that is None). Non-finite inputs give rlow 0 and no
+    rejection."""
+    depth = pressure_hpa - sp_hpa
+    finite = torch.isfinite(depth) & (pressure_hpa > 0) & (sp_hpa > 0)
+    safe_ratio = torch.where(finite, pressure_hpa / torch.where(finite, sp_hpa, torch.ones_like(sp_hpa)),
+                             torch.ones_like(pressure_hpa))
+    rlow = torch.clamp(torch.log(safe_ratio) / cfg['level_dlnp'], min=0.0)
+    if cfg.get('max_depth_hpa') is None:
+        reject = torch.zeros_like(finite)
+    else:
+        reject = finite & (depth > cfg['max_depth_hpa'])
+    return depth, rlow, reject
+
+
+def _aircraft_slot_surface_pressure_hpa(aircraft_traj, oind, decoded_lo, decoded_hi, alpha, grid_interp):
+    """Background surface pressure (hPa) at slot `oind`'s aircraft points:
+    decode_state's 'surface_pressure' (Pa) linearly in time between the two
+    bracketing model states (weight `alpha` on `decoded_hi`, as the loss's
+    _interp_decoded), horizontally with the points' own weights."""
+    if 'surface_pressure' not in decoded_lo:
+        raise KeyError("observations.aircraft.below_surface needs 'surface_pressure' from the model's "
+                       "decode_state, which this backend does not provide")
+    sp_pa = decoded_lo['surface_pressure'] if alpha == 0.0 else (
+        (1.0 - alpha) * decoded_lo['surface_pressure'] + alpha * decoded_hi['surface_pressure'])
+    sp_pa = grid_interp.interp(aircraft_traj['interp_idx'][oind], aircraft_traj['interp_wts'][oind], sp_pa)
+    finite = sp_pa[torch.isfinite(sp_pa)]
+    if finite.numel() and not 3.0e4 < float(finite.median()) < 1.2e5:
+        raise ValueError(f"observations.aircraft.below_surface: background surface pressure median "
+                         f"{float(finite.median()):g} is not in Pa (expected ~1e5)")
+    return sp_pa / 100.0
+
+
+def _resolve_aircraft_below_surface(aircraft_traj, oind, sp_hpa):
+    """Apply observations.aircraft.below_surface (`aircraft_traj
+    ['below_surface']`) to slot `oind`, given the BACKGROUND surface
+    pressure at its points (`sp_hpa`, hPa): GDASApp's
+    ObsErrorFactorPressureCheck, error_<base> += inflation_per_level[base]
+    x rlow (additive, as UFO), and, with max_depth_hpa set, mask_<base> off
+    (qc_flag bit QC_BELOW_SURFACE) for points deeper than it. Also records
+    p - sp_b in meta['below_surface_hpa']. Called once per slot and window,
+    from the first background pass (compute_ps_observation_hx), so the
+    errors and rejections stay fixed through the minimization -- UFO runs
+    this filter once per outer loop."""
+    from aircraft_parquet import QC_BELOW_SURFACE
+    cfg = aircraft_traj['below_surface']
+    # float64: ln(p / sp) for p close to sp loses ~1e-5 (relative) in float32
+    pressure = aircraft_traj['pressure'][oind].to(torch.float64)
+    depth, rlow, reject = _aircraft_below_surface_depth(pressure, sp_hpa.to(torch.float64), cfg)
+    capacity = pressure.shape[-1]
+    valid = torch.arange(capacity, device=pressure.device) < aircraft_traj['n_valid'][oind]
+    rlow = torch.where(valid, rlow, torch.zeros_like(rlow))
+    reject = reject & valid
+    reject_np = reject.detach().cpu().numpy()
+    meta = aircraft_traj['meta']
+    for base in aircraft_traj['variables']:
+        c = cfg['inflation_per_level'].get(base, 0.0)
+        if c:
+            error = aircraft_traj['error_'+base]
+            error[oind] = error[oind] + (c * rlow).to(error.dtype)
+        if reject_np.any():
+            aircraft_traj['mask_'+base][oind] = aircraft_traj['mask_'+base][oind] & ~reject
+            flag = meta['qc_flag_'+base]
+            flag[oind] = flag[oind] | np.where(meta['available_'+base][oind] & reject_np,
+                                               QC_BELOW_SURFACE, 0).astype(flag.dtype)
+    meta['below_surface_hpa'][oind] = np.where(valid.detach().cpu().numpy(),
+                                               depth.detach().cpu().numpy(), np.nan).astype(np.float32)
+
+
+def _log_aircraft_below_surface(aircraft_traj, logger):
+    """One log line per variable: points below the background surface
+    (inflated) and rejected by max_depth_hpa, among the available points."""
+    from aircraft_parquet import QC_BELOW_SURFACE
+    meta = aircraft_traj['meta']
+    depth = meta['below_surface_hpa']
+    cfg = aircraft_traj['below_surface']
+    for base in aircraft_traj['variables']:
+        available = meta['available_'+base]
+        with np.errstate(invalid='ignore'):
+            below = available & (depth > 0)
+        rejected = available & ((meta['qc_flag_'+base] & QC_BELOW_SURFACE) != 0)
+        median = float(np.median(depth[below])) if below.any() else float('nan')
+        logger.info(f"aircraft {base} below_surface: {int(below.sum())} of {int(available.sum())} available "
+                    f"points below the background surface (median {median:.1f} hPa), error + "
+                    f"{cfg['inflation_per_level'].get(base, 0.0):g} per GFS level; {int(rejected.sum())} rejected "
+                    f"(> {cfg['max_depth_hpa']} hPa)")
+
+
 def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_traj, grid_interp, oind, frozen_qc=False):
     """Aircraft H(x) and QC for every configured variable at slot `oind`.
 
@@ -3014,6 +3285,14 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     background; `dt_verif // 6` for a latent analysis (valid at
     `window_start + dt_verif` -- see `compute_optimal`'s docstring).
 
+    observations.aircraft.below_surface (`aircraft_traj['below_surface']`)
+    is resolved here, once: on the first call with `step_start == 0` (the
+    background pass, compute_optimal's or save_trajectory_diagnostics's
+    fallback), each slot's background surface pressure sets that slot's
+    error inflation / rejection (`_resolve_aircraft_below_surface`) before
+    its H(x) and QC, and `aircraft_traj['below_surface_resolved']` keeps
+    later calls (the analysis) from changing them.
+
     Entirely backend-agnostic (only uses `model.advance`/`model.decode_state`).
     Does NOT re-prime FCN3's stochastic noise state before running (see
     module docstring's note on which call sites do and don't) -- this
@@ -3067,6 +3346,9 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             for name, value in fields.items():
                 aircraft_diagnostics[base].setdefault(name, []).append(value.detach().cpu().numpy())
 
+    resolve_below_surface = (aircraft_traj is not None and aircraft_traj.get('below_surface') is not None
+                             and step_start == 0 and not aircraft_traj.get('below_surface_resolved', False))
+
     f_state = model_state
     decoded_prev = model.decode_state(f_state)
     for name, value in decoded_prev.items():
@@ -3089,8 +3371,13 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             if raobs_traj is not None:
                 _record_raobs(j, decoded_j)
             if aircraft_traj is not None:
+                if resolve_below_surface:
+                    _resolve_aircraft_below_surface(aircraft_traj, j, _aircraft_slot_surface_pressure_hpa(
+                        aircraft_traj, j, decoded_prev, decoded_cur, a, grid_interp))
                 _record_aircraft(j, decoded_j)
         decoded_prev = decoded_cur
+    if resolve_below_surface:
+        aircraft_traj['below_surface_resolved'] = True
 
     model_trajectory = {name: np.stack(v, axis=0) for name, v in model_outputs.items()}
     if not diagnostics:
@@ -3225,6 +3512,75 @@ def _level_density_weights(used, lat, lon, level, n_levels, box_deg):
     w = m * area / torch.clamp(counts[box], min=1.0)
     w = w * m.sum() / torch.clamp(w.sum(), min=1e-30)
     return w.reshape(shape)
+
+
+def _density_cap_weights(used, lat, lon, level, n_levels, box_deg, cap, time_bin=None):
+    """Per-ob Jo weights min(1, cap / n) (observations.aircraft.
+    density_control), n = the number of USED obs sharing the ob's cell
+    (box_deg x box_deg lat-lon box, model level `level`, and `time_bin` when
+    given). Unlike _level_density_weights there is no area factor and no
+    rescaling: a cell of n > cap obs counts as `cap` obs in Jo, a cell of
+    n <= cap is unchanged, so the total weight drops. Unused/padding obs get
+    0. Inputs share one shape (any); no gradient flows through the weights.
+    Cells are counted with torch.unique over the used obs only, so memory
+    scales with the obs, not the grid."""
+    shape = used.shape
+    m = used.reshape(-1)
+    w = torch.zeros(m.shape, dtype=torch.float32, device=m.device)
+    if not bool(m.any()):
+        return w.reshape(shape)
+    nlat_b = int(math.ceil(180.0 / box_deg))
+    nlon_b = int(math.ceil(360.0 / box_deg))
+    lat = torch.nan_to_num(lat.reshape(-1)[m].to(torch.float64))
+    lon = torch.nan_to_num(lon.reshape(-1)[m].to(torch.float64))
+    ilat = torch.clamp(torch.floor((lat + 90.0) / box_deg), 0, nlat_b - 1).to(torch.int64)
+    ilon = torch.clamp(torch.floor(torch.remainder(lon, 360.0) / box_deg), 0, nlon_b - 1).to(torch.int64)
+    lev = torch.clamp(level.reshape(-1)[m].to(torch.int64), 0, n_levels - 1)
+    cell = (ilat * nlon_b + ilon) * n_levels + lev
+    if time_bin is not None:
+        cell = cell + time_bin.reshape(-1)[m].to(torch.int64) * (nlat_b * nlon_b * n_levels)
+    _, inverse, counts = torch.unique(cell, return_inverse=True, return_counts=True)
+    w[m] = torch.clamp(float(cap) / counts[inverse].to(torch.float32), max=1.0)
+    return w.reshape(shape)
+
+
+def _setup_aircraft_density_time_bins(cfg, dt_obs, traj, device):
+    """get_aircraft's part of observations.aircraft.density_control: checks
+    `time_hours` against dt_obs and, when it splits a slot, gives each point
+    its sub-bin of the slot (`density_time_bin`, (n_obs, capacity) int64):
+    points sit within (-dt_obs/2, dt_obs/2] h of their slot time
+    (aircraft_parquet._nearest_slot), split into dt_obs / time_hours equal
+    bins; points outside (the window edges' time tolerance) join the end
+    bins. Returns cfg (None = off)."""
+    if cfg is None:
+        return None
+    time_hours = cfg['time_hours']
+    if time_hours is None or abs(time_hours - dt_obs) < 1e-9:
+        return cfg
+    n_bins = dt_obs / time_hours
+    if time_hours > dt_obs or abs(n_bins - round(n_bins)) > 1e-6:
+        raise ValueError(f"observations.aircraft.density_control.time_hours ({time_hours:g}) must divide "
+                         f"dt_obs ({dt_obs:g} h) into a whole number of bins")
+    n_bins = int(round(n_bins))
+    dt = np.nan_to_num(np.asarray(traj['meta']['time_offset_hours'], dtype=np.float64))
+    # (-dt_obs/2, dt_obs/2] -> 0..n_bins-1 (the closed upper edge joins the last bin)
+    edge = np.ceil((dt + dt_obs / 2.0) / time_hours - 1e-9) - 1
+    traj['density_time_bin'] = torch.as_tensor(np.clip(edge, 0, n_bins - 1).astype(np.int64), device=device)
+    return cfg
+
+
+def _aircraft_density_weights(aircraft_traj, oind, base, used):
+    """observations.aircraft.density_control's Jo weights for one obs slot
+    and variable (None when it is off or excludes `base`): _density_cap_
+    weights over the slot's used points, per (box, the point's model level
+    `level_idx_<base>`, time bin)."""
+    cfg = aircraft_traj.get('density_control')
+    if cfg is None or base not in cfg['variables']:
+        return None
+    time_bin = aircraft_traj['density_time_bin'][oind] if 'density_time_bin' in aircraft_traj else None
+    return _density_cap_weights(
+        used, aircraft_traj['lat'][oind], aircraft_traj['lon'][oind], aircraft_traj['level_idx_'+base][oind],
+        int(aircraft_traj['levels_hpa'][base].numel()), cfg['box_deg'], cfg['cap'], time_bin)
 
 
 def _check_first_step_penalty_window(exp, increment_at_start, n_steps):
@@ -3457,10 +3813,19 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
         # weights per (box, nearest model level), per slot and variable
         # (see _raobs_term).
         max_w = {} if do_print and aircraft_density_box_deg > 0 else None
+        # observations.aircraft.density_control: weights min(1, cap/n) per
+        # (box, model level, slot or time bin), per variable; logged as the
+        # share of the used obs' weight kept.
+        kept_w = {} if do_print and aircraft_traj.get('density_control') is not None else None
         for base, (innovation, model_equivalent, effective_error, used) in results.items():
             innov = torch.where(used, innovation, torch.zeros_like(innovation))
             err = torch.where(used, effective_error, torch.full_like(effective_error, 1.e10))
-            if aircraft_density_box_deg > 0:
+            w_cap = _aircraft_density_weights(aircraft_traj, j, base, used)
+            if w_cap is not None:
+                Jt = Jt + (w_cap * (innov / err) ** 2).sum()
+                if kept_w is not None:
+                    kept_w[base] = round(w_cap.sum().item() / max(int(used.sum().item()), 1), 3)
+            elif aircraft_density_box_deg > 0:
                 w = _level_density_weights(
                     used, aircraft_traj['lat'][j], aircraft_traj['lon'][j], aircraft_traj['level_idx_'+base][j],
                     int(aircraft_traj['levels_hpa'][base].numel()), aircraft_density_box_deg)
@@ -3473,6 +3838,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
                 counts[base] = int(used.sum().item())
         if do_print:
             wtag = f", max ob weight {max_w}" if max_w is not None else ''
+            if kept_w is not None:
+                wtag += f", density_control weight kept {kept_w}"
             print(f"epoch {epoch}, oind {j} (t+{j * dt_obs}h): aircraft J "
                   f"{Jt.item() if torch.is_tensor(Jt) else Jt}, obs used {counts}{wtag}")
         return Jt
@@ -3753,6 +4120,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                 base: torch.as_tensor(aircraft_background_hx[base]['used'], device=device)
                 for base in aircraft_traj['variables']
             }
+        if aircraft_traj.get('below_surface') is not None:
+            _log_aircraft_below_surface(aircraft_traj, logger)
 
     jb_op = get_jb_operator(exp, model, logger) if exp.get('jb_samples') else None
     jb_weight = float(exp.get('jb_weight', 1.0))
@@ -4389,7 +4758,11 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
     (`t_bias_background`) and analysis (`t_bias_analysis`) coefficients and
     the bias-corrected O-B / O-A (`t_omb_bc`, `t_oma_bc`); `t_omb`/`t_oma`
     stay uncorrected. `<var>_error_std` includes GDASApp's error
-    inflations."""
+    inflations, with observations.aircraft.below_surface on also its
+    pressure-check inflation (`below_surface_hpa`: p - background sp). With
+    observations.aircraft.density_control on, `<var>_density_weight` is each
+    used point's Jo weight min(1, cap/n) at the background (not folded into
+    `<var>_error_std`)."""
     from aircraft_parquet import QC_FLAG_MASKS as AIRCRAFT_QC_FLAG_MASKS, QC_FLAG_MEANINGS as AIRCRAFT_QC_FLAG_MEANINGS
     meta = aircraft_traj['meta']
     n_obs, capacity = aircraft_traj['lat'].shape
@@ -4412,9 +4785,20 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
             'horizontal interpolation at the point position, value at the nearest model level (vertical_'
             'interpolation ' + str(aircraft_traj['vertical_interpolation']) + ')',
             'obs_density_box_deg': float(exp.get('aircraft_obs_density_box_deg') or 0.0),
+            'density_control': (
+                'off' if aircraft_traj.get('density_control') is None else
+                'Jo weight min(1, cap/n), n = used obs per ({box_deg:g} deg box, model level, {tb}); cap {cap:g}; '
+                'variables {variables}'.format(
+                    tb=(f"{aircraft_traj['density_control']['time_hours']:g} h bin"
+                        if aircraft_traj['density_control']['time_hours'] else 'obs slot'),
+                    **{k: v for k, v in aircraft_traj['density_control'].items() if k != 'time_hours'})),
             'quality_control_reference': (
-                'GDASApp aircraft.yaml.j2 (no ObsErrorFactorPressureCheck, no SurfaceWindScalingPressure; '
-                'PREPBUFR quality marks above observations.aircraft.quality_mark_max rejected)'),
+                'GDASApp aircraft.yaml.j2 ('
+                + ('ObsErrorFactorPressureCheck from the background surface pressure on GFS L127 levels, '
+                   'plus rejection below observations.aircraft.below_surface.max_depth_hpa; '
+                   if aircraft_traj.get('below_surface') is not None else 'no ObsErrorFactorPressureCheck, ')
+                + 'no SurfaceWindScalingPressure; PREPBUFR quality marks above '
+                'observations.aircraft.quality_mark_max rejected)'),
             'history': 'Created by long_window_4dvar.py',
         },
     )
@@ -4435,6 +4819,12 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
                                                  '4xx ascending, 5xx descending)'})
     ds['station_id'] = (dims, np.where(valid, meta['station_id'], '').astype(str))
     ds['station_id'].attrs.update({'long_name': 'aircraft identifier (aircraft_id, or station_id where empty)'})
+    if 'below_surface_hpa' in meta:
+        ds['below_surface_hpa'] = (dims, np.where(valid, meta['below_surface_hpa'], np.nan).astype(np.float32))
+        ds['below_surface_hpa'].attrs.update({
+            'long_name': 'observation pressure minus background surface pressure (> 0: below the model '
+                         'surface; sets the observations.aircraft.below_surface inflation / rejection)',
+            'units': 'hPa'})
 
     flag = {'flag_values': np.array([0, 1], dtype=np.int8), 'flag_meanings': 'not_used used'}
     for base in aircraft_traj['variables']:
@@ -4462,12 +4852,21 @@ def save_aircraft_diagnostics(exp, aircraft_traj, background, analysis, valid_ti
         ):
             ds[base+'_'+suffix] = (dims, values.astype(np.int8))
             ds[base+'_'+suffix].attrs.update({'long_name': long_name+' '+desc, **flag})
+        if aircraft_traj.get('density_control') is not None and base in aircraft_traj['density_control']['variables']:
+            used_b = torch.as_tensor(background[base]['used'].astype(bool), device=aircraft_traj['lat'].device)
+            w_b = np.stack([_aircraft_density_weights(aircraft_traj, j, base, used_b[j]).detach().cpu().numpy()
+                            for j in range(n_obs)]).astype(np.float32)
+            ds[base+'_density_weight'] = (dims, np.where(used_b.cpu().numpy(), w_b, np.nan))
+            ds[base+'_density_weight'].attrs.update({
+                'long_name': long_name+' observations.aircraft.density_control Jo weight min(1, cap/n) of the '
+                                       'obs used in the background loss (effective error: error_std / sqrt(w))'})
         if 'quality_'+base in meta:
             ds[base+'_quality_mark'] = (dims, np.where(available, meta['quality_'+base], np.nan).astype(np.float32))
             ds[base+'_quality_mark'].attrs.update({'long_name': long_name+' PREPBUFR quality mark'})
         ds[base+'_qc_flag'] = (dims, meta['qc_flag_'+base].astype(np.int16))
         ds[base+'_qc_flag'].attrs.update({
-            'long_name': long_name+' read-time quality-control bit mask',
+            'long_name': long_name+' quality-control bit mask (read time, plus the pressure match and '
+                                   'the below-surface rejection)',
             'flag_masks': AIRCRAFT_QC_FLAG_MASKS, 'flag_meanings': AIRCRAFT_QC_FLAG_MEANINGS,
         })
 

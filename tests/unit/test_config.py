@@ -559,6 +559,58 @@ def test_observations_aircraft_vertical_and_density_resolved(tmp_path):
     assert 'obs_density_box_deg' not in exp
 
 
+BELOW_SURFACE_DEFAULTS = {
+    'level_dlnp': 0.002553,
+    'inflation_per_level': {'t': 8.0, 'u': 4.0, 'v': 4.0, 'q': 8.0},
+    'max_depth_hpa': 10.0,
+}
+
+
+def test_observations_aircraft_below_surface_on_by_default(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path))
+    assert exp['aircraft_below_surface'] == BELOW_SURFACE_DEFAULTS
+
+
+@pytest.mark.parametrize('value', [None, False])
+def test_observations_aircraft_below_surface_can_be_turned_off(tmp_path, value):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, below_surface=value))
+    assert exp['aircraft_below_surface'] is None
+
+
+def test_observations_aircraft_below_surface_defaults_and_overrides(tmp_path):
+    for value in ({}, True):
+        exp, _ = utils.load_config(_aircraft_config(tmp_path, below_surface=value))
+        assert exp['aircraft_below_surface'] == BELOW_SURFACE_DEFAULTS
+    exp, _ = utils.load_config(_aircraft_config(
+        tmp_path, below_surface={'inflation_per_level': {'t': 2, 'q': None}, 'max_depth_hpa': None}))
+    below = exp['aircraft_below_surface']
+    assert below['inflation_per_level'] == {'t': 2.0, 'u': 4.0, 'v': 4.0, 'q': 0.0}
+    assert below['max_depth_hpa'] is None and below['level_dlnp'] == 0.002553
+
+
+@pytest.mark.parametrize('below_surface, match', [
+    ('on', 'must be true, false, null or a dict'),
+    ({'max_depth': 10.}, 'below_surface has unknown keys'),
+    ({'level_dlnp': 0.}, 'level_dlnp must be positive'),
+    ({'inflation_per_level': {'w': 1.}}, 'inflation_per_level keys'),
+    ({'inflation_per_level': {'t': -1.}}, r"inflation_per_level\['t'\] must be >= 0"),
+    ({'inflation_per_level': [8.]}, 'inflation_per_level must be a'),
+    ({'max_depth_hpa': -1.}, 'max_depth_hpa must be >= 0'),
+])
+def test_observations_aircraft_below_surface_invalid(tmp_path, below_surface, match):
+    with pytest.raises(ValueError, match=match):
+        utils.load_config(_aircraft_config(tmp_path, below_surface=below_surface))
+
+
+def test_observations_aircraft_below_surface_needs_surface_pressure():
+    # set explicitly on a backend without surface pressure: an error ...
+    with pytest.raises(ValueError, match="does not provide"):
+        utils._resolve_aircraft_below_surface_config({}, 'graphcast')
+    # ... while the default is simply off there
+    assert utils._resolve_aircraft_below_surface_config(True, 'graphcast', explicit=False) is None
+    assert utils._resolve_aircraft_below_surface_config(True, 'aifs', explicit=False) == BELOW_SURFACE_DEFAULTS
+
+
 def test_observations_raobs_obs_density_box_deg(tmp_path):
     raobs = {'enabled': True}
     exp, _ = utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))
@@ -599,3 +651,46 @@ def test_aifs_ic_reader_prefers_the_models_own_reader():
 
     assert utils._aifs_ic_reader(WithReader()) is WithReader.ic_reader
     assert utils._aifs_ic_reader(WithModule()).__name__ == 'json'
+
+
+DENSITY_CONTROL_DEFAULTS = {'box_deg': 1.0, 'cap': 2.0, 'variables': ['t', 'u', 'v', 'q'], 'time_hours': None}
+
+
+def test_observations_aircraft_density_control_off_by_default(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path))
+    assert exp['aircraft_density_control'] is None
+    for value in (None, False):
+        exp, _ = utils.load_config(_aircraft_config(tmp_path, density_control=value))
+        assert exp['aircraft_density_control'] is None
+
+
+def test_observations_aircraft_density_control_defaults_and_overrides(tmp_path):
+    for value in (True, {}):
+        exp, _ = utils.load_config(_aircraft_config(tmp_path, density_control=value))
+        assert exp['aircraft_density_control'] == DENSITY_CONTROL_DEFAULTS
+    exp, _ = utils.load_config(_aircraft_config(
+        tmp_path, density_control={'box_deg': 2, 'cap': 1, 'variables': ['u', 'v'], 'time_hours': 1}))
+    assert exp['aircraft_density_control'] == {'box_deg': 2.0, 'cap': 1.0, 'variables': ['u', 'v'],
+                                               'time_hours': 1.0}
+
+
+@pytest.mark.parametrize('density_control, match', [
+    ('on', 'must be true, false, null or a dict'),
+    ({'box': 1.}, 'density_control has unknown keys'),
+    ({'box_deg': 0.}, r'box_deg must be in \(0, 180\]'),
+    ({'box_deg': 200.}, r'box_deg must be in \(0, 180\]'),
+    ({'cap': 0}, 'cap must be positive'),
+    ({'cap': True}, 'cap must be positive'),
+    ({'variables': []}, 'variables must be a non-empty list'),
+    ({'variables': ['w']}, 'variables must be a non-empty list'),
+    ({'variables': ['t', 't']}, 'variables must be a non-empty list'),
+    ({'time_hours': -1.}, 'time_hours must be positive'),
+])
+def test_observations_aircraft_density_control_invalid(tmp_path, density_control, match):
+    with pytest.raises(ValueError, match=match):
+        utils.load_config(_aircraft_config(tmp_path, density_control=density_control))
+
+
+def test_observations_aircraft_density_control_excludes_obs_density_box_deg(tmp_path):
+    with pytest.raises(ValueError, match='set only one'):
+        utils.load_config(_aircraft_config(tmp_path, density_control={}, obs_density_box_deg=5.))

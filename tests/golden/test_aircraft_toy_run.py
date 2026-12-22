@@ -147,3 +147,51 @@ def test_aircraft_bias_correction_solver_run(monkeypatch, float64_default):
     np.testing.assert_allclose(traj2['bias_t']['window']['beta_prior'], beta)
     w2 = traj2['bias_t']['window']
     np.testing.assert_allclose(w2['prior_variance'][w2['tails'].index('A'), 0], 1.1 * av[0] + 1e-6)
+
+
+def test_aircraft_density_control_solver_run(monkeypatch, float64_default):
+    """observations.aircraft.density_control on the toy problem: the first
+    epoch's aircraft Jo (at the background) is the uncapped one with each
+    used ob weighted min(1, cap/n) -- never larger, smaller where cells are
+    crowded -- and the diagnostics carry the weights."""
+    monkeypatch.setattr(toy_golden.utils, 'save_xr_trajectory', lambda *a, **k: None)
+    log = logging.getLogger('test')
+    per_slot = {}
+    for capped in (False, True):
+        p = toy_golden.Problem(**toy_golden.BASE, aircraft=True, aircraft_bg_check=4.0,
+                               install_aircraft_bg_used=False)
+        exp = copy.deepcopy(p.exp)
+        exp['max_epoch'] = 6
+        exp['date'] = '2015-01-01T00'
+        exp['aircraft_frozen_qc'] = True   # the same used obs in both runs
+        traj = p.aircraft_traj
+        # one 180-degree box: every used ob of a level and slot shares a cell
+        traj['density_control'] = ({'box_deg': 180.0, 'cap': 1.0, 'variables': ['t', 'q'], 'time_hours': None}
+                                   if capped else None)
+        with tempfile.TemporaryDirectory() as tmp:
+            exp['path_output'] = tmp + '/'
+            analysis, _ = toy_golden.utils.compute_optimal(
+                exp, p.model, p.state, p.verif_ic, p.psobs_traj, p.grid_interp, log, None, traj)
+            stem = tmp + '/' + exp['date'] + '_%s_' + exp['window_name'] + 'h_' + str(exp['max_epoch']) + 'it'
+            with open(stem % 'loss_latent' + '.json') as f:
+                per_slot[capped] = np.array(json.load(f)[0]['all_loss_aircraft'])
+            if not capped:
+                continue
+            toy_golden.utils.save_trajectory_diagnostics(
+                exp, p.model, p.state, analysis, p.verif_ic, p.psobs_traj, 'all', p.grid_interp, log, None, traj)
+            files = [f for f in os.listdir(tmp) if '_aircraft_diagnostics_' in f]
+            with xr.open_dataset(os.path.join(tmp, files[0])) as ds:
+                assert 'density_control' in ds.attrs and 'cap 1' in ds.attrs['density_control']
+                for base in ('t', 'q'):
+                    used = ds[base + '_used'].values.astype(bool)
+                    w = ds[base + '_density_weight'].values
+                    assert np.isnan(w[~used]).all()
+                    assert ((w[used] > 0) & (w[used] <= 1)).all()
+                    # cap 1: each cell (level, and 180-degree longitude half) sums to 1
+                    cell = (traj['level_idx_' + base].cpu().numpy() * 2
+                            + (np.mod(traj['lon'].cpu().numpy(), 360.0) >= 180.0))
+                    for j in range(used.shape[0]):
+                        for c in np.unique(cell[j][used[j]]):
+                            np.testing.assert_allclose(w[j][used[j] & (cell[j] == c)].sum(), 1.0, rtol=1e-6)
+    assert np.all(per_slot[True] <= per_slot[False] * (1 + 1e-9))
+    assert per_slot[True].sum() < per_slot[False].sum()

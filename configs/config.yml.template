@@ -413,11 +413,48 @@ exp:
       # read only by 'exact'.
       #vertical_interpolation: log-linear
       #pressure_match_tolerance_hpa: 0.05
+      # below_surface (ON by default; false or null = off): GDASApp's
+      # ObsErrorFactorPressureCheck for points below the BACKGROUND surface
+      # pressure sp_b, resolved once per window from the background (fixed
+      # through the minimization, like UFO's once-per-outer-loop filters).
+      # Error + inflation_per_level[var] x rlow, rlow = max(ln(p/sp_b), 0) /
+      # level_dlnp = the number of GFS L127 levels the point lies below the
+      # surface (UFO counts them on the model's own levels; a pressure-level
+      # model has none near the ground, so GFS's lowest, pure-sigma levels,
+      # 0.002553 apart in ln p, stand in). GDASApp's values: t 8 K, u/v 4 m/s,
+      # q 8 kg/kg per level (added to an absolute error, so q below the
+      # surface is effectively dropped). max_depth_hpa (NOT in GDASApp; null
+      # = inflation only) also rejects points more than that below sp_b
+      # (diagnostics qc_flag bit below_model_surface, 64). The diagnostics'
+      # below_surface_hpa is p - sp_b. Needs the model's surface pressure
+      # (default off for graphcast, an error if set there). true or {} =
+      # every default; set keys replace the default's (inflation_per_level
+      # per variable).
+      #below_surface:
+      #  level_dlnp: 0.002553
+      #  inflation_per_level: {t: 8.0, u: 4.0, v: 4.0, q: 8.0}
+      #  max_depth_hpa: 10.
       # obs_density_box_deg (degrees, default null/0 = off): as
       # observations.raobs.obs_density_box_deg -- counted per (box, the
       # point's nearest model level) in each obs slot and variable, rescaled
       # so the weights sum to the number of used aircraft obs.
       #obs_density_box_deg: 5.
+      # density_control (default null/false = off; not with
+      # obs_density_box_deg): GSI-style density down-weighting (operational
+      # GSI global does it for aircraft winds only, via a Hilbert-curve
+      # density; not in GDASApp/RDASApp). Used obs of each variable are
+      # counted per (box_deg lat-lon box, the model level each is compared
+      # at, obs slot -- or time_hours bin of it), and an ob in a cell of n
+      # gets Jo weight min(1, cap / n): a crowded cell counts as at most
+      # `cap` obs, sparse ones are untouched, total aircraft weight drops.
+      # Every ob keeps its own error, QC and VarBC. time_hours (null = one
+      # bin per obs slot) must divide dt_obs. true or {} = these defaults.
+      # Diagnostics: <var>_density_weight.
+      #density_control:
+      #  box_deg: 1.0
+      #  cap: 2.0
+      #  variables: [t, u, v, q]
+      #  time_hours: null
       # bias_correction: per-tail VarBC of aircraft TEMPERATURE as JEDI UFO /
       # GDASApp (aircraft.yaml.j2; src/aircraft_bias.py and docs/
       # integrate_multiple_parquetobs.md). Off unless enabled: True. Bias =

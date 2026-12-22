@@ -67,11 +67,15 @@ QC_NO_ERROR = 16
 # vertical_interpolation 'exact', the point is farther than
 # pressure_match_tolerance_hpa from every model level.
 QC_PRESSURE_MATCH = 32
+# Set from the background, once per window (long_window_4dvar_utils.
+# _resolve_aircraft_below_surface): the point is more than observations.
+# aircraft.below_surface.max_depth_hpa below the background surface pressure.
+QC_BELOW_SURFACE = 64
 QC_FLAG_MASKS = np.array(
-    [QC_QUALITY_MARK, QC_NO_ERROR, QC_PRESSURE_MATCH],
+    [QC_QUALITY_MARK, QC_NO_ERROR, QC_PRESSURE_MATCH, QC_BELOW_SURFACE],
     dtype=np.int16,
 )
-QC_FLAG_MEANINGS = 'quality_mark no_observation_error pressure_match'
+QC_FLAG_MEANINGS = 'quality_mark no_observation_error pressure_match below_model_surface'
 
 # Observation errors (observations.aircraft.error_std; defaults: GDASApp
 # aircraft.yaml.j2's Perform Action / assign error filters). Per variable,
@@ -260,7 +264,9 @@ def error_inflation_factor(base, obs_type, pressure_hpa, quality, altitude_rate,
     """The product of the `error_inflation` entries (resolve_error_inflation
     layout; default AIRCRAFT_ERROR_INFLATION, GDASApp's) that apply to
     `base`, one factor per point. (GDASApp's background-dependent
-    ObsErrorFactorPressureCheck is not included.)"""
+    ObsErrorFactorPressureCheck is not included here: it needs the
+    background surface pressure, see observations.aircraft.below_surface
+    and long_window_4dvar_utils._resolve_aircraft_below_surface.)"""
     cfg = AIRCRAFT_ERROR_INFLATION if error_inflation is None else error_inflation
     factor = np.ones(np.shape(obs_type))
     entry = cfg.get('quality_mark')
