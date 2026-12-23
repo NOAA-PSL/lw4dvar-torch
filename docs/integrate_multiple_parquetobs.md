@@ -1299,30 +1299,57 @@ The background H(x) is the one computed in `compute_optimal`, cached in
   σ is the NBAM error before inflation. The analysis fits better in every
   band.
 
+**Smoke test 2 (2026-12-23, job 29852362, MI300X), after the duct fix.**
+- **Setup.** Same as the first, with its own exp_name:
+  `configs/config_smoke2_gpsro_t1tend2z_ps_gpsro.yml`, output in
+  `output/gpsro_smoke2_aifs_t1tend2z_ps_gpsro_2cyc/`. It ran without errors
+  in 18:36.
+- **Cycle 1 background QC.**
+  - No columns are invalid (903,597 obs before), and no obs are flagged
+    `below_duct`.
+  - 14.32 M obs pass (13.49 M before) and 12.60 M are assimilated (11.85 M
+    before).
+  - RONBAM rejects 1.50 M (1.42 M before), since more profiles reach that
+    check.
+- **Cycle 2.** 14.61 M pass and 12.86 M are assimilated.
+- **Cost.** Cycle 1 fell from 6.01 M to 4.70 M; cycle 2 from 4.74 M to 4.49 M.
+- **Fit, cycle 1.** 11.90 M obs are used at both background and analysis,
+  against 11.02 M before. In the tropics this is 6.31 M against 5.55 M.
+
+  | Impact height | Relative std, O−B → O−A | rms(O−B/σ) → rms(O−A/σ) |
+  |---|---|---|
+  | 8-40 km | 1.82% → 1.66% | 1.77 → 1.56 |
+  | 40-48 km | 3.58% → 3.48% | 2.00 → 1.91 |
+  | 48-55 km | 6.61% → 6.56% | 2.11 → 2.09 |
+
+  The mean is unchanged (−0.1% to −1.0%). The fit statistics match the
+  first run, so the recovered tropical profiles fit like the rest.
+
 **Open issues.**
-1. **Column validity rejects whole profiles at a boundary-layer duct
-   (bug).**
-   - What happens: `column_validity` requires the refractional radius
+1. **Fixed (`97e4a7f`): column validity rejected whole profiles at a
+   boundary-layer duct.**
+   - What happened: `column_validity` required the refractional radius
      x = n·r to grow across every layer above the surface. A tropical
-     boundary-layer duct (dN/dz below −157 N/km, which makes x decrease)
-     therefore rejects the whole column, including obs at 50 km whose
-     integral never reaches that layer.
-   - How often: on the cycle 1 analysis this is 6.7% of columns, 10.9% in
-     the tropics and none poleward of 60°. Every case is monotonicity in a
-     layer between 1000 and 825 hPa; q and the top layer never fail.
-   - NBAM instead rejects only obs near the duct, through its
-     super-refraction checks.
-   - Fix: require monotonic x only above the highest failing layer, and
-     reject only the obs whose impact parameter is below its top. The level
-     search must then use the part of the column above the duct.
+     boundary-layer duct (dN/dz below −157 N/km) therefore rejected every obs
+     in the profile, up to 55 km.
+   - How often: 6.7% of the first run's analysis columns, 10.9% in the
+     tropics, always in a layer between 1000 and 825 hPa.
+   - The fix: `gpsro_operator.duct_floor_m` gives the lowest impact height a
+     column can simulate, which is the running maximum of x up to the duct's
+     upper level. Only rays below it are rejected (QC bit `below_duct`).
+     Every layer below lies wholly under such a ray, so the Abel integral
+     above the floor is unchanged. The level search uses the running
+     maximum of x.
+   - On that analysis the floors are at most 3.6 km impact height, so with
+     the 8 km lower limit no obs are lost.
 2. **Diagnostics size.** About 2.45 GB per cycle (21 slots × 0.83 M obs).
    Options: used obs only, float16, or a switch to skip the file.
-3. **Jo balance.** GPSRO dominates the cost; see "Cost" above.
-4. **Next runs.**
-   - Rerun the smoke test after fixing issue 1.
-   - Then a baseline vs +GPSRO cycling comparison on MI300X. Results on
-     MI300X differ slightly from H100 (`docs/golden_t1tend2z.md`), so the
-     baseline must also run on MI300X.
+3. **Jo balance.** GPSRO is about 90% of the total cost (roughly 270k per slot
+   vs about 25k for ps, after the 3.06× mean inflation). Its weight relative
+   to ps is to be decided before the baseline comparison.
+4. **Next run.** A baseline vs +GPSRO cycling comparison on MI300X. Results
+   on MI300X differ slightly from H100 (`docs/golden_t1tend2z.md`), so the
+   baseline must also run on MI300X.
 
 ## Testing
 
