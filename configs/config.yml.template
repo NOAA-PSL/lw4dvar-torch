@@ -318,6 +318,10 @@ exp:
       # then sigma_o_scale multiplies all of them
       # sigma_o: {18: 0.86}
       # sigma_o_scale: 1.0
+      # sigma_inflation: {channel: factor >= 1} -- a larger sigma in the cost
+      # only, for errors that nearby obs share (a regional bias); the
+      # background check keeps its limit in K
+      # sigma_inflation: {10: 4.0, 11: 4.0}
       # oberr_model: 'none' (sigma_o) or 'scene_cloud' (per-ob ratio from
       # oberr_table: Geer & Bauer cloud ramp over ocean, a ratio per scene
       # over land / snow / sea ice; set from the background); cloud_max

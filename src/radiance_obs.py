@@ -58,6 +58,7 @@ DEFAULT_CHANNELS = {
 # `observations.<sensor>` keys (besides `enabled`), flattened to `<sensor>_<key>`
 CONFIG_KEYS = (
     'path', 'bundle', 'assimilate_channels', 'monitor_channels', 'monitor_only', 'sigma_o_scale', 'sigma_o',
+    'sigma_inflation',
     'bg_check', 'sat_alias', 'huber_c', 'water_frac_min', 'clw_max', 'lsm_max', 'detach_q_above_hpa',
     'time_tolerance_hours', 'capacity', 'scenes', 'emis_control', 'emis_channels', 'z_learn_rate',
     'oberr_model', 'oberr_table', 'cloud_max', 'window_state_scenes', 'corr_r', 'corr_cond_max',
@@ -65,6 +66,7 @@ CONFIG_KEYS = (
 )
 
 _DATE_FMT = '%Y-%m-%dT%H'
+EXTRA_BC_MAX_DAYS = 7   # an extra_bc table is not used further than this from its days
 
 
 def _add_hours(date_str, hours):
@@ -306,7 +308,8 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
 def _apply_extra_bc(traj, path, slot_days, counts, logger):
     """Decoder-bias table (radianced scripts/lw4dvar_tables/make_extra_bc.py):
     y -= b(channel, latitude band, day), the day nearest each slot's; only
-    the table's channels change."""
+    the table's channels change. A slot more than EXTRA_BC_MAX_DAYS from the
+    table's nearest day is an error."""
     with open(path) as fh:
         xb = json.load(fh)
     days = [datetime.strptime(d, '%Y%m%d') for d in xb['days']]
@@ -317,6 +320,9 @@ def _apply_extra_bc(traj, path, slot_days, counts, logger):
             continue
         day = datetime.strptime(day, '%Y%m%d')
         k = min(range(len(days)), key=lambda i: abs((days[i] - day).days))
+        if abs((days[k] - day).days) > EXTRA_BC_MAX_DAYS:
+            raise ValueError(f"{traj['sensor']} extra_bc {path} covers {xb['days'][0]} to {xb['days'][-1]}: "
+                             f"no day within {EXTRA_BC_MAX_DAYS} days of {day:%Y%m%d}")
         lat = traj['lat'][j, :n]
         for ib, (lo, hi) in enumerate(xb['bands']):
             m = (lat >= lo) & ((lat < hi) | (hi >= 90))
@@ -440,7 +446,20 @@ def _setup_channels(traj, cfg, op, logger, device):
     sigma_o = op.sigma_o.clone()
     for c, v in (cfg('sigma_o') or {}).items():
         sigma_o[int(c) - 1] = float(v)
-    traj['sigma_o'] = sigma_o * float(cfg('sigma_o_scale', 1.0))
+    # sigma_inflation {channel: factor}: a larger sigma in the cost only, for
+    # an error that nearby obs share (R has no correlation between obs); the
+    # background check keeps the limit of the sigma before inflation
+    inflation = torch.ones_like(sigma_o)
+    for c, v in (cfg('sigma_inflation') or {}).items():
+        if int(c) not in assimilate:
+            raise ValueError(f"observations.{sensor}.sigma_inflation: channel {c} is not in assimilate_channels")
+        if not float(v) >= 1.0:
+            raise ValueError(f"observations.{sensor}.sigma_inflation[{c}] must be >= 1, got {v}")
+        inflation[int(c) - 1] = float(v)
+    traj['sigma_inflation'] = inflation
+    traj['sigma_o'] = sigma_o * float(cfg('sigma_o_scale', 1.0)) * inflation
+    if cfg('sigma_inflation'):
+        logger.info(f"{sensor} sigma_inflation: " + str({int(c): float(v) for c, v in cfg('sigma_inflation').items()}))
     traj['bg_check'] = float(cfg('bg_check', 4.0))
     huber_c = cfg('huber_c')
     traj['huber_c'] = float(huber_c) if huber_c else None
@@ -624,7 +643,7 @@ def hx_at_time(model, decoded, traj, grid_interp, oind, z=None, return_inputs=Fa
     channels; ocean obs also need all 4 interpolation neighbours ocean
     (lsm <= `lsm_max`) and, with 'scene_cloud', cloud amount <= cloud_max.
     `used` `(capacity, nch)`: screened, passing the background check
-    |innovation| <= bg_check * sigma for that channel (re-evaluated at
+    |innovation| <= bg_check * sigma (before `sigma_inflation`) for that channel (re-evaluated at
     every call), not withheld, and allowed in the ob's scene
     (`channel_scenes`).
 
@@ -660,7 +679,7 @@ def hx_at_time(model, decoded, traj, grid_interp, oind, z=None, return_inputs=Fa
     sigma = sigma_at(traj, oind, model_equivalent)
     if traj['oberr_model'] != 'none':
         screened = screened & traj['cloud_ok'][oind]
-    passed = (innovation.abs() <= traj['bg_check'] * sigma).detach()
+    passed = (innovation.abs() <= traj['bg_check'] * sigma / traj['sigma_inflation']).detach()
     used = screened[:, None] & passed & ~traj['withheld'][oind][:, None]
     used = used & traj['chan_scene_ok'][scene.long().clamp(min=0)]
     if return_inputs:

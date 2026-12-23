@@ -160,6 +160,14 @@ def test_extra_bc_subtracts_the_band_bias(tmp_path):
     assert torch.allclose(d[8][v[8]][:, [2, 4]], torch.tensor(9.0))
 
 
+def test_extra_bc_rejects_a_date_its_table_does_not_cover(tmp_path):
+    table = {'channels': [3], 'bands': [[-90, 90]], 'days': ['20141201', '20141220'], 'bc': [[[1.0]], [[1.0]]]}
+    path = tmp_path / 'xbc.json'
+    path.write_text(json.dumps(table))
+    with pytest.raises(ValueError, match='covers 20141201 to 20141220: no day within 7 days'):
+        _read(tmp_path / 'a', extra_bc=str(path))
+
+
 def test_scene_bc_subtracts_the_fitted_bias(tmp_path):
     import scene_bc as sbc
     base, _, _ = _read(tmp_path / 'a', sensor='amsua')
@@ -216,6 +224,27 @@ def test_background_check_withheld_and_channel_scenes(tmp_path):
     expect = screened[:, None] & (innov.abs() <= 4.0 * p.traj['sigma_o']) & ~p.traj['withheld'][j][:, None]
     expect[:, 3] &= p.traj['scene'][j] == 0
     assert torch.equal(used, expect)
+
+
+def test_sigma_inflation_leaves_the_background_check_alone(tmp_path):
+    plain, infl = (RadProblem(tmp_path / k, bg_check=1.0, **cfg)
+                   for k, cfg in (('a', {}), ('b', {'sigma_inflation': {3: 4.0}})))
+    factor = torch.tensor([1.0, 1.0, 4.0, 1.0, 1.0])
+    assert torch.allclose(infl.traj['sigma_o'], plain.traj['sigma_o'] * factor)
+    infl.traj['y'] = plain.traj['y'].clone()   # the toy obs noise scales with sigma_o: use the same obs
+    for p in (plain, infl):
+        # one ob between the plain limit (1 sigma) and the inflated one (4 sigma)
+        innov, _, screened, _ = _hx(p)
+        i = int(torch.nonzero(screened & ~p.traj['withheld'][0])[0])
+        p.traj['y'][0, i, 2] += 2 * float(plain.traj['sigma_o'][2]) - innov[i, 2]
+    used = [_hx(p)[3] for p in (plain, infl)]
+    assert torch.equal(*used) and not used[1][i, 2] and used[1].any()
+
+
+@pytest.mark.parametrize('value, match', [({3: 0.5}, 'must be >= 1'), ({1: 2.0}, 'not in assimilate_channels')])
+def test_sigma_inflation_rejects(tmp_path, value, match):
+    with pytest.raises(ValueError, match=match):
+        RadProblem(tmp_path, sigma_inflation=value)
 
 
 def test_scene_cloud_errors(tmp_path):

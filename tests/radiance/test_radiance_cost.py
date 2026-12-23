@@ -33,6 +33,7 @@ VARIANTS = {
     'scene_cloud': {'oberr_model': 'scene_cloud', 'oberr_table': 'OBERR', 'cloud_max': 3.0},
     'channel_scenes': {'channel_scenes': {4: ['ocean_clear', 'land']}},
     'sigma_o': {'sigma_o': {3: 0.7}, 'sigma_o_scale': 1.3},
+    'sigma_inflation': {'sigma_inflation': {3: 4.0}, 'huber_c': 0.5},
     # emissivity control at zeta = 0 with every z-active ob also acting on the
     # state: the window channels then see x and z both attached, z = 0
     # whatever sigma_k is, so the cost is a plain function of the increment

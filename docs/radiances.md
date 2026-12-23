@@ -133,6 +133,7 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | --- | --- | --- |
 | `sigma_o` | bundle's | `{channel: K}` per-channel overrides. |
 | `sigma_o_scale` | 1.0 | Multiplies all σ\_o. |
+| `sigma_inflation` | — | `{channel: factor}`, factor ≥ 1: a larger σ in the cost only, for an error that nearby obs share, such as a regional bias (R has no correlation between obs). The background check keeps the limit of the σ before inflation. |
 | `oberr_model` | `none` | `scene_cloud`: per-ob σ inflated by cloud (ocean) or scene (land, snow, ice). |
 | `oberr_table` | — | The inflation table for `scene_cloud`. |
 | `cloud_max` | 0.5 kg/m² | Ocean obs with symmetric cloud above this are not used. |
@@ -140,7 +141,7 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | `corr_r_masked` | False | Correlated R restricted to each ob's own channels (IASI). |
 | `corr_cond_max` | 50 | Recondition each correlation matrix to this condition number. |
 | `corr_r_window` | False | A separate correlated-R block for the window channels. |
-| `extra_bc` | — | Decoder-bias table b(channel, latitude band, day), subtracted from y\_o − BC. |
+| `extra_bc` | — | Decoder-bias table b(channel, latitude band, day), subtracted from y\_o − BC. An error more than 7 days from the table's days. |
 | `scene_bc` | — | Per-scene bias correction table. |
 
 Two options of the research branch are not here: the scattering screen (`si_screen`, neutral in the H2 ladder below) and decoders on model layers (rejected at read time).
