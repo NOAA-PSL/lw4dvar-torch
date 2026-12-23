@@ -264,3 +264,21 @@ def test_config_defaults_and_errors(tmp_path):
     utils._validate_gpsro_config(exp, 'aifs')
     assert exp['gpsro_impact_height_range_km'] == (8., 55.) and exp['gpsro_monitor_satellites'] == ()
     assert op.DEFAULT_REFRACTIVITY_CONSTANTS == exp['gpsro_refractivity_constants'] == 'rueger2002'
+
+
+def test_a_duct_flags_only_the_rays_below_it(tmp_path):
+    traj = _traj(tmp_path)
+    atmosphere = _atmosphere()
+    # a strong moisture step between 925 and 850 hPa in column 0 (profile A): x decreases across it
+    q = atmosphere['q'].clone()   # surface-first in _FakeModel
+    q[0, 0] = 0.03                # 1000 hPa
+    q[1, 0] = 0.03                # 925 hPa
+    q[2, 0] = 0.0                 # 850 hPa
+    atmosphere['q'] = q
+    out = utils._compute_gpsro_observation_diagnostics_at_time(None, atmosphere, traj, 0)
+    valid, on_a = traj['valid'][0], traj['record'][0] == 0
+    flagged = (out['qc_flag'] & gpsro_parquet.QC_BELOW_DUCT) != 0
+    assert flagged[valid & on_a].any() and not flagged[valid & ~on_a].any()
+    assert not ((out['qc_flag'] & gpsro_parquet.QC_COLUMN_INVALID) != 0).any()
+    high = valid & on_a & (traj['impact_height'][0] > 8000.)
+    assert torch.isfinite(out['model_equivalent'][high]).all()

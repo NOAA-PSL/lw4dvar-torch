@@ -72,10 +72,11 @@ QC_ABOVE_MODEL_TOP = 512
 QC_SUPER_REFRACTION = 1024
 QC_SUPER_REFRACTION_STEP2 = 2048
 QC_BACKGROUND_CHECK = 4096
+QC_BELOW_DUCT = 8192   # impact parameter below the top of a ducting layer (gpsro_operator.duct_floor_m)
 QC_FLAG_MASKS = np.array([QC_COLUMN_INVALID, QC_BELOW_MODEL_LEVELS, QC_ABOVE_MODEL_TOP, QC_SUPER_REFRACTION,
-                          QC_SUPER_REFRACTION_STEP2, QC_BACKGROUND_CHECK], dtype=np.int16)
+                          QC_SUPER_REFRACTION_STEP2, QC_BACKGROUND_CHECK, QC_BELOW_DUCT], dtype=np.int16)
 QC_FLAG_MEANINGS = ('column_invalid below_model_levels above_model_top super_refraction '
-                    'super_refraction_step2 background_check_ronbam')
+                    'super_refraction_step2 background_check_ronbam below_duct')
 
 # GDASApp gnssro*.yaml.j2 defaults. Satellites with a GDASApp gnssro file:
 # MetOp-A/B/C 4/3/5, TerraSAR-X 42, TanDEM-X 43, PAZ 44, Sentinel-6 66,

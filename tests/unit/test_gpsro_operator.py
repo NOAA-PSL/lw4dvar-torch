@@ -166,3 +166,32 @@ def test_masked_garbage_columns_give_zero_and_finite_gradients():
     alpha.sum().backward()
     assert torch.isfinite(t.grad).all() and torch.isfinite(z.grad).all()
     assert (t.grad[1] == 0).all()
+
+
+def test_a_duct_rejects_only_the_rays_below_it():
+    # a boundary-layer duct (x decreasing across layer 1-2, as found in ~11% of tropical T1 columns): the
+    # column stays valid, rays at or above the running maximum of x up to the duct top are simulated exactly
+    # as on the column cut at the duct's upper level, and the level search counts from the real bottom
+    n, h, x = _screen_columns(1, n_levels=12, duct_layer=1)   # N stays positive to the top
+    assert x[0, 2] < x[0, 1]                          # the duct
+    t = torch.full_like(n, 250.)
+    ok = op.column_validity(t, torch.zeros_like(n), h * op.STANDARD_GRAVITY_M_S2, n, x,
+                            torch.full((1,), 6.371e6, dtype=torch.float64), torch.zeros(1, dtype=torch.int64))
+    assert ok.all()
+    floor = op.duct_floor_m(x, torch.zeros(1, dtype=torch.int64))
+    assert float(floor) == float(x[0, 1])             # max of x[0..2]
+    clean_n, clean_h, clean_x = _screen_columns(1, n_levels=12)
+    assert float(op.duct_floor_m(clean_x, torch.zeros(1, dtype=torch.int64))) == -float('inf')
+    # a duct below the model surface is not checked
+    assert float(op.duct_floor_m(x, torch.tensor([3]))) == -float('inf')
+
+    radius = torch.full((3,), 6.371e6, dtype=torch.float64)
+    impact = torch.stack([floor[0] + 1., x[0, 5] + 7., x[0, 10]])
+    full = op.abel_bending_angle(impact, radius, x.expand(3, -1), n.expand(3, -1))
+    first = 2   # the duct's upper level: rays above the floor meet only the column from here up
+    cut = op.abel_bending_angle(impact, radius, x[:, first:].expand(3, -1), n[:, first:].expand(3, -1))
+    np.testing.assert_allclose(full.numpy(), cut.numpy(), rtol=1e-12)
+    out = _screen(n.expand(3, -1), h.expand(3, -1), x.expand(3, -1), impact,
+                  torch.full((3,), 0.001, dtype=torch.float64))
+    expected = op.fractional_level_index(impact, x[:, first:].expand(3, -1)) + first
+    np.testing.assert_allclose(out['layer'].numpy(), torch.floor(expected).numpy())

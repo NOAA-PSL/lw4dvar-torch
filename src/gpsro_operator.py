@@ -293,24 +293,41 @@ def fractional_level_index(values, coordinate):
 def column_validity(temperature_k, specific_humidity, geopotential_m2_s2, refractivity, refractional_height_m,
                     radius_base_m, n_below_surface):
     """Columns the operator can integrate: finite, physical t/q/z, positive
-    refractivity, refractional height increasing by >= 10 m across every
-    layer whose upper level is above the model surface, and refractivity
-    decreasing across the top layer (the exponential extrapolation's scale
-    height). Returns (n,) bool."""
-    n_levels = temperature_k.shape[-1]
+    refractivity, finite refractional height, and refractivity decreasing
+    across the top layer (the exponential extrapolation's scale height).
+    Refractional height need not increase everywhere: a ducting layer
+    (dN/dz < -157 N/km, x decreasing) rejects only the observations below
+    it (`duct_floor_m`), not the column. Returns (n,) bool."""
     thermodynamic = (torch.isfinite(temperature_k).all(-1) & ((temperature_k > 100.) & (temperature_k < 400.)).all(-1)
                      & torch.isfinite(specific_humidity).all(-1)
                      & ((specific_humidity >= 0.) & (specific_humidity < 1.)).all(-1)
                      & torch.isfinite(geopotential_m2_s2).all(-1)
                      & torch.isfinite(radius_base_m) & (radius_base_m > 5.e6) & (radius_base_m < 8.e6))
     positive = torch.isfinite(refractivity).all(-1) & (refractivity > 0.).all(-1)
-    thickness = refractional_height_m[..., 1:] - refractional_height_m[..., :-1]
-    upper_level = torch.arange(1, n_levels, device=temperature_k.device)[None, :]
-    checked = upper_level >= n_below_surface[:, None]
-    monotonic = (torch.isfinite(refractional_height_m).all(-1)
-                 & ((thickness >= MINIMUM_LAYER_THICKNESS_M) | ~checked).all(-1))
     top = refractivity[..., -1] < refractivity[..., -2]
-    return thermodynamic & positive & monotonic & top
+    return thermodynamic & positive & torch.isfinite(refractional_height_m).all(-1) & top
+
+
+def duct_floor_m(refractional_height_m, n_below_surface):
+    """Lowest impact height (m) the column can simulate, per column (n,):
+    -inf when refractional height x increases by >= 10 m across every layer
+    whose upper level is above the model surface; otherwise the largest x
+    at or below the upper level of the highest layer that does not (a duct
+    or a near-duct). A ray whose impact parameter is at or above it only
+    meets the part of the column above that layer, where x increases, and
+    every layer below lies wholly below the ray and contributes nothing to
+    the Abel integral. NBAM keeps the column and flags only the
+    observations near the duct (its super-refraction checks); this is the
+    same idea, made exact for the operator."""
+    n_levels = refractional_height_m.shape[-1]
+    thickness = refractional_height_m[..., 1:] - refractional_height_m[..., :-1]
+    upper_level = torch.arange(1, n_levels, device=refractional_height_m.device)[None, :]
+    failing = (thickness < MINIMUM_LAYER_THICKNESS_M) & (upper_level >= n_below_surface[:, None])
+    top_upper = torch.where(failing, upper_level.expand_as(failing), torch.zeros_like(failing, dtype=torch.int64)
+                            ).amax(-1)
+    running_max = torch.cummax(refractional_height_m, dim=-1).values
+    floor = torch.gather(running_max, -1, top_upper[:, None]).squeeze(-1)
+    return torch.where(failing.any(-1), floor, torch.full_like(floor, -float('inf')))
 
 
 def nbam_screen(refractivity, height_m, refractional_height_m, impact_height_m, bending_angle_rad, record,
@@ -335,7 +352,9 @@ def nbam_screen(refractivity, height_m, refractional_height_m, impact_height_m, 
         impact_height_m = impact_height_m.to(refractional_height_m.dtype)
         bending_angle_rad = bending_angle_rad.to(refractional_height_m.dtype)
         surface_height_m = surface_height_m.to(refractional_height_m.dtype)
-        sindex = fractional_level_index(impact_height_m, refractional_height_m)
+        # the running maximum keeps the search coordinate non-decreasing below
+        # a duct; above duct_floor_m (the only rays simulated) it is x itself
+        sindex = fractional_level_index(impact_height_m, torch.cummax(refractional_height_m, dim=-1).values)
         below = sindex < (n_below_surface + int(min_model_level)).to(sindex.dtype)
         above = impact_height_m > refractional_height_m[:, -1] + float(top_extrapolation_m)
         layer = torch.clamp(torch.floor(sindex), 1, n_levels).to(torch.int64)

@@ -3456,7 +3456,8 @@ def _compute_gpsro_observation_diagnostics_at_time(model, decoded, gpsro_traj, o
     """GPSRO bending-angle H(x) and QC at slot `oind` (src/gpsro_operator.py).
 
     QC, evaluated at the current state (no gradients): the column must be
-    integrable (`gpsro_operator.column_validity`); NBAM's level checks and
+    integrable (`gpsro_operator.column_validity`) and the impact parameter
+    above any ducting layer (`gpsro_operator.duct_floor_m`); NBAM's level checks and
     super-refraction steps (`gpsro_operator.nbam_screen`); then GDASApp's
     Background Check RONBAM (reject |H(x) - y| > y x cutoff, cutoff from
     the impact height, latitude, satellite and the model Tv at the
@@ -3500,11 +3501,12 @@ def _compute_gpsro_observation_diagnostics_at_time(model, decoded, gpsro_traj, o
         zs = op.surface_geopotential_height_m(z, pressure, sp_hpa)
         refractivity, height, refractional_height = op.column_geometry(t, q, z, pressure, lat, radius_base, constants)
         column_ok = op.column_validity(t, q, z, refractivity, refractional_height, radius_base, n_below)
+        below_duct = impact < op.duct_floor_m(refractional_height, n_below)
         screen = op.nbam_screen(
             refractivity, height, refractional_height, impact, observation, record, n_below, zs, t * (1. + FV * q),
             min_model_level=traj['min_model_level'], top_extrapolation_m=traj['top_extrapolation_m'],
             super_refraction=traj['super_refraction'], sr_steps=traj['sr_steps'])
-        simulate = (valid & column_ok & ~screen['below_model_levels'] & ~screen['above_model_top']
+        simulate = (valid & column_ok & ~below_duct & ~screen['below_model_levels'] & ~screen['above_model_top']
                     & ~screen['super_refraction'] & ~screen['super_refraction_step2'])
 
     def _hx(t_full, q_full, z_full):
@@ -3522,6 +3524,7 @@ def _compute_gpsro_observation_diagnostics_at_time(model, decoded, gpsro_traj, o
         used = simulate & finite
         qc_flag = torch.zeros(observation.shape, dtype=torch.int16, device=observation.device)
         for bit, failed in ((gpsro_parquet.QC_COLUMN_INVALID, valid & ~column_ok),
+                            (gpsro_parquet.QC_BELOW_DUCT, valid & column_ok & below_duct),
                             (gpsro_parquet.QC_BELOW_MODEL_LEVELS, valid & screen['below_model_levels']),
                             (gpsro_parquet.QC_ABOVE_MODEL_TOP, valid & screen['above_model_top']),
                             (gpsro_parquet.QC_SUPER_REFRACTION, valid & screen['super_refraction']),
