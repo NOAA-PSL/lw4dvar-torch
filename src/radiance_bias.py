@@ -35,7 +35,7 @@ from datetime import datetime, timedelta
 
 import torch
 
-PREDICTORS = ('1', 'scan', 'scan2', 'clw')
+PREDICTORS = ('1', 'scan', 'scan2', 'clw', 'si')
 KEYS = ('anchor_channels', 'channels', 'predictors', 'by_scene', 'timescale_days', 'ridge_obs', 'lead_term', 'init')
 N_SCENES = 5                 # radiance_obs.SCENES
 OCEAN_SCENES = (0, 4)
@@ -107,7 +107,14 @@ class RadianceBias:
         clw = torch.nan_to_num(clw.double(), nan=0.0)
         # over ocean only (no retrieval elsewhere); 1000 = missing
         clw = torch.where(ocean & (clw < 100.0), clw.clamp(0.0, 3.0), torch.zeros_like(clw))
-        cols = {'1': torch.ones_like(s), 'scan': s, 'scan2': s ** 2, 'clw': clw}
+        # scattering index Tb(89) - Tb(165) of the obs / 10 K, ice cloud and precipitation where > 0; ocean only
+        si = torch.zeros_like(s)
+        if 'si' in self.predictors:
+            if sensor != 'atms' or traj['y'].shape[-1] < 17:
+                raise ValueError(f"observations.{sensor}.varbc: the 'si' predictor needs ATMS channels 16 and 17")
+            si = torch.nan_to_num((traj['y'][..., 15] - traj['y'][..., 16]).double(), nan=0.0).clamp(0.0, 50.0) / 10.0
+            si = torch.where(ocean, si, torch.zeros_like(si))
+        cols = {'1': torch.ones_like(s), 'scan': s, 'scan2': s ** 2, 'clw': clw, 'si': si}
         P = torch.stack([cols[p] for p in self.predictors], dim=-1)
         self.P = torch.where((self.group >= 0)[..., None], P, torch.zeros_like(P))
         self.lead = torch.as_tensor(lead_hours, **f64) / float(window_hours)

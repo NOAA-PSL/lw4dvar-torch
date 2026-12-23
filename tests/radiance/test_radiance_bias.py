@@ -92,24 +92,40 @@ def test_solve_matches_written_out_least_squares(tmp_path, huber_c):
     assert checked >= 6
 
 
-def test_planted_bias_is_recovered_and_kept_out_of_the_state(tmp_path):
-    """Obs = H(background) + bias: with varbc the solver finds the bias and
-    leaves the state near the truth; without it the bias goes into the state."""
-    def error(sub, varbc):
-        p = _problem(tmp_path / sub, varbc=varbc)
-        _plant(p, offset=2.0, scan=0.8)
-        exp, analysis, _ = _solve(p, tmp_path / sub, learn_rate=0.02)
-        truth = p.model.advance(p.state, steps=exp['dt_verif'] // 6)
-        return p, float((analysis.state - truth.state).pow(2).mean().sqrt())
-    _, without = error('off', None)
-    p, with_bc = error('on', VARBC)
+def _misfit(p, state, step_start, y_unbiased):
+    """rms of H(state's trajectory) minus the unbiased obs, in sigma_o."""
+    with torch.no_grad():
+        rad = utils.compute_ps_observation_hx(p.model, state, p.verif_ic, p.psobs_traj, p.exp, p.grid_interp,
+                                              p.interp_specs, step_start=step_start, rad_trajs=p.rad_trajs)[3]
+    h = rad[0]['model_equivalent']
+    n = len(h)
+    e = ((h - y_unbiased[-n:]) / p.traj['sigma_o'].double().numpy())[..., 2:][p.traj['valid'].numpy()[-n:]]
+    return float(np.sqrt(np.nanmean(e ** 2)))
+
+
+def test_planted_bias_is_separated_from_a_state_error(tmp_path):
+    """The background is wrong by ~0.5 sigma_o in the radiances and the obs are
+    biased by 2 sigma_o: with varbc the analysis fits the unbiased obs nearly
+    as well as if there were no bias; without it, clearly worse."""
+    fit = {}
+    for name, varbc, bias in (('clean', None, False), ('off', None, True), ('on', VARBC, True)):
+        # y_scale: radiances that respond to the state (at 1 the state moves them by 0.005 sigma_o)
+        p = _problem(tmp_path / name, varbc=varbc, truth_shift=0.3, bundle_kw={'y_scale': 100.0})
+        y0 = p.traj['y'].double().numpy().copy()
+        background = _misfit(p, p.state, 0, y0)
+        if bias:
+            _plant(p, offset=2.0, scan=0.8)
+        _, analysis, _ = _solve(p, tmp_path / name, learn_rate=0.02, max_epoch=30)
+        fit[name] = _misfit(p, analysis, 1, y0)
+    assert 0.3 < background < 0.7
+    assert fit['clean'] < 0.7 * background                             # the state does have something to fix
+    assert fit['on'] - fit['clean'] < 0.25 * (fit['off'] - fit['clean'])
     vb = p.traj['varbc']
     seen = vb.best[1][:, 0, 0, 0] > 0
     assert seen.sum() == 2                                             # both satellites
     beta = vb.beta[seen] / _sigma(p)[None, :, None]
     assert (beta[..., 0] - 2.0).abs().max() < 0.3
     assert (beta[..., 1] - 0.8).abs().max() < 0.3
-    assert with_bc < 0.5 * without
 
 
 def test_lead_term_keeps_model_drift_out_of_the_bias(tmp_path):
@@ -227,8 +243,27 @@ def test_cycling_restart_and_diagnostics(tmp_path, monkeypatch):
     ({'anchor_channels': [3], 'channels': [3, 4]}, {}, 'both anchors'),
     ({'anchor_channels': [3, 4, 5]}, {}, 'corrects no channel'),
     ({'timescale_days': 0}, {}, 'must be > 0'),
+    ({'predictors': ['1', 'si']}, {}, 'channels 16 and 17'),
     ({}, {'monitor_only': True}, 'monitor_only'),
 ])
 def test_bad_settings_are_errors(tmp_path, varbc, extra, match):
     with pytest.raises(ValueError, match=match):
         _problem(tmp_path, varbc=varbc, **extra)
+
+
+def test_scattering_and_cloud_predictors(tmp_path):
+    """`si` is Tb(89) - Tb(165) in 10 K, 0 where negative; `clw` the obs' own; both 0 off the ocean."""
+    p = _problem(tmp_path)
+    t = p.traj
+    y = torch.full(t['y'].shape[:2] + (22,), 250.0, dtype=t['y'].dtype)
+    y[..., 16] = 230.0
+    y[:, ::2, 16] = 260.0
+    clw = torch.full_like(t['lat'], 0.3)
+    vb = radiance_bias.RadianceBias({**t, 'y': y, 'sigma_o': torch.ones(22)}, {'predictors': ['clw', 'si']}, 2, clw,
+                                    list(range(len(y))), 24, 1, 24)
+    ocean = t['valid'] & ((t['scene'] == 0) | (t['scene'] == 4))
+    want = torch.where(ocean, torch.full_like(vb.P[..., 1], 2.0), torch.zeros_like(vb.P[..., 1]))
+    want[:, ::2] = 0.0
+    torch.testing.assert_close(vb.P[..., 1], want)
+    torch.testing.assert_close(vb.P[..., 0], 0.3 * ocean.double(), rtol=1e-6, atol=1e-7)
+    assert ocean.any() and (t['valid'] & ~ocean).any()

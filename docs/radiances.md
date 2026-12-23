@@ -196,7 +196,8 @@ Without `huber_c`, ρ(r) = r². A channel is used when the ob is screened in, is
 - `scene_bc` subtracts a linear model per scene and channel, Σ β\_k p\_k, whose predictors come only from the obs file: cloud (clw, clw²), scattering index, scan angle, Legendre terms in sin(lat), season and satellite offsets.
 
 **Online bias correction** (`varbc`, `src/radiance_bias.py`; off by default). The cost sees y − Σ β\_k p\_k. The
-predictors p\_k come from the obs file only: offset, scan angle, scan angle squared, cloud liquid water. β is one set
+predictors p\_k come from the obs file only: offset, scan angle, scan angle squared, cloud liquid water (`clw`) and, for ATMS, the scattering index Tb(89) − Tb(165)
+(`si`: ice cloud and precipitation; 0 when negative), the last two over ocean only. β is one set
 per satellite, scene (`by_scene`) and channel, constant over the window.
 
 - *In the window:* β is re-solved after every iteration by weighted least squares on the obs the cost uses, so it has no
