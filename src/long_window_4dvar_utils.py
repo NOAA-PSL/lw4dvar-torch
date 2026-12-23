@@ -4587,7 +4587,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     # values are unaffected.
     Jraobs_np = np.array([j.item() for j in Jraobs]) if raobs_traj is not None else None
     Jaircraft_np = np.array([float(j) for j in Jaircraft]) if aircraft_traj is not None else None
-    Jgpsro_np = np.array([float(j) for j in Jgpsro]) if gpsro_traj is not None else None
+    Jgpsro_np = np.array([float(j.detach()) if torch.is_tensor(j) else float(j) for j in Jgpsro]) \
+        if gpsro_traj is not None else None
     return J, Jol_np, Jraobs_np, Jaircraft_np, Jgpsro_np
 
 
