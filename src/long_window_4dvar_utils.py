@@ -137,6 +137,7 @@ import torch
 import xarray
 import yaml
 
+import radiance_bias
 import radiance_obs
 
 GRAV = 9.80665  # m/s^2
@@ -3340,6 +3341,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     # so it also fixes the 'scene_cloud' per-ob errors at x_b
     for rad_traj in rad_trajs or []:
         rad_traj['zeta'] = rad_traj['zeta_eval'] = rad_traj['zeta_best'] = None
+    # online radiance bias (varbc): the previous cycle's estimate
+    radiance_bias.start_cycle(exp, rad_trajs, logger)
     background_hx, background_model_trajectory, raobs_background_hx, rad_background_hx = compute_ps_observation_hx(
         model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
         raobs_traj=raobs_traj, rad_trajs=rad_trajs, wc_state=background_wc,
@@ -3573,7 +3576,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         with open(json_file, 'w') as f:
             json.dump(history, f, indent=4)
 
-        if loss.item() < loss_min:
+        is_best = loss.item() < loss_min
+        if is_best:
             logger.info('new best optimal...')
             lsave.append(loss.item())
             loss_min = loss.item()
@@ -3585,6 +3589,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                 zeta_best[sensor] = z.detach().clone()
         else:
             lsave.append(lsave[-1])
+        radiance_bias.end_epoch(rad_loss, is_best)
 
         torch.nn.utils.clip_grad_norm_([control], max_norm=1.0)
         if eta is not None:
@@ -3608,6 +3613,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     else:
         logger.warning('no epoch improved on the background -- returning an UNCORRECTED forecast advance')
         lsave = lsave or [float('nan')]
+    radiance_bias.end_cycle(exp, rad_loss, logger)
     for rad_traj in rad_loss or []:
         sensor = rad_traj['sensor']
         if sensor not in zeta:
