@@ -204,7 +204,7 @@ per satellite, scene (`by_scene`) and channel, constant over the window.
   learning rate and lags the trajectory by one iteration. The solve ignores inter-channel correlations.
 - *Across cycles:* overlapping windows read an ob window / `dt_init` times, so the least-squares sums are scaled by
   `dt_init` / window and each ob counts once. The sums are carried to the next cycle and fade with `timescale_days`.
-  Each cycle writes `<date>_radiance_varbc_*.pt`, which a restart needs.
+  Each cycle writes `<date>_radiance_varbc_*.pt`; a restart reads it and stops if it is missing.
 - `ridge_obs` pulls every coefficient towards 0 with the weight of that many obs.
 - `anchor_channels` are never corrected. A broad, steady model bias looks the same as an obs bias, so without anchors
   β can absorb model drift.

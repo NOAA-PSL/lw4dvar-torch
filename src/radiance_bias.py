@@ -259,10 +259,26 @@ def state_file(exp, date):
             + '_' + str(exp['max_epoch']) + 'it.pt')
 
 
+def load_state(exp, date, logger):
+    """The `exp['varbc_state']` of the cycle at `date`, from its saved file, for
+    a restart (the driver calls it with the restart analysis' date, before it
+    moves on to the next cycle). None if no sensor uses `varbc`."""
+    if not any(exp.get(f'{s}_enabled') and exp.get(f'{s}_varbc') for s in ('atms', 'amsua', 'iasi')):
+        return None
+    f = exp['rpath'] + date + '_radiance_varbc_' + exp['ic_suffix'] + '.pt'
+    if not os.path.exists(f):
+        raise FileNotFoundError(f'varbc restart: no bias state {f}')
+    state = torch.load(f, map_location='cpu', weights_only=False)
+    if state['date'] != date:
+        raise ValueError(f"varbc restart: {f} is the state of {state['date']}, expected {date}")
+    logger.info(f'varbc restart: bias state from {f}')
+    return state
+
+
 def start_cycle(exp, rad_trajs, logger):
     """Before the background pass: every sensor's beta starts from the previous
-    cycle (in memory, or its file on a restart), else from `init` (a state
-    file of another run), else from 0."""
+    cycle (`exp['varbc_state']`; on a restart the driver reads it with
+    `load_state`), else from `init` (a state file of another run), else from 0."""
     terms = _terms(rad_trajs)
     if not terms:
         return
@@ -273,12 +289,6 @@ def start_cycle(exp, rad_trajs, logger):
         carried = exp.get('varbc_state')
         if carried and carried['date'] == prev_date:
             prev = carried
-        elif exp.get('restart', False):
-            f = exp['rpath'] + prev_date + '_radiance_varbc_' + exp['ic_suffix'] + '.pt'
-            if not os.path.exists(f):
-                raise FileNotFoundError(f'varbc restart: no bias state {f}')
-            prev = torch.load(f, map_location='cpu', weights_only=False)
-            logger.info(f'varbc restart: bias state from {f}')
     for vb in terms:
         state = None
         if prev is not None:
