@@ -128,3 +128,32 @@ def test_only_zeta_keeps_a_constant_rate(tmp_path, monkeypatch):
     assert len(zeta_lrs) > 1 and all(lr == p.traj['z_learn_rate'] for lr in zeta_lrs)
     assert control['lr'] < 0.2 * control['initial_lr']
     assert not other.get('zeta') and other['lr'] < 0.5 * other['initial_lr']   # main's cosine: one absolute floor
+
+
+def test_weak_constraint_with_radiances(tmp_path, monkeypatch):
+    """Weak constraint and radiances together: three optimizer groups (control,
+    corrections, zeta), each on its own rate; the analysis diagnostics take the
+    corrections and the fitted zeta."""
+    made = []
+    real = torch.optim.AdamW
+
+    class Recording(real):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            made.append(self)
+    monkeypatch.setattr(torch.optim, 'AdamW', Recording)
+    wc = {'every_hours': 12, 'learn_rate_factor': 0.5, 'weight_decay': 1e-3}
+    p = RadProblem(tmp_path, emis_control='per_obs', bg_check=4.0, truth_shift=0.3)
+    p.exp['weak_constraint'] = wc
+    exp, lsave = _run(p, tmp_path, monkeypatch)
+    assert lsave[-1] < lsave[0]
+    control, eta, zeta = made[0].param_groups
+    assert not eta.get('zeta') and eta['initial_lr'] == pytest.approx(0.5 * control['initial_lr'])
+    assert eta['weight_decay'] == 1e-3 and zeta['weight_decay'] == 0.0
+    assert zeta.get('zeta') and zeta['initial_lr'] == p.traj['z_learn_rate']
+    # control and corrections decay to their own initial rate * end_factor
+    for g in (control, eta):
+        assert g['lr'] == pytest.approx(g['initial_lr'] * SOLVER['end_factor'], rel=1e-6)
+    saved = torch.load(utils._wc_file(exp, exp['date']), weights_only=False)
+    assert all(float(c.norm()) > 0 for c in saved['corrections'])
+    assert torch.count_nonzero(p.traj['zeta_best']) > 0

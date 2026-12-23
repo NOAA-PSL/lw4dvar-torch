@@ -38,6 +38,24 @@ def test_golden_configs_load(tmp_path, variant):
         utils.get_window(dict(loaded), name, loaded_windows)
 
 
+@pytest.mark.parametrize('variant', golden.variants('jan2015'))
+def test_jan2015_configs_load(tmp_path, variant):
+    """The 2015 case: the same settings as the golden runs, 2015 inputs, and
+    `rad` = `all` + the three radiance sensors."""
+    import long_window_4dvar_utils as utils
+    path, exp, windows = golden.config(tmp_path, variant, '/nonexistent/t1-tend2z.ckpt', case='jan2015')
+    loaded, _ = utils.load_config(path)
+    assert exp['sdate'] == '2015-01-01T00' and 'aifs_zarr_paths' not in exp
+    base = 'all' if variant == golden.RAD_VARIANT else variant
+    _, exp_g, windows_g = golden.config(tmp_path, base, '/nonexistent/t1-tend2z.ckpt')
+    differ = {k for k in exp.keys() | exp_g.keys() if exp.get(k) != exp_g.get(k)}
+    assert differ == {'sdate', 'exp_name', 'aifs_zarr_paths', 'observations'} and windows == windows_g
+    sensors = set(golden.RAD_SENSORS) if variant == golden.RAD_VARIANT else set()
+    assert set(exp['observations']) - set(exp_g['observations']) == sensors
+    import radiance_obs
+    assert set(radiance_obs.enabled_sensors(loaded)) == sensors
+
+
 @pytest.mark.parametrize('variant', golden.VARIANTS)
 def test_tracked_configs_match_harness(variant):
     """configs/config_golden_aifs_t1tend2z_*.yml are the `ref` run's configs as

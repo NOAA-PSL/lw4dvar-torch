@@ -116,6 +116,26 @@ so compare an MI300X experiment with a baseline run on MI300X. The December
 directly comparable with it. Two cycles take about 13 min on both GH200
 and MI300X.
 
+## The 2015 case and radiances
+
+`--case jan2015` runs the same variants from 2015-01-01T00 (the 2015 prepbufr
+archive; ICs, verification and forcings straight from the training zarrs) and
+adds **`rad`**: `all` with ATMS and IASI radiances in the cost and AMSU-A held
+out (the sensor blocks of `configs/config_test_aifs_t1tend2z_radiances.yml`,
+`docs/radiances.md`). Radiance obs files exist for 2015 but not for December
+2025, so radiances are not in `all` or `wc` and have no golden file.
+
+To test a branch, run its code and main's on the same GPU type, then compare:
+
+```
+sbatch ... slurm/run_golden_aifs_t1tend2z.sh run [VARIANT] --case jan2015 --workdir DIR
+python tests/gpu/aifs_t1tend2z_golden.py compare ps all wc wc_ps --workdir DIR --base DIR_MAIN
+sbatch ... slurm/run_golden_aifs_t1tend2z.sh ref [all|rad] --case jan2015 --workdir DIR   # January 2015, 124 cycles
+```
+
+`run` works on any GPU. `compare` uses the golden tolerance, so it means
+something only if the GPU type reproduces itself: run main twice to check.
+
 ## Tolerance
 
 On Ursa's H100 NVL, repeat runs give bitwise-identical summaries for `ps`
