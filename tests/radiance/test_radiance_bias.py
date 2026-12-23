@@ -4,6 +4,7 @@ anchors, how overlapping windows count an ob, cycling and restart."""
 
 import copy
 import logging
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -229,11 +230,24 @@ def test_cycling_restart_and_diagnostics(tmp_path, monkeypatch):
         return vb.beta_background.clone()
     live = first_beta({**exp, 'date': nxt})
     assert live.abs().max() > 0
-    again = {**exp, 'date': nxt, 'varbc_state': None, 'restart': True, 'rpath': str(tmp_path) + '/',
-             'ic_suffix': '1h_4it'}
-    torch.testing.assert_close(first_beta(again), live, rtol=0, atol=0)
+    # restart, as the driver does it: the state is read at the restart analysis' date; `restart` is already
+    # False when the next cycle's solve starts
+    again = {**exp, 'varbc_state': None, 'restart': False, 'restart_window': False, 'rpath': str(tmp_path) + '/',
+             'ic_suffix': '1h_4it', 'atms_enabled': True, 'atms_varbc': VARBC}
+    state = radiance_bias.load_state(again, exp['date'], LOG)
+    torch.testing.assert_close(first_beta({**again, 'date': nxt, 'varbc_state': state}), live, rtol=0, atol=0)
     with pytest.raises(FileNotFoundError, match='no bias state'):
-        first_beta({**again, 'date': utils.add_hours(nxt, 6)})
+        radiance_bias.load_state(again, nxt, LOG)
+    assert radiance_bias.load_state({**again, 'atms_varbc': None}, nxt, LOG) is None
+
+
+def test_driver_restart_loads_the_bias_state():
+    """The driver reads the state before it moves `date` on to the next cycle."""
+    with open(Path(utils.__file__).parent / 'long_window_4dvar.py') as f:
+        src = f.read()
+    branch = src[src.index("if exp_config['restart']:"):src.index("exp_config['restart'] = False")]
+    load = branch.index("exp_config['varbc_state'] = radiance_bias.load_state(exp_config, date, logger)")
+    assert load < branch.index("date = utils.add_hours(date, exp_config['dt_init'])")
 
 
 @pytest.mark.parametrize('varbc, extra, match', [
