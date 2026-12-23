@@ -142,6 +142,7 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | `corr_r_window` | False | A separate correlated-R block for the window channels. |
 | `extra_bc` | — | Decoder-bias table b(channel, latitude band, day), subtracted from y\_o − BC. |
 | `scene_bc` | — | Per-scene bias correction table. |
+| `varbc` | — | Online bias correction, estimated with the state (see "Online bias correction"). |
 
 Two options of the research branch are not here: the scattering screen (`si_screen`, neutral in the H2 ladder below) and decoders on model layers (rejected at read time).
 
@@ -193,6 +194,22 @@ Without `huber_c`, ρ(r) = r². A channel is used when the ob is screened in, is
 - BC is GSI's bias correction from the replay, already in the obs file.
 - `extra_bc` subtracts the decoder's own mean bias, b(channel, latitude band, day): the mean of (y\_o − BC) − H(x\_ERA5).
 - `scene_bc` subtracts a linear model per scene and channel, Σ β\_k p\_k, whose predictors come only from the obs file: cloud (clw, clw²), scattering index, scan angle, Legendre terms in sin(lat), season and satellite offsets.
+
+**Online bias correction** (`varbc`, `src/radiance_bias.py`; off by default). The cost sees y − Σ β\_k p\_k. The
+predictors p\_k come from the obs file only: offset, scan angle, scan angle squared, cloud liquid water. β is one set
+per satellite, scene (`by_scene`) and channel, constant over the window.
+
+- *In the window:* β is re-solved after every iteration by weighted least squares on the obs the cost uses, so it has no
+  learning rate and lags the trajectory by one iteration. The solve ignores inter-channel correlations.
+- *Across cycles:* overlapping windows read an ob window / `dt_init` times, so the least-squares sums are scaled by
+  `dt_init` / window and each ob counts once. The sums are carried to the next cycle and fade with `timescale_days`.
+  Each cycle writes `<date>_radiance_varbc_*.pt`, which a restart needs.
+- `ridge_obs` pulls every coefficient towards 0 with the weight of that many obs.
+- `anchor_channels` are never corrected. A broad, steady model bias looks the same as an obs bias, so without anchors
+  β can absorb model drift.
+- `lead_term` also fits a slope in lead time and drops it, so error that grows with lead stays out of β.
+- `init` starts β from another run's state file.
+- The diagnostics file gains `bias_background` and `bias_analysis`; `omb` and `oma` are after the correction.
 
 **Error σ per ob.** With `oberr_model: none`, σ is the per-channel σ\_o: the bundle's, then `sigma_o` overrides, then `sigma_o_scale`. With `scene_cloud`, σ = σ\_o × r, r ≥ 1, set from the background once per cycle and held fixed:
 

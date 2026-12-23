@@ -1,0 +1,234 @@
+"""Online radiance bias correction (radiance_bias.py, `varbc`): the solve
+against a written-out least squares, planted biases and a planted model drift,
+anchors, how overlapping windows count an ob, cycling and restart."""
+
+import copy
+import logging
+
+import numpy as np
+import pytest
+import torch
+import xarray as xr
+
+import long_window_4dvar_utils as utils
+import radiance_bias
+from rad_problem import RadProblem
+
+LOG = logging.getLogger('test')
+SOLVER = {
+    'learn_rate': 0.05, 'weight_decay': 1e-3, 'max_epoch': 12, 'warmup_steps': 1, 'start_factor': 0.5,
+    'end_factor': 0.1, 'print_every': -1, 'latent_scale': 1.0, 'window_name': '1', 'suffix': '',
+}
+VARBC = {'predictors': ['1', 'scan', 'scan2'], 'by_scene': False, 'ridge_obs': 1e-6}
+
+
+@pytest.fixture(autouse=True)
+def float64():
+    dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float64)
+    yield
+    torch.set_default_dtype(dtype)
+
+
+def _problem(tmp_path, varbc=VARBC, noise=0.0, cycle_h=None, **cfg):
+    p = RadProblem(tmp_path, noise=noise, varbc=varbc, **cfg)
+    if cycle_h:
+        p.exp.update(cycle=True, dt_init=cycle_h)
+    return p
+
+
+def _plant(p, offset=0.0, scan=0.0, drift=0.0, channels=(3, 4, 5)):
+    """Add offset + scan * s + drift * (lead / window) K to the obs, in units of sigma_o."""
+    t = p.traj
+    lead = torch.linspace(0, 1, t['y'].shape[0])[:, None]
+    for c in channels:
+        b = offset + scan * t['obs_Scan_Angle'] / 60.0 + drift * lead
+        t['y'][..., c - 1] += (t['sigma_o'][c - 1] * b * t['valid']).to(t['y'].dtype)
+
+
+def _evaluate(p):
+    """One evaluation of the cost at the background: fills the normal equations."""
+    p.cost(torch.zeros(p.model.latent_shape))
+
+
+def _solve(p, tmp_path, **over):
+    exp = {**copy.deepcopy(p.exp), **SOLVER, 'path_output': str(tmp_path) + '/', **over}
+    analysis, lsave = utils.compute_optimal(exp, p.model, p.state, p.verif_ic, p.psobs_traj, p.grid_interp, LOG,
+                                            rad_trajs=p.rad_trajs)
+    return exp, analysis, lsave
+
+
+def _sigma(p, channels=(3, 4, 5)):
+    return p.traj['sigma_o'].double()[[c - 1 for c in channels]]
+
+
+@pytest.mark.parametrize('huber_c', [None, 1.5])
+def test_solve_matches_written_out_least_squares(tmp_path, huber_c):
+    p = _problem(tmp_path, noise=1.0, huber_c=huber_c, varbc={**VARBC, 'by_scene': True, 'ridge_obs': 10.0})
+    vb, t = p.traj['varbc'], p.traj
+    _plant(p, offset=1.0, scan=0.5)
+    _evaluate(p)
+    vb.update()
+    with torch.no_grad():
+        _, _, _, rad = utils.compute_ps_observation_hx(
+            p.model, p.state, p.verif_ic, p.psobs_traj, p.exp, p.grid_interp, p.interp_specs, rad_trajs=p.rad_trajs)
+    hx = rad[0]['model_equivalent']
+    used = t['valid'].numpy() & ~t['withheld'].numpy() & rad[0]['screened'].astype(bool)
+    s = t['obs_Scan_Angle'].double().numpy() / 60.0
+    group = (t['obs_sat_id'].long() * 5 + t['scene'].long()).numpy()
+    checked = 0
+    for g in range(vb.n_groups):
+        for jc, c in enumerate(vb.channels):
+            m = used & (group == g)
+            sig = float(t['sigma_o'][c - 1])
+            d = (t['y'].double().numpy() - hx)[..., c - 1][m]
+            P = np.stack([np.ones(m.sum()), s[m], s[m] ** 2], axis=1)
+            w = np.ones(m.sum()) / sig ** 2
+            if huber_c:
+                w = w * np.minimum(1.0, huber_c * sig / np.maximum(np.abs(d), 1e-30))
+            want = np.linalg.solve(P.T @ (w[:, None] * P) + 10.0 / sig ** 2 * np.eye(3), P.T @ (w * d))
+            np.testing.assert_allclose(vb.beta[g, jc].numpy(), want, rtol=1e-4, atol=1e-6)
+            checked += m.sum() > 0
+    assert checked >= 6
+
+
+def test_planted_bias_is_recovered_and_kept_out_of_the_state(tmp_path):
+    """Obs = H(background) + bias: with varbc the solver finds the bias and
+    leaves the state near the truth; without it the bias goes into the state."""
+    def error(sub, varbc):
+        p = _problem(tmp_path / sub, varbc=varbc)
+        _plant(p, offset=2.0, scan=0.8)
+        exp, analysis, _ = _solve(p, tmp_path / sub, learn_rate=0.02)
+        truth = p.model.advance(p.state, steps=exp['dt_verif'] // 6)
+        return p, float((analysis.state - truth.state).pow(2).mean().sqrt())
+    _, without = error('off', None)
+    p, with_bc = error('on', VARBC)
+    vb = p.traj['varbc']
+    seen = vb.best[1][:, 0, 0, 0] > 0
+    assert seen.sum() == 2                                             # both satellites
+    beta = vb.beta[seen] / _sigma(p)[None, :, None]
+    assert (beta[..., 0] - 2.0).abs().max() < 0.3
+    assert (beta[..., 1] - 0.8).abs().max() < 0.3
+    assert with_bc < 0.5 * without
+
+
+def test_lead_term_keeps_model_drift_out_of_the_bias(tmp_path):
+    """A departure growing with lead is the model's: with `lead_term` the
+    offset stays the planted one, without it half the drift leaks in."""
+    beta = {}
+    for lead_term in (False, True):
+        p = _problem(tmp_path / str(lead_term), varbc={**VARBC, 'predictors': ['1'], 'lead_term': lead_term})
+        _plant(p, offset=1.0, drift=2.0)
+        _evaluate(p)
+        p.traj['varbc'].update()
+        beta[lead_term] = (p.traj['varbc'].beta[..., 0] / _sigma(p)).mean().item()
+    assert beta[True] == pytest.approx(1.0, abs=1e-3)
+    assert beta[False] > 1.5
+
+
+def test_anchor_channels_are_never_corrected(tmp_path):
+    p = _problem(tmp_path, varbc={**VARBC, 'anchor_channels': [4]})
+    _plant(p, offset=2.0)
+    _evaluate(p)
+    vb = p.traj['varbc']
+    vb.update()
+    assert vb.channels == [3, 5]
+    for j in range(p.traj['y'].shape[0]):
+        b = vb.bias(j)
+        assert torch.count_nonzero(b[:, [0, 1, 3]]) == 0
+        assert torch.count_nonzero(b[p.traj['valid'][j]][:, [2, 4]]) > 0
+
+
+def test_an_ob_counts_once_over_the_windows_that_read_it(tmp_path):
+    """24-h windows every 6 h read each ob 4 times: four windows with the same
+    obs carry the information of one, with no fading."""
+    one = _problem(tmp_path / 'one')
+    four = _problem(tmp_path / 'four', cycle_h=6)
+    four.traj['varbc'] = None
+    import radiance_obs
+    four.rad_trajs = radiance_obs.get_radobs(four.exp, four.model, LOG, four.grid_interp, four.psobs_traj)
+    four.traj = four.rad_trajs[0]
+    four.traj['op'].double()
+    four._set_obs(0.0, 0, 0.0)
+    a, b = one.traj['varbc'], four.traj['varbc']
+    assert a.weight == 1.0 and b.weight == 0.25
+    b.fade = 1.0
+    _evaluate(one)
+    a.mark_best()
+    for _ in range(4):
+        _evaluate(four)
+        b.mark_best()
+        state = b.state()
+        b.start(state)
+    torch.testing.assert_close(b.info, a.best[1], rtol=1e-6, atol=1e-9)
+
+
+def test_gradient_with_a_bias_matches_finite_differences(tmp_path):
+    p = _problem(tmp_path, noise=1.0, emis_control='per_obs', window_state_scenes=['ocean_clear'],
+                 varbc={**VARBC, 'channels': [1, 2, 3, 4, 5]})
+    vb = p.traj['varbc']
+    vb.beta = 0.5 * torch.ones_like(vb.beta)
+    g = torch.Generator().manual_seed(1)
+    x = 0.05 * torch.randn(p.model.latent_shape, generator=g)
+    v = torch.randn(p.model.latent_shape, generator=g)
+    zeta = p.zeta0(0.3)
+    J, grad, _ = p.cost_and_grads(x, zeta)
+    eps = 1e-5
+    with torch.no_grad():
+        # z sees the window channels and the state the sounding ones, so the
+        # split cost has no single gradient: compare the values at fixed beta
+        J0 = p.cost(x, zeta)
+        vb.beta = torch.zeros_like(vb.beta)
+        shifted = p.cost(x, zeta)
+    assert J0 == pytest.approx(J.item(), rel=1e-12) and abs(shifted - J0) > 1e-3 * abs(J0)
+    q = _problem(tmp_path / 'plain', noise=1.0)
+    q.traj['varbc'].beta = 0.5 * torch.ones_like(q.traj['varbc'].beta)
+    _, grad, _ = q.cost_and_grads(x)
+    with torch.no_grad():
+        fd = (q.cost(x + eps * v) - q.cost(x - eps * v)) / (2 * eps)
+    assert (grad * v).sum().item() == pytest.approx(fd.item(), rel=1e-5)
+
+
+def test_cycling_restart_and_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.setattr(utils, 'save_xr_trajectory', lambda *a, **k: None)
+    p = _problem(tmp_path, cycle_h=6, noise=0.5, bg_check=6.0)
+    _plant(p, offset=1.5)
+    exp, analysis, _ = _solve(p, tmp_path, max_epoch=4)
+    vb = p.traj['varbc']
+    ofile, _, _ = utils.save_trajectory_diagnostics(exp, p.model, p.state, analysis, p.verif_ic, p.psobs_traj,
+                                                    'all', p.grid_interp, LOG, rad_trajs=p.rad_trajs)
+    f = f"{tmp_path}/{exp['date']}_atms_diagnostics_1h_4it.nc"
+    with xr.open_dataset(f) as ds:
+        v = ds['latitude'].notnull().values
+        for dep, h, b in (('omb', 'background', 'bias_background'), ('oma', 'analysis', 'bias_analysis')):
+            want = (ds['observation'] - ds[b] - ds[h]).values[v]
+            np.testing.assert_allclose(ds[dep].values[v], want, atol=1e-4)
+        assert np.all(ds['bias_background'].values[v] == 0) and np.abs(ds['bias_analysis'].values[v]).max() > 0
+    carried = exp['varbc_state']
+    assert carried['date'] == exp['date']
+    nxt = utils.add_hours(exp['date'], 6)
+
+    def first_beta(e):
+        radiance_bias.start_cycle(e, p.rad_trajs, LOG)
+        return vb.beta_background.clone()
+    live = first_beta({**exp, 'date': nxt})
+    assert live.abs().max() > 0
+    again = {**exp, 'date': nxt, 'varbc_state': None, 'restart': True, 'rpath': str(tmp_path) + '/',
+             'ic_suffix': '1h_4it'}
+    torch.testing.assert_close(first_beta(again), live, rtol=0, atol=0)
+    with pytest.raises(FileNotFoundError, match='no bias state'):
+        first_beta({**again, 'date': utils.add_hours(nxt, 6)})
+
+
+@pytest.mark.parametrize('varbc, extra, match', [
+    ({'nope': 1}, {}, 'unknown keys'),
+    ({'predictors': ['lat']}, {}, 'predictors'),
+    ({'anchor_channels': [9]}, {}, 'not read'),
+    ({'anchor_channels': [3], 'channels': [3, 4]}, {}, 'both anchors'),
+    ({'anchor_channels': [3, 4, 5]}, {}, 'corrects no channel'),
+    ({'timescale_days': 0}, {}, 'must be > 0'),
+    ({}, {'monitor_only': True}, 'monitor_only'),
+])
+def test_bad_settings_are_errors(tmp_path, varbc, extra, match):
+    with pytest.raises(ValueError, match=match):
+        _problem(tmp_path, varbc=varbc, **extra)

@@ -31,6 +31,8 @@ from datetime import datetime, timedelta
 import numpy as np
 import torch
 
+import radiance_bias
+
 SENSORS = ('atms', 'amsua', 'iasi')
 # The decoders were trained on AIFS (ERA5-trained, 37-level) model variables.
 SUPPORTED_BACKENDS = ('aifs',)
@@ -62,6 +64,7 @@ CONFIG_KEYS = (
     'time_tolerance_hours', 'capacity', 'scenes', 'emis_control', 'emis_channels', 'z_learn_rate',
     'oberr_model', 'oberr_table', 'cloud_max', 'window_state_scenes', 'corr_r', 'corr_cond_max',
     'corr_r_window', 'corr_r_masked', 'extra_bc', 'scene_bc', 'channel_scenes', 'detach_q_channels',
+    'varbc',
 )
 
 _DATE_FMT = '%Y-%m-%dT%H'
@@ -286,6 +289,7 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
     _setup_corr_r(traj, cfg('corr_r'), float(cfg('corr_cond_max', 50.)), bool(cfg('corr_r_window', False)),
                   logger, device, masked=bool(cfg('corr_r_masked', False)))
     traj['lsm_max'] = float(cfg('lsm_max', 0.01))
+    _setup_varbc(traj, cfg('varbc'), exp, slots)
 
     idx_list, wts_list = [], []
     lon_np = traj['lon'].detach().cpu().numpy()
@@ -360,6 +364,23 @@ def _apply_scene_bc(traj, path, slots, slot_days, logger):
     logger.info(f"{sensor} scene_bc {path}: mean bias removed by scene (first 3 fitted channels) "
                 + ', '.join(f"{sn} {np.round(mb[kk][np.abs(mb[kk]) > 0][:3], 3).tolist()} (n {int(cnt[kk])})"
                             for kk, sn in enumerate(sbc.SCENES)))
+
+
+def _setup_varbc(traj, block, exp, slots):
+    """Online bias correction (`varbc`, radiance_bias.RadianceBias): estimated
+    with the state, subtracted from y wherever a departure is formed."""
+    traj['varbc'] = None
+    if block is None or block is False:
+        return
+    import scene_bc
+    clw = torch.zeros_like(traj['lat'])
+    for j, d in enumerate(slots):
+        clw[j, :len(d)] = torch.as_tensor(d['clw_obs'].to_numpy(copy=True), dtype=clw.dtype, device=clw.device)
+    window = exp['n_verif'] * exp['dt_verif']
+    dt_init = int(exp['dt_init']) if exp.get('cycle', False) else window
+    traj['varbc'] = radiance_bias.RadianceBias(
+        traj, {} if block is True else block, scene_bc.NSAT[traj['sensor']], clw,
+        [j * exp['dt_obs'] for j in range(len(slots))], window, overlap=window / dt_init, dt_init=dt_init)
 
 
 def _setup_levels(traj, model, op, detach_q_above_hpa, device):
@@ -619,7 +640,8 @@ def hx_at_time(model, decoded, traj, grid_interp, oind, z=None, return_inputs=Fa
     """H(x) and QC at obs slot `oind`.
 
     Returns `(innovation, model_equivalent, screened, used)`:
-    innovation / model_equivalent `(capacity, nch)` K (y_o - BC minus H(x));
+    innovation / model_equivalent `(capacity, nch)` K (y_o - BC minus H(x),
+    minus the online bias correction with `varbc`);
     `screened` `(capacity,)`: a real ob with finite H(x) on the decoder's
     channels; ocean obs also need all 4 interpolation neighbours ocean
     (lsm <= `lsm_max`) and, with 'scene_cloud', cloud amount <= cloud_max.
@@ -651,6 +673,8 @@ def hx_at_time(model, decoded, traj, grid_interp, oind, z=None, return_inputs=Fa
         model_equivalent, _, _ = op(x, z)
     model_equivalent = _detach_q_channels(traj, x, z, model_equivalent)
     innovation = traj['y'][oind] - model_equivalent
+    if traj.get('varbc') is not None:
+        innovation = innovation - traj['varbc'].bias(oind, innovation.dtype)
 
     scene = traj['scene'][oind]
     ocean = (scene == 0) | (scene == 4)
@@ -696,6 +720,8 @@ def cost_at_time(model, decoded, traj, grid_interp, oind, log_prefix=None):
     innov = torch.where(u, innovation[:, a], torch.zeros_like(innovation[:, a]))
     sigma = sigma_at(traj, oind)
     huber_c = traj['huber_c']
+    if traj.get('varbc') is not None:
+        traj['varbc'].accumulate(oind, innovation, used, sigma, huber_c)
     rn = innov / sigma[..., a]
     scene_idx = traj['scene'][oind].long().clamp(min=0)
     W = traj['corr_whiten']
@@ -730,6 +756,8 @@ def cost_at_time(model, decoded, traj, grid_interp, oind, log_prefix=None):
                 ws = ws & traj['cloud_ok'][oind]
             act = act | ws
         innov_e = traj['y'][oind][:, e] - tb_e[:, e]
+        if traj.get('varbc') is not None:
+            innov_e = innov_e - traj['varbc'].bias(oind, innov_e.dtype)[:, e]
         sig_e = sigma[..., e]
         # `used` (hx_at_time, same values as tb_e) also drops withheld obs and
         # scenes that `channel_scenes` excludes, so those never fit z or the state
@@ -854,12 +882,23 @@ def save_diagnostics(exp, traj, background, analysis, valid_times, lead_hours, o
     y = traj['y'].detach().cpu().numpy()[..., ci]
     hb = background['model_equivalent'][..., ci].astype(np.float32)
     ha = analysis['model_equivalent'][..., ci].astype(np.float32)
+    # online bias correction: each departure uses its own trajectory's beta
+    bb = ba = 0.0
+    vb = traj.get('varbc')
+    if vb is not None:
+        bb, ba = vb.window_bias(vb.beta_background)[..., ci], vb.window_bias(vb.beta)[..., ci]
+        for name, values, which in (('bias_background', bb, 'background'), ('bias_analysis', ba, 'analysis')):
+            ds[name] = (dims, np.where(mask, values, np.nan).astype(np.float32))
+            ds[name].attrs.update({'long_name': f'online bias correction (varbc) in the {which} departures',
+                                   'units': 'K'})
+        ds.attrs['varbc'] = f'channels {vb.channels}, anchors {vb.anchors}, predictors {vb.predictors}'
+        ds.attrs['innovation_convention'] = 'observation_minus_bias_minus_model'
     for name, values, long_name in (
         ('observation', y, 'observed brightness temperature minus bias correction'),
         ('background', hb, 'background model equivalent H(x_b)'),
         ('analysis', ha, 'analysis model equivalent H(x_a)'),
-        ('omb', y - hb, 'observation minus background'),
-        ('oma', y - ha, 'observation minus analysis'),
+        ('omb', y - bb - hb, 'observation minus background'),
+        ('oma', y - ba - ha, 'observation minus analysis'),
     ):
         ds[name] = (dims, np.where(mask, values, np.nan).astype(np.float32))
         ds[name].attrs.update({'long_name': long_name, 'units': 'K'})
