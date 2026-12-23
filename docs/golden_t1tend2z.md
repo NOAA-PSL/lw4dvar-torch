@@ -14,9 +14,10 @@ Files:
 |---|---|
 | `tests/gpu/aifs_t1tend2z_golden.py` | configs, run, summary, tolerance; CLI `check` / `regen` / `ref` |
 | `tests/gpu/test_golden_aifs_t1tend2z.py` | the pytest wrapper (marker `gpu`); its CPU config test is in `make check` |
-| `tests/data/golden/aifs_t1tend2z_{ps,all,wc,wc_ps}.json` | the golden summaries |
+| `tests/data/golden/aifs_t1tend2z_{ps,all,wc,wc_ps}.json` | the golden summaries from H100 (GH200 reproduces them) |
+| `tests/data/golden/aifs_t1tend2z_{ps,all,wc,wc_ps}_mi300x.json` | the golden summaries from MI300X |
 | `configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
-| `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa H100 |
+| `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa GPU (H100 by default) |
 | `diagnostics/score_cycling.py` | scores a cycled run against ERA5 and the obs |
 | `diagnostics/compare_scores.py` | an experiment's scores vs its baseline (tables, intervals, figures); two golden summaries side by side |
 
@@ -61,14 +62,16 @@ The summary holds:
 
 ## Running it
 
-Run `check` and `regen` on an Ursa H100 or GH200: the golden files come
-from `u1-h100`, GH200 reproduces them, and an MI300x does not (see "Other
-GPUs").
+Run `check` and `regen` on an Ursa H100, GH200 or MI300X. There are two sets
+of golden files, and both modes use the set of the GPU they run on: the H100
+files (GH200 reproduces them) or the `_mi300x` files.
 
 ```
 sbatch slurm/run_golden_aifs_t1tend2z.sh check          # all variants, ~55 min
 sbatch slurm/run_golden_aifs_t1tend2z.sh check ps       # one variant
 sbatch slurm/run_golden_aifs_t1tend2z.sh regen [ps|all|wc|wc_ps] # an intended change: rewrite the golden file(s)
+# on an MI300X, any mode:
+sbatch -p u1-mi300x --gres=gpu:mi300x:1 -c 12 --mem=240g -A gsienkf -q gpuwf slurm/run_golden_aifs_t1tend2z.sh check
 ```
 
 It runs in the `aifs3-r2t1` venv, because T1-family checkpoints pickle
@@ -78,16 +81,24 @@ moved, with its golden and new values.
 **When to run it.** Run `check` on any PR that can change the numbers: the
 solver, the obs readers or QC, the AIFS backend, or the hydrostatic reset.
 If the change is intended, run `regen` and say in the PR what moved and
-why. The `ref` run below shows whether the change helps.
+why. The `ref` run below shows whether the change helps. An intended change
+moves both sets: `regen` once on H100 or GH200 and once on MI300X. If a PR
+rewrites only one set, say so in the PR; the other is stale until it is
+rewritten.
 
 ## Other GPUs: MI300X and GH200
 
-The golden files come from `u1-h100`. GH200 reproduces them bit for bit
-(`check all`, job 29171990), so `check` and `regen` run on `u1-h100` and
-`u1-gh` and refuse to run on any other GPU. `check --any-gpu` runs anyway,
-to measure the difference. On MI300X, 2127 values of `all` differ (job
-29171968): area means by ~1e-4 relative, and the analysis z500 rms error by
-at most 0.08 m in a region and 0.03 m globally.
+GH200 reproduces the H100 golden files bit for bit (`check all`, job
+29171990). MI300X does not, but it reproduces itself, so it has its own files,
+`aifs_t1tend2z_<variant>_mi300x.json`, compared to the same rtol 1e-6. Each
+carries a `generated_on` stamp (GPU, commit, Slurm job) that is not compared.
+They were made with main at 8c6e62e.
+
+`check --any-gpu` compares with the H100 files on any GPU, to measure the
+difference. On MI300X, 2127 values of `all` differ (job 29171968): area means
+by ~1e-4 relative, and the analysis z500 rms error by at most 0.08 m in a
+region and 0.03 m globally.
+
 The reference run and experiments can run on any of Ursa's GPU
 partitions. Override the launcher's `#SBATCH` lines, and
 `slurm/aifs3_env.sh` picks that partition's env:
