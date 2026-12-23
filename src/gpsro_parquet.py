@@ -3,7 +3,7 @@ partitioned `gpsro_parquet` archive
 (`<root>/year=YYYY/month=MM/day=DD/gdas.YYYYMMDD.tHHz.gpsro.parquet`, one
 candidate table per GDAS cycle; the `.refractivity` and `.profiles`
 companions are not read), with the read-time QC and observation errors of
-GDASApp's gnssro*.yaml.j2 (see docs/integrate_gpsro.md):
+GDASApp's gnssro*.yaml.j2 (see docs/integrate_multiple_parquetobs.md, "GPSRO"):
 
   - satellites: `satellites` are assimilated, `monitor_satellites` are read
     and simulated but get no weight (default: 768, which no GDASApp gnssro

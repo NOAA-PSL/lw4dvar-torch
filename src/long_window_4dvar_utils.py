@@ -873,7 +873,7 @@ def _validate_aircraft_config(exp, backend):
 
 
 # GPSRO bending angles (the gpsro_parquet archive -- see src/gpsro_parquet.py,
-# src/gpsro_operator.py and docs/integrate_gpsro.md). Read-time QC and
+# src/gpsro_operator.py and docs/integrate_multiple_parquetobs.md). Read-time QC and
 # errors as GDASApp gnssro*.yaml.j2 (in gpsro_parquet.py); the operator's
 # background-dependent QC as JEDI UFO GnssroBndNBAM and the GDASApp filters
 # Background Check RONBAM / RONBAMErrInflate (in the forward operator). The

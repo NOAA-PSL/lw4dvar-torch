@@ -486,7 +486,7 @@ exp:
     gpsro:
       enabled: False
       # GPSRO bending angles (src/gpsro_parquet.py, src/gpsro_operator.py;
-      # docs/integrate_gpsro.md), following GDASApp gnssro*.yaml.j2 and UFO
+      # docs/integrate_multiple_parquetobs.md), following GDASApp gnssro*.yaml.j2 and UFO
       # GnssroBndNBAM. Backends with t, q, z and surface pressure on
       # pressure levels (not graphcast). Every model level enters the
       # operator: an exponential-layer Abel integral of the model's own

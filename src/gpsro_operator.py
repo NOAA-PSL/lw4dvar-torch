@@ -1,6 +1,6 @@
 """Differentiable 1D GPS radio-occultation bending-angle forward operator,
 with the background-dependent quality control of JEDI UFO's GnssroBndNBAM
-operator and its GDASApp filters (see docs/integrate_gpsro.md).
+operator and its GDASApp filters (see docs/integrate_multiple_parquetobs.md, "GPSRO").
 
 H(x): the exponential-layer Abel integral of the add-amv-gpsro branch
 (`gpsro_operator.py` there, itself a PyTorch port of the long-window-4dvar
