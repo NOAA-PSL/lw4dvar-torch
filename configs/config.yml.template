@@ -345,7 +345,8 @@ exp:
       # scene_bc: './decoders/atms_scene_bc_2016_ch5-7.json'
       # varbc: online bias correction, estimated with the state and carried
       # from cycle to cycle (radiance_bias.py; docs/radiances.md). It adds to
-      # extra_bc / scene_bc if those are set. Predictors: 1, scan, scan2, clw
+      # extra_bc / scene_bc if those are set. Predictors: 1, scan, scan2, clw,
+      # si (ATMS scattering index: ice cloud, precipitation)
       # varbc: {anchor_channels: [10, 11, 12], predictors: ['1', scan, scan2], by_scene: True, timescale_days: 20, ridge_obs: 1000, lead_term: False}
       # sat_alias: {from: to} -- a satellite the decoder never saw is read
       # as its twin (sat_id indices of the decoder)
