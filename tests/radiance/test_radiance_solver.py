@@ -157,3 +157,30 @@ def test_weak_constraint_with_radiances(tmp_path, monkeypatch):
     saved = torch.load(utils._wc_file(exp, exp['date']), weights_only=False)
     assert all(float(c.norm()) > 0 for c in saved['corrections'])
     assert torch.count_nonzero(p.traj['zeta_best']) > 0
+
+
+def test_radiance_background_takes_the_carried_corrections(tmp_path, monkeypatch):
+    """The radiance O-B comes from the trajectory the minimization starts
+    from: with the previous cycle's weak-constraint corrections (#47)."""
+    p = RadProblem(tmp_path, bg_check=4.0)
+    p.exp['weak_constraint'] = {'every_hours': 12, 'learn_rate_factor': 0.5, 'weight_decay': 1e-3}
+    exp = {**copy.deepcopy(p.exp), **SOLVER, 'max_epoch': 1, 'path_output': str(tmp_path) + '/',
+           'cycle': True, 'dt_init': 12}
+    seen = []
+    real = utils.compute_ps_observation_hx
+
+    def spy(*a, **k):
+        seen.append(k.get('wc_state'))
+        return real(*a, **k)
+    monkeypatch.setattr(utils, 'compute_ps_observation_hx', spy)
+
+    def background(e):
+        utils.compute_optimal(e, p.model, p.state, p.verif_ic, p.psobs_traj, p.grid_interp, LOG,
+                              rad_trajs=p.rad_trajs)
+        return p.traj['background_hx']['model_equivalent'].copy(), e['wc_state']
+    plain, left = background(exp)
+    assert seen[0] is None
+    prev = {**left, 'date': utils.add_hours(exp['date'], -12), 'hours': [12, 24],
+            'corrections': 0.3 * torch.ones((2,) + tuple(left['corrections'].shape[1:]))}
+    carried, _ = background({**exp, 'wc_state': prev})
+    assert seen[1] is not None and not np.array_equal(plain, carried)
