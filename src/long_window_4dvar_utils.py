@@ -2633,6 +2633,30 @@ def _setup_aircraft_bias(exp, traj, bias_cfg, tail, rate, logger):
                     f"({bias_cfg.get('hessian_factor_source', 'unresolved: 1')})")
 
 
+def _refresh_aircraft_bias(exp, aircraft_traj, logger):
+    """Recount the VarBC window (`aircraft_traj['bias_t']`) after the first
+    background pass: `_setup_aircraft_bias` ran at read time, before the
+    below-surface check rejected obs (`mask_t`) and inflated their errors
+    (`error_t`), so its obs counts, Hessian and update flags included obs
+    that are never assimilated, with their pre-inflation errors. The tails,
+    their indices and priors stay as they are (the background pass already
+    used them for the corrected innovation)."""
+    bias_t = aircraft_traj.get('bias_t')
+    if bias_t is None:
+        return
+    import aircraft_bias
+    window = bias_t['window']
+    n_before, update_before = int(window['n_obs'].sum()), int(window['update'].sum())
+    aircraft_bias.refresh_window(window, exp.get('aircraft_bias_correction') or {},
+                                 aircraft_traj['mask_t'].detach().cpu().numpy(),
+                                 aircraft_traj['error_t'].detach().cpu().numpy())
+    bias_t['update'] = torch.as_tensor(window['update'], device=bias_t['update'].device)
+    if logger is not None:
+        logger.info(f"aircraft bias correction after the below-surface check: {int(window['n_obs'].sum())} "
+                    f"t obs on a tail (was {n_before}), {int(window['update'].sum())} tails to update "
+                    f"(was {update_before})")
+
+
 # ---------------------------------------------------------------------------
 # forward operator (station-elevation surface pressure) + QC
 # ---------------------------------------------------------------------------
@@ -4391,6 +4415,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             }
         if aircraft_traj.get('below_surface') is not None:
             _log_aircraft_below_surface(aircraft_traj, logger)
+            _refresh_aircraft_bias(exp, aircraft_traj, logger)
 
     jb_op = get_jb_operator(exp, model, logger) if exp.get('jb_samples') else None
     jb_weight = float(exp.get('jb_weight', 1.0))

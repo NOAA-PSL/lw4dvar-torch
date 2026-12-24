@@ -667,6 +667,16 @@ observations:
   A = 1 / (1/V + f H), H = sum over its obs of p_k^2 / error^2 (the
   diagonal of H^T R^-1 H); A = 1e4 where H = 0 (e.g. the rate terms of a
   tail with only 3xx reports). f is the overlap correction below.
+- **Which obs count.** The usable t obs and their errors after the
+  below-surface check (`below_surface`), as UFO's VarBC counts only obs
+  that pass the filters, with their final errors. The tables are built at
+  read time (`get_aircraft`) and recounted after the first background pass
+  (`_refresh_aircraft_bias` -> `aircraft_bias.refresh_window`): n, H, the
+  update flags and A, keeping the tails and priors. A tail left with no
+  usable obs is not updated and its state entry stays as it was. The log
+  shows `aircraft bias correction after the below-surface check: ...`.
+  The live background check is not part of the count (it can change every
+  epoch).
 
 **Overlap correction (`hessian_factor`).** This solver's windows overlap
 (120 h windows cycled every 6 h: each ob is in ~20 windows), so the
@@ -725,7 +735,7 @@ variances squared), so the variance keys mean the same as in GDASApp.
 | config | `_validate_aircraft_config`, `_resolve_aircraft_bias_hessian_factor` | `aircraft_bias.validate_config`; requires temperature; resolves `hessian_factor` and `hessian_factor_source` |
 | restart | `get_input` | on a restart sets `exp['aircraft_bias_restart_file'] = rpath + <date>_aircraft_bias_<ic_suffix>.json` |
 | read | `src/aircraft_parquet.py` `load_aircraft_parquet` | per point `altitude_rate` (NaN where none) and `bias_tail` (`aircraft_bias.tail_keys`: stripped SID, '' = none) |
-| tables | `get_aircraft` -> `_setup_aircraft_bias` | first window of the run: `aircraft_bias.initial_state` (restart file, which must exist, else `init_file`, else zeros) into `exp['_aircraft_bias_state']`; every window: `aircraft_bias.build_window` (tails, predictors, prior beta, V, A, H, update flags), the x1.5 applied to `error_t`, tables installed as `traj['bias_t']` |
+| tables | `get_aircraft` -> `_setup_aircraft_bias` | first window of the run: `aircraft_bias.initial_state` (restart file, which must exist, else `init_file`, else zeros) into `exp['_aircraft_bias_state']`; every window: `aircraft_bias.build_window` (tails, predictors, prior beta, V, A, H, update flags), the x1.5 applied to `error_t`, tables installed as `traj['bias_t']`; after the first background pass `_refresh_aircraft_bias` recounts n, H, the update flags and A without the obs the below-surface check rejected, with its inflated errors |
 | operator | `_aircraft_t_bias`, `_compute_aircraft_observation_diagnostics_at_time` | bias per point, subtracted from the t innovation before the background check and Jo; recorded as `bias` for the diagnostics |
 | minimize | `compute_optimal` | beta = a second AdamW parameter group (`learn_rate`, no weight decay, not gradient-clipped); frozen tails held at the prior with `torch.where`; J_beta added to the loss and logged per epoch as `J_aircraft_bias` in `<date>_loss_latent_*.json`; the best epoch's beta kept with the best increment |
 | finish | `_finish_aircraft_bias` | best beta -> analysis coefficients; `aircraft_bias.update_state` (coefficients of updated tails, A and n of every tail seen); `aircraft_bias.save_state`; one-line log summary. No improving epoch: the state is left unchanged |

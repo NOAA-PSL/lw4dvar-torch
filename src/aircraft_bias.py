@@ -284,44 +284,63 @@ def build_window(state, cfg, tail, rate, usable_t, error_t):
         tail_idx[pos] = index.get(tail[pos], -1)
     pred = predictors(rate, cfg)
     n_pred = pred.shape[-1]
-    used = (tail_idx >= 0) & usable_t
-    n_obs = np.bincount(tail_idx[used], minlength=len(tails))
-    err = np.asarray(error_t, dtype=np.float64)[used]
-    hessian = np.zeros((len(tails), n_pred))
-    np.add.at(hessian, tail_idx[used], pred[used] ** 2 / (err ** 2)[:, None])
-    # None only where load_config did not resolve it (direct callers/tests)
-    hessian *= 1.0 if cfg['hessian_factor'] is None else cfg['hessian_factor']
     beta_prior = np.zeros((len(tails), n_pred))
     for t, i in index.items():
         entry = state.get(t)
         if entry is not None:
             beta_prior[i] = entry['coef']
     V, A_carried = prior_variances(state, tails, cfg)
-    update = n_obs > cfg['minimal_required_obs_number']
-    A = A_carried.copy()
-    with np.errstate(divide='ignore'):
-        A_new = np.where(hessian > 0, 1.0 / (1.0 / V + hessian), cfg['largest_analysis_variance'])
-    A[update] = A_new[update]
-    return {
+    window = {
         'tails': tails,
         'tail_idx': tail_idx,
         'predictors': pred,
-        'n_obs': n_obs,
-        'update': update,
         'beta_prior': beta_prior,
         'prior_variance': V,
         'carried_variance': A_carried,
-        'analysis_variance': A,
-        'hessian': hessian,
     }
+    refresh_window(window, cfg, usable_t, error_t)
+    return window
+
+
+def refresh_window(window, cfg, usable_t, error_t):
+    """(Re)compute a window's `n_obs`, `hessian`, `update` and
+    `analysis_variance` in place from the t obs usable NOW (`usable_t`) and
+    their errors (`error_t`), keeping its tails, indices and priors.
+    build_window calls it with the read-time usable obs; the solver calls it
+    again after the first background pass, once the below-surface check
+    has rejected and inflated obs (UFO's VarBC counts only the obs that
+    pass the filters, with their final errors). A tail left with no usable
+    obs gets n_obs 0: not updated, and `update_state` leaves its entry as
+    it was, as for a tail absent from the window."""
+    tail_idx = window['tail_idx']
+    pred = window['predictors']
+    usable_t = np.asarray(usable_t, dtype=bool)
+    n_tail, n_pred = len(window['tails']), pred.shape[-1]
+    used = (tail_idx >= 0) & usable_t
+    n_obs = np.bincount(tail_idx[used], minlength=n_tail)
+    err = np.asarray(error_t, dtype=np.float64)[used]
+    hessian = np.zeros((n_tail, n_pred))
+    np.add.at(hessian, tail_idx[used], pred[used] ** 2 / (err ** 2)[:, None])
+    # None only where load_config did not resolve it (direct callers/tests)
+    hessian *= 1.0 if cfg['hessian_factor'] is None else cfg['hessian_factor']
+    V = window['prior_variance']
+    update = n_obs > cfg['minimal_required_obs_number']
+    A = window['carried_variance'].copy()
+    with np.errstate(divide='ignore'):
+        A_new = np.where(hessian > 0, 1.0 / (1.0 / V + hessian), cfg['largest_analysis_variance'])
+    A[update] = A_new[update]
+    window.update({'n_obs': n_obs, 'update': update, 'analysis_variance': A, 'hessian': hessian})
+    return window
 
 
 def update_state(state, window, beta, date):
-    """New state after one window: every tail seen takes its analysis
-    variance and this window's n_obs; updated tails also take `beta`
+    """New state after one window: every tail seen (n_obs > 0) takes its
+    analysis variance and this window's n_obs; updated tails also take `beta`
     (n_tail, n_pred, raw units), the rest keep their coefficients."""
     out = {t: dict(entry) for t, entry in state.items()}
     for i, t in enumerate(window['tails']):
+        if window['n_obs'][i] == 0:      # no usable obs left (refresh_window): not seen
+            continue
         entry = out.get(t, {'coef': [0.0] * beta.shape[1], 'n_updates': 0, 'last_update': None})
         entry['n_obs'] = int(window['n_obs'][i])
         entry['analysis_variance'] = [float(v) for v in window['analysis_variance'][i]]

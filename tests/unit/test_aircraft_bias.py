@@ -101,6 +101,59 @@ def test_unusable_points_do_not_create_or_count_tails():
     assert w['tail_idx'].tolist() == [[0, -1]]
 
 
+def test_refresh_window_counts_only_the_obs_still_usable():
+    # Jeff's review of #49: the counts and Hessian must leave out obs the
+    # below-surface check rejects, and use the errors after its inflation.
+    c = cfg(minimal_required_obs_number=2)
+    tail = np.array([['A', 'A', 'A', 'B']], dtype=object)
+    rate = np.array([[0., 10., 0., 0.]])
+    w = ab.build_window({}, c, tail, rate, np.ones((1, 4), bool), np.full((1, 4), 2.))
+    assert w['n_obs'].tolist() == [3, 1] and w['update'].tolist() == [True, False]
+    # A's third ob rejected, its second inflated to 4 K; B's only ob rejected
+    usable = np.array([[True, True, False, False]])
+    error = np.array([[2., 4., 2., 2.]])
+    ab.refresh_window(w, c, usable, error)
+    assert w['tails'] == ['A', 'B'] and w['tail_idx'].tolist() == [[0, 0, 0, 1]]   # kept
+    assert w['n_obs'].tolist() == [2, 0]
+    assert w['update'].tolist() == [False, False]       # A: 2 <= 2 now
+    f = c['hessian_factor'] if c['hessian_factor'] is not None else 1.0
+    np.testing.assert_allclose(w['hessian'][0], f * np.array([1 / 4 + 1 / 16, 100 / 16, 100 ** 2 / 16]))
+    np.testing.assert_allclose(w['hessian'][1], 0.)
+    np.testing.assert_allclose(w['analysis_variance'], w['carried_variance'])   # none updated
+    # nothing rejected or inflated: the same tables as build_window's
+    w2 = ab.build_window({}, c, tail, rate, np.ones((1, 4), bool), np.full((1, 4), 2.))
+    ref = {k: np.copy(w2[k]) for k in ('n_obs', 'update', 'hessian', 'analysis_variance')}
+    ab.refresh_window(w2, c, np.ones((1, 4), bool), np.full((1, 4), 2.))
+    for k, v in ref.items():
+        np.testing.assert_array_equal(w2[k], v)
+
+
+def test_update_state_skips_a_tail_left_without_obs():
+    window = {'tails': ['A', 'B'], 'n_obs': np.array([5, 0]), 'update': np.array([True, False]),
+              'analysis_variance': np.array([[0.1, 0.2, 0.3], [9., 9., 9.]])}
+    state = {'B': {'coef': [0.2, 0., 0.], 'analysis_variance': [1., 1., 1.], 'n_updates': 1,
+                   'last_update': '2015-01-01T00', 'n_obs': 9}}
+    new = ab.update_state(state, window, np.zeros((2, 3)), '2015-01-01T06')
+    assert new['B'] == state['B']          # as if absent from the window
+    new = ab.update_state({}, window, np.zeros((2, 3)), '2015-01-01T06')
+    assert set(new) == {'A'}
+
+
+def test_solver_recount_after_the_below_surface_check():
+    import torch
+    import long_window_4dvar_utils as utils
+    c = cfg(minimal_required_obs_number=1)
+    tail = np.array([['A', 'A']], dtype=object)
+    window = ab.build_window({}, c, tail, np.zeros((1, 2)), np.ones((1, 2), bool), np.ones((1, 2)))
+    traj = {'bias_t': {'window': window, 'update': torch.tensor([True])},
+            'mask_t': torch.tensor([[True, False]]), 'error_t': torch.tensor([[1.5, 1.]])}
+    utils._refresh_aircraft_bias({'aircraft_bias_correction': c}, traj, utils.get_logger())
+    assert window['n_obs'].tolist() == [1]
+    assert traj['bias_t']['update'].tolist() == [False]
+    f = c['hessian_factor'] if c['hessian_factor'] is not None else 1.0
+    np.testing.assert_allclose(window['hessian'][0, 0], f / 1.5 ** 2)
+
+
 def test_update_state_and_roundtrip(tmp_path):
     c = cfg(minimal_required_obs_number=2)
     window = {'tails': ['A', 'B'], 'n_obs': np.array([5, 1]), 'update': np.array([True, False]),
