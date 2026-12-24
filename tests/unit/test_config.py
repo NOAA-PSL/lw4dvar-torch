@@ -64,6 +64,8 @@ def test_missing_file_returns_none(tmp_path):
     ({'observations': {'bogus': {}}}, "unknown keys \\['bogus'\\]"),
     ({'observations': {'psobs': {'bogus': 1}}}, 'observations.psobs has unknown keys'),
     ({'observations': {}}, 'observations.psobs.path is required'),
+    ({'observations': {'psobs': {'path': None}}}, 'observations.psobs.path is required'),
+    ({'observations': {'psobs': {'path': '  '}}}, 'observations.psobs.path is required'),
     ({'observations': {'psobs': {'path': './psobs'}, 'raobs': {'enabled': True, 'bogus': 1}}},
      'observations.raobs has unknown keys'),
     ({'model_backend': 'fcn3', 'observations': {'psobs': {'path': './psobs'}, 'raobs': {'enabled': True}}},
@@ -454,7 +456,8 @@ def test_observations_aircraft_disabled_by_default(tmp_path):
 
 
 @pytest.mark.parametrize('aircraft, backend, match', [
-    ({'path': None}, 'aifs', None),
+    ({'path': None}, 'aifs', 'aircraft.path is required'),     # explicit null (or a bare `path:`)
+    ({'path': ''}, 'aifs', 'aircraft.path is required'),
     ({}, 'fcn3', 'only supported for model_backend'),
     ({'path': './psobs'}, 'aifs', 'acft_profiles parquet archive, not the psobs'),
     ({'variables': ['pressure']}, 'aifs', 'subset of'),
@@ -493,14 +496,14 @@ def test_observations_aircraft_disabled_by_default(tmp_path):
      'aifs', "needs 'temperature'"),
 ])
 def test_observations_aircraft_invalid_rejected(tmp_path, aircraft, backend, match):
-    if 'path' in aircraft and aircraft['path'] is None:
-        path = write_config(tmp_path, observations={
-            'psobs': {'path': './psobs'}, 'aircraft': {'enabled': True}})
-        with pytest.raises(ValueError, match='aircraft.path is required'):
-            utils.load_config(path)
-        return
     with pytest.raises(ValueError, match=match):
         utils.load_config(_aircraft_config(tmp_path, backend=backend, **aircraft))
+
+
+def test_observations_aircraft_path_key_required(tmp_path):
+    path = write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'aircraft': {'enabled': True}})
+    with pytest.raises(ValueError, match='aircraft.path is required'):
+        utils.load_config(path)
 
 
 def test_observations_aircraft_bias_correction_off_by_default(tmp_path):

@@ -48,6 +48,10 @@ Archive facts this reader relies on (checked against the real archive,
   own model column at its own pressure (no merging of levels).
 """
 
+import os
+from datetime import timedelta
+from pathlib import Path
+
 import numpy as np
 
 import aircraft_bias
@@ -292,6 +296,34 @@ def error_inflation_factor(base, obs_type, pressure_hpa, quality, altitude_rate,
     return factor
 
 
+def _cycle_directories(directory, verification_times, time_tolerance_hours, logger=None):
+    """The cycle files to read for these slots: `common.cycle_directories`,
+    plus, for a slot whose window ends exactly on a cycle boundary (slot +
+    tolerance = cycle + 3h, e.g. a 00Z slot with a 3h tolerance), the next
+    cycle's file. Under the [-3h, +3h) rule an observation exactly on that
+    boundary is kept only from the next file, which `cycle_directories`
+    (ties toward the slot's own cycle) does not open. That extra file may be
+    missing (the archive's end): it is then skipped with a warning, while
+    every file `cycle_directories` asks for must still exist."""
+    paths = list(common.cycle_directories(directory, verification_times, time_tolerance_hours))
+    tolerance = timedelta(hours=float(time_tolerance_hours))
+    root = Path(os.path.expanduser(directory)).resolve()
+    for value in verification_times:
+        end = common.to_datetime(value) + tolerance
+        if end.hour % 6 != 3 or (end.minute, end.second, end.microsecond) != (0, 0, 0):
+            continue
+        cycle = end + timedelta(hours=_HALF_CYCLE_HOURS)
+        path = root / cycle.strftime('%Y-%m-%d') / cycle.strftime('%H')
+        if path in paths:
+            continue
+        if path.is_dir():
+            paths.append(path)
+        elif logger is not None:
+            logger.warning('aircraft: cycle directory for the window\'s closing boundary missing, skipped '
+                           '(expected at the archive\'s end): '+str(path))
+    return sorted(paths)
+
+
 def _nearest_slot(verification, times):
     """Index of the verification time nearest each of `times` (both
     datetime64[s]; `verification` sorted ascending), and the absolute
@@ -428,7 +460,7 @@ def load_aircraft_parquet(
     n_slots = len(verification)
 
     pieces = []
-    for cycle in common.cycle_directories(directory, verification_times, time_tolerance_hours):
+    for cycle in _cycle_directories(directory, verification_times, time_tolerance_hours, logger):
         cycle_time = np.datetime64(common.cycle_time_from_directory(cycle), 's')
         for prepbufr_class in prepbufr_classes:
             data = _read_cycle_class(cycle, prepbufr_class, variables)

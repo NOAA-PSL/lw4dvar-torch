@@ -474,7 +474,7 @@ exp:
       #  predictors: [constant, rate, rate2]
       #  minimal_required_obs_number: 20  # <= this many usable t obs in the window: applied, not updated
       #  variance_range: [1.0e-6, 10.]    # prior variance limits (raw units)
-      #  largest_analysis_variance: 1.0e4
+      #  largest_analysis_variance: 1.0e+4
       #  new_record_variance: null        # null: largest_analysis_variance
       #  inflation_ratio: 1.1
       #  inflation_ratio_small: 2.0       # tail with <= minimal_required_obs_number obs last time

@@ -535,6 +535,12 @@ _AIRCRAFT_CONFIG_KEYS = {
 }
 
 
+def _is_nonempty_path(value):
+    """An archive path from the config: a non-blank string. A missing key,
+    an explicit null (or a bare `path:`) and an empty string are not."""
+    return isinstance(value, str) and value.strip() != ''
+
+
 def _resolve_observations_config(exp):
     """Parse `exp['observations']` (the `psobs:`/`raobs:` blocks) into the
     flat `obspath`/`nobs_max`/`psobs_*`/`raobs_*`/`surface_pressure_error_std_hpa`
@@ -568,8 +574,9 @@ def _resolve_observations_config(exp):
     unknown_psobs = set(psobs) - set(_PSOBS_CONFIG_KEYS)
     if unknown_psobs:
         raise ValueError(f"exp.observations.psobs has unknown keys {sorted(unknown_psobs)}")
-    if 'path' not in psobs:
-        raise ValueError("exp.observations.psobs.path is required (the parquet archive root)")
+    if not _is_nonempty_path(psobs.get('path')):
+        raise ValueError("exp.observations.psobs.path is required (the parquet archive root), "
+                         f"got {psobs.get('path')!r}")
     for src_key, dst_key in _PSOBS_CONFIG_KEYS.items():
         if src_key in psobs:
             exp[dst_key] = psobs[src_key]
@@ -599,10 +606,10 @@ def _resolve_observations_config(exp):
         raise ValueError(f"exp.observations.aircraft has unknown keys {sorted(unknown_aircraft)}")
     exp['aircraft_enabled'] = bool(aircraft.get('enabled', False))
     if exp['aircraft_enabled']:
-        if 'path' not in aircraft:
+        if not _is_nonempty_path(aircraft.get('path')):
             raise ValueError(
                 "exp.observations.aircraft.path is required (the acft_profiles parquet archive root -- "
-                "not the psobs/raobs archive)")
+                f"not the psobs/raobs archive), got {aircraft.get('path')!r}")
         for src_key, dst_key in _AIRCRAFT_CONFIG_KEYS.items():
             if src_key in aircraft:
                 exp[dst_key] = aircraft[src_key]
@@ -3096,7 +3103,10 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
       - winds: WindsSPDBCheck (`wind_gross_check`, per-point
         `wind_gross_cgross_<base>`, NaN = type not checked): reject u where
         |u_o - u_b| > cgross * clamp(error_u, error_min, error_max) *
-        |u_o - u_b| / |V_o - V_b|, and likewise v.
+        |u_o - u_b| / |V_o - V_b|, and likewise v. Only where both
+        components are present and interpolated (a missing component is
+        stored as 0, which would make up a departure); the verdicts of the
+        background check above don't enter this.
     `frozen_qc`: use `aircraft_traj['bg_used'][base][oind]` (all checks
     resolved once against the background in `compute_optimal`) instead of
     recomputing them. `used` always also requires a finite H(x) and a
@@ -3111,6 +3121,7 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
     idx = aircraft_traj['interp_idx'][oind][None]   # (1, capacity, k)
     wts = aircraft_traj['interp_wts'][oind][None]
     results = {}
+    valid = {}
     for base in aircraft_traj['variables']:
         field = decoded[base]
         level = aircraft_traj['level_idx_'+base][oind][None]
@@ -3122,6 +3133,7 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
         observation = aircraft_traj['values_'+base][oind]
         interpolation_failed = ~torch.isfinite(model_obspace)
         used = aircraft_traj['mask_'+base][oind] & ~interpolation_failed
+        valid[base] = used
         safe_model_obspace = torch.where(interpolation_failed, torch.zeros_like(model_obspace), model_obspace)
         innovation = observation - safe_model_obspace
         if base == 't':
@@ -3149,13 +3161,14 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
         du = results['u'][0].detach()
         dv = results['v'][0].detach()
         residual = torch.sqrt(du * du + dv * dv)
+        pair = valid['u'] & valid['v']
         for base, own in (('u', du), ('v', dv)):
             cgross = aircraft_traj['wind_gross_cgross_'+base][oind].to(own.dtype)
             error = torch.clamp(results[base][2].to(own.dtype), min=gross['error_min'], max=gross['error_max'])
             # UFO: |own| > cgross * error * |own| / residual (no check where
             # cgross is NaN; never rejected where own == 0)
             limit = cgross * error * own.abs() / torch.where(residual > 0, residual, torch.ones_like(residual))
-            fails = torch.isfinite(cgross) & (own.abs() > limit)
+            fails = pair & torch.isfinite(cgross) & (own.abs() > limit)
             results[base][3] = results[base][3] & ~fails
 
     for base, entry in results.items():
@@ -3471,6 +3484,16 @@ def _apply_control_mask(state, keep_mask, ref_state, state_layout):
     raise ValueError(f"unknown state_layout {state_layout!r} (expected 'channels_first' or 'channels_last')")
 
 
+def _box_centre_cos(ilat, box_deg):
+    """cos(latitude) at the centre of latitude band `ilat` of `box_deg`-degree
+    boxes counted from 90S, with the band clipped at 90N: when box_deg does
+    not divide 180 the last band would run past the pole, and its unclipped
+    centre (110 for 80-degree boxes) has a negative cosine."""
+    south = -90.0 + ilat.to(torch.float32) * box_deg
+    north = torch.clamp(south + box_deg, max=90.0)
+    return torch.cos(torch.deg2rad(0.5 * (south + north)))
+
+
 def _obs_density_weights(used, lat, lon, box_deg):
     """Per-ob Jo weights that make one obs slot's Jo an area-weighted rather
     than an obs-weighted sum (exp['obs_density_box_deg']; ported from the
@@ -3497,7 +3520,7 @@ def _obs_density_weights(used, lat, lon, box_deg):
     ilon = torch.clamp(torch.floor(torch.remainder(lon, 360.0) / box_deg), 0, nlon_b - 1).to(torch.int64)
     box = ilat * nlon_b + ilon
     counts = torch.zeros(nlat_b * nlon_b, dtype=torch.float32, device=m.device).scatter_add_(0, box, m)
-    area = torch.cos(torch.deg2rad(-90.0 + (ilat.to(torch.float32) + 0.5) * box_deg))
+    area = _box_centre_cos(ilat, box_deg)
     w = m * area / torch.clamp(counts[box], min=1.0)
     return w * m.sum() / torch.clamp(w.sum(), min=1e-30)
 
@@ -3530,7 +3553,7 @@ def _level_density_weights(used, lat, lon, level, n_levels, box_deg):
     ilon = torch.clamp(torch.floor(torch.remainder(lon, 360.0) / box_deg), 0, nlon_b - 1).to(torch.int64)
     box = (ilat * nlon_b + ilon) * n_levels + level
     counts = torch.zeros(nlat_b * nlon_b * n_levels, dtype=torch.float32, device=m.device).scatter_add_(0, box, m)
-    area = torch.cos(torch.deg2rad(-90.0 + (ilat.to(torch.float32) + 0.5) * box_deg))
+    area = _box_centre_cos(ilat, box_deg)
     w = m * area / torch.clamp(counts[box], min=1.0)
     w = w * m.sum() / torch.clamp(w.sum(), min=1e-30)
     return w.reshape(shape)

@@ -98,6 +98,44 @@ def test_winds_spdb_check_skips_types_without_cgross():
     assert results['u'][3].item() and results['v'][3].item()
 
 
+@pytest.mark.parametrize('missing', ['mask', 'interpolation'])
+def test_winds_spdb_check_skips_incomplete_pairs(missing):
+    # u O-B 3 m/s; v missing (the reader stores it as 0) against a model v of
+    # 30 m/s. Counting that made-up 30 m/s departure in |V_o - V_b| would
+    # reject u (limit 7.5 x 1.4 x 3 / 30.1 = 1.0 < 3); with the pair
+    # incomplete there is no check, as for a missing component in UFO.
+    traj = _traj({'u': [13.], 'v': [0.]}, {'u': 1., 'v': 1.}, bases=('u', 'v'),
+                 wind_gross_check={'error_min': 1.4, 'error_max': 6.1},
+                 wind_gross_cgross_u=torch.tensor([[7.5]]), wind_gross_cgross_v=torch.tensor([[7.5]]))
+    model_v = torch.full((1, 1), 30., dtype=torch.float64)
+    if missing == 'mask':
+        traj['mask_v'] = torch.zeros(1, 1, dtype=torch.bool)
+    else:
+        model_v = torch.full((1, 1), float('nan'), dtype=torch.float64)
+    results = _run(traj, {'u': torch.full((1, 1), 10., dtype=torch.float64), 'v': model_v})
+    assert results['u'][3].item()
+    assert not results['v'][3].item()
+    # the same u with v present (O-B -30): the vector check applies and rejects u
+    traj['mask_v'] = torch.ones(1, 1, dtype=torch.bool)
+    results = _run(traj, {'u': torch.full((1, 1), 10., dtype=torch.float64),
+                          'v': torch.full((1, 1), 30., dtype=torch.float64)})
+    assert not results['u'][3].item()
+
+
+def test_winds_spdb_pair_ignores_background_check_verdicts():
+    # v fails its own background check (|O-B| 20 > 19 m/s), but it is present
+    # and interpolated, so it still enters |V_o - V_b| for u: with the vector
+    # departure 22.8, u's limit is 7.5 x 2 x 11/22.8 = 7.2 < 11, so u is rejected.
+    traj = _traj({'u': [11.], 'v': [20.]}, {'u': 2., 'v': 2.}, bases=('u', 'v'),
+                 bg_check_threshold_v=6.0, bg_check_absolute_v=19.0,
+                 wind_gross_check={'error_min': 1.4, 'error_max': 6.1},
+                 wind_gross_cgross_u=torch.tensor([[7.5]]), wind_gross_cgross_v=torch.tensor([[7.5]]))
+    results = _run(traj, {'u': torch.zeros(1, 1, dtype=torch.float64), 'v': torch.zeros(1, 1, dtype=torch.float64)})
+    expected = _winds_spdb_reference(11., 20., 0., 0., 2., 7.5)
+    assert expected == [True, True]
+    assert not results['u'][3].item() and not results['v'][3].item()
+
+
 def test_frozen_qc_uses_the_background_verdict():
     traj = _traj({'t': [0., 12.]}, {'t': 1.}, bg_check_threshold_t=8.0)
     background = torch.full((1, 2), 6., dtype=torch.float64)
