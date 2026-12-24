@@ -2384,8 +2384,9 @@ def _resolve_control_mask(model, exp, n_vars, device):
 def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, grid_interp,
                               interp_specs, step_start=0, raobs_traj=None, wc_state=None):
     """Evaluate a trajectory at every surface-pressure observation slot.
-    `wc_state` (an analysis under weak constraint, `exp['wc_state']`): the
-    model-error corrections added along the way (see `_wc_step`).
+    `wc_state` (under weak constraint: `exp['wc_state']` for an analysis, the
+    carried first guess for a background): the model-error corrections added
+    along the way (see `_wc_step`).
     Post-optimization diagnostics only -- no gradients anywhere here.
 
     Returns two output grids, or three when `raobs_traj` is not None.
@@ -3185,7 +3186,44 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
 
     device = input_encoded.state.device
 
-    # Background (uncorrected) H(x), evaluated ONCE here against
+    # control_variables mask, needed by the background pass below under weak constraint.
+    # n_vars's position in the packed state depends on model.state_layout
+    # (dim 1 for FCN3's 'channels_first', the trailing dim for AIFS's and
+    # Aurora's shared 'channels_last').
+    n_vars = (input_encoded.state.shape[1] if model.state_layout == 'channels_first'
+              else input_encoded.state.shape[-1])
+    keep_mask = _resolve_control_mask(model, exp, n_vars, device)
+
+    # weak constraint (exp.weak_constraint): one latent model-error correction
+    # per correction hour, injected like the window-start increment (see
+    # _resolve_weak_constraint). When cycling, the first guess is the previous
+    # cycle's corrections moved to the same valid times. Built before the
+    # background pass, which carries it: the background is the trajectory the
+    # minimization starts from.
+    timestep_h = int(round(model.timestep.total_seconds() / 3600))
+    wc_hours = _resolve_weak_constraint(exp, exp['n_verif'] * exp['dt_verif'] // timestep_h, timestep_h)
+    wc_steps = _wc_steps(wc_hours, timestep_h)
+    prev_wc = exp.get('wc_state')
+    exp['wc_state'] = None
+    eta = eta_best = eta_first_guess = background_wc = None
+    if wc_hours:
+        if model.increment_at_start:
+            raise ValueError('weak_constraint is not supported for backends with increment_at_start')
+        eta = torch.zeros((len(wc_hours),) + tuple(model.latent_shape), device=device, requires_grad=True)
+        prev = _previous_wc_controls(exp, prev_wc, logger) if exp.get('cycle', False) else None
+        if prev is not None:
+            with torch.no_grad():
+                eta.copy_(_shift_wc_controls(prev[0].to(device=device, dtype=eta.dtype), list(prev[1]),
+                                             wc_hours, int(exp['dt_init'])))
+            logger.info('weak_constraint: first guess = previous cycle\'s corrections shifted '
+                        f"{exp['dt_init']} h, rms " + ', '.join(
+                            f'{h} h {eta[k].pow(2).mean().sqrt().item():.4g}' for k, h in enumerate(wc_hours)))
+        eta_first_guess = eta.detach().clone()
+        if prev is not None:       # else the first guess is zero: a plain advance
+            background_wc = _wc_state(wc_hours, wc_steps, eta_first_guess, latent_scale, keep_mask, exp['date'])
+
+    # Background H(x) -- no window-start increment, but under weak constraint
+    # WITH the carried corrections -- evaluated ONCE here against
     # input_encoded -- always needed, regardless of frozen_qc below,
     # since save_trajectory_diagnostics reuses it (via 'background_hx')
     # instead of recomputing this same no-grad pass a second time, for its
@@ -3228,7 +3266,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     model._prime_noise()  # no-op for AIFS
     background_hx, background_model_trajectory, raobs_background_hx = compute_ps_observation_hx(
         model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-        raobs_traj=raobs_traj,
+        raobs_traj=raobs_traj, wc_state=background_wc,
     )
     psobs_traj['background_hx'] = background_hx
     psobs_traj['background_model_trajectory'] = background_model_trajectory
@@ -3260,14 +3298,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
 
     # control_variables: restrict which packed-state columns the increment may
     # modify at the injection step (see _resolve_control_mask /
-    # compute_loss_4dvar). `ref_state1` -- the detached uncorrected first-step
-    # forecast the masked-out columns revert to -- is built once here.
-    # n_vars's position in the packed state depends on model.state_layout
-    # (dim 1 for FCN3's 'channels_first', the trailing dim for AIFS's and
-    # Aurora's shared 'channels_last').
-    n_vars = (input_encoded.state.shape[1] if model.state_layout == 'channels_first'
-              else input_encoded.state.shape[-1])
-    keep_mask = _resolve_control_mask(model, exp, n_vars, device)
+    # compute_loss_4dvar; resolved above, for the background pass). `ref_state1`
+    # -- the detached uncorrected first-step forecast the masked-out columns
+    # revert to -- is built once here.
     ref_state1 = None
     if keep_mask is not None:
         n_ctl = int(keep_mask.sum())
@@ -3339,31 +3372,10 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                     f"tendency penalty (per-level std normalized, area grid mean)")
         jcz_ref = (areaw / areaw.sum(), jcz_factor)
 
-    # weak constraint (exp.weak_constraint): one latent model-error correction
-    # per correction hour, injected like the window-start increment (see
-    # _resolve_weak_constraint). When cycling, the first guess is the previous
-    # cycle's corrections moved to the same valid times. Their penalty is their own
-    # AdamW weight decay, as the increment's is without jb_samples.
-    timestep_h = int(round(model.timestep.total_seconds() / 3600))
-    wc_hours = _resolve_weak_constraint(exp, exp['n_verif'] * exp['dt_verif'] // timestep_h, timestep_h)
-    wc_steps = _wc_steps(wc_hours, timestep_h)
-    prev_wc = exp.get('wc_state')
-    exp['wc_state'] = None
-    eta = eta_best = eta_first_guess = None
+    # weak constraint: the corrections are their own parameter group; their penalty
+    # is its AdamW weight decay, as the increment's is without jb_samples.
     param_groups = [{'params': [control]}]
     if wc_hours:
-        if model.increment_at_start:
-            raise ValueError('weak_constraint is not supported for backends with increment_at_start')
-        eta = torch.zeros((len(wc_hours),) + tuple(model.latent_shape), device=device, requires_grad=True)
-        prev = _previous_wc_controls(exp, prev_wc, logger) if exp.get('cycle', False) else None
-        if prev is not None:
-            with torch.no_grad():
-                eta.copy_(_shift_wc_controls(prev[0].to(device=device, dtype=eta.dtype), list(prev[1]),
-                                             wc_hours, int(exp['dt_init'])))
-            logger.info('weak_constraint: first guess = previous cycle\'s corrections shifted '
-                        f"{exp['dt_init']} h, rms " + ', '.join(
-                            f'{h} h {eta[k].pow(2).mean().sqrt().item():.4g}' for k, h in enumerate(wc_hours)))
-        eta_first_guess = eta.detach().clone()
         wc_cfg = exp['weak_constraint']
         param_groups.append({'params': [eta], 'lr': lr * float(wc_cfg.get('learn_rate_factor', 1.0)),
                              'weight_decay': float(wc_cfg.get('weight_decay', exp['weight_decay']))})
