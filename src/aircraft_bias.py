@@ -215,21 +215,23 @@ def save_state(path, state, cfg, date):
 
 
 def initial_state(cfg, restart_file=None, logger=None):
-    """Coefficients for the first cycle of a run: the previous run's file on
-    a restart (if it exists), else `init_file`, else none (cold start)."""
+    """Coefficients for the first cycle of a run: on a restart the previous
+    run's file, which must exist (as the weak-constraint corrections file
+    must, `load_wc_state`): a missing one would silently restart the bias
+    from scratch; else `init_file`; else none (cold start)."""
     for path, what in ((restart_file, 'restart'), (cfg.get('init_file'), 'init_file')):
         if not path:
             continue
-        if os.path.exists(path):
-            state = load_state(path, cfg)
-            if logger is not None:
-                logger.info(f'aircraft bias correction: {len(state)} tails from {what} {path}')
-            return state
-        if what == 'init_file':
+        if not os.path.exists(path):
+            if what == 'restart':
+                raise FileNotFoundError(
+                    f'aircraft bias correction restart: no coefficients file {path} (the restart date\'s '
+                    '<date>_aircraft_bias_<ic_suffix>.json in rpath)')
             raise FileNotFoundError(f"observations.aircraft.bias_correction.init_file {path} not found")
+        state = load_state(path, cfg)
         if logger is not None:
-            logger.warning(f'aircraft bias correction: restart file {path} not found -- '
-                           f'starting from init_file or zero coefficients')
+            logger.info(f'aircraft bias correction: {len(state)} tails from {what} {path}')
+        return state
     if logger is not None:
         logger.info('aircraft bias correction: cold start (zero coefficients)')
     return empty_state()

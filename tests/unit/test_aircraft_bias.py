@@ -137,8 +137,12 @@ def test_initial_state_order(tmp_path):
     ab.save_state(restart, {'R': entry}, c, 'x')
     ab.save_state(init, {'I': entry}, c, 'x')
     assert set(ab.initial_state(cfg(init_file=init), restart)) == {'R'}
-    assert set(ab.initial_state(cfg(init_file=init), str(tmp_path / 'missing.json'))) == {'I'}
+    assert set(ab.initial_state(cfg(init_file=init), None)) == {'I'}
     assert ab.initial_state(c, None) == {}
+    # a restart's file must exist: no silent fall back to init_file or zeros
+    for c_restart in (c, cfg(init_file=init)):
+        with pytest.raises(FileNotFoundError, match='restart'):
+            ab.initial_state(c_restart, str(tmp_path / 'missing.json'))
     with pytest.raises(FileNotFoundError):
         ab.initial_state(cfg(init_file=str(tmp_path / 'missing.json')), None)
 
