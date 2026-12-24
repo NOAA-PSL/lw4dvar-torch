@@ -223,7 +223,16 @@ The departures are whitened with the Cholesky factor of C′, so the term is r�
 | z500 RMSE vs ERA5, global, change from no radiances | | −22.2% | −23.1% | −23.3% |
 | t50 RMSE vs ERA5, tropics, change from no radiances | | +16.6% | +11.9% | +9.3% |
 
-The cost is in the stratosphere outside the tropics: the 120 h fit to radiosonde temperatures above 100 hPa is 2.1% worse globally than with the H2iRZ settings.
+All of January 2015 (124 cycles from a fresh start) confirms it:
+
+| 2015-01-01 to 01-31 | no radiances | H2iRZ settings | this configuration |
+| --- | --- | --- | --- |
+| T at 70 hPa minus ERA5, 7.5°S–7.5°N, from 01-04 (K) | +0.93 | −1.00 | +0.30 |
+| z500 RMSE vs ERA5, global, change from no radiances | | −27.5% | −28.1% |
+| t50 RMSE vs ERA5, tropics, change from no radiances | | +12.5% | +9.7% |
+| ps O−B at 120 h (obs not yet assimilated), global, change from no radiances | | +3.6% | +2.6% |
+
+The cost is in the stratosphere outside the tropics: the 120 h fit to radiosonde temperatures above 100 hPa is 1.8% worse globally than with the H2iRZ settings (2.7% in the NH). The configuration was chosen on the first 10 days of the same month; 11–31 January alone gives the same picture, but no other season has been run. Record: `frolovsa/pr41-golden-2015` in lw4dvar-torch-experiments.
 
 ### How H2iRZ was built
 
@@ -317,7 +326,7 @@ The file's attributes record the bundle, channel sets, scenes, `huber_c` and the
 - **Training period and test period.** A decoder must not be scored on months it was trained on. The 2015–16 IASI and AMSU-A decoders exclude only Jan–Feb 2015, so runs from March to June 2015 overlap their training data. The release manifest lists each decoder's training and held-out months. Before choosing a test period, always check the manifest and pick months outside the decoder's training data.
 - **New satellites.** A satellite the decoder never saw can only be mapped to a similar one with `sat_alias`. How much accuracy that costs has not been measured yet (open question).
 - **Bias tables are tied to one decoder and one model.** `extra_bc`, `scene_bc`, `oberr_table` and `corr_r` are fitted for one decoder against ERA5 (the release's against T1's training zarr, i.e. ERA5 on the 37 levels T1 and T2 share). They have not been refit for T2; changing the decoder, or a model whose state differs from ERA5 by more than T1's, means refitting them (radianced `scripts/lw4dvar_tables/`).
-- **Stratosphere.** With the channels above left out, radiances add little there, and tropical t50 is still worse than without radiances. Using them again needs a bias estimate that follows their bias in space and time.
+- **Stratosphere.** With the channels above left out, radiances add little there, and t50 in the tropics and the NH is still worse than without radiances. Using them again needs a bias estimate that follows their bias in space and time.
 
 ## Tests
 
