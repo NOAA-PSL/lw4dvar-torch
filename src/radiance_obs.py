@@ -65,6 +65,7 @@ CONFIG_KEYS = (
 )
 
 _DATE_FMT = '%Y-%m-%dT%H'
+EXTRA_BC_MAX_DAYS = 7   # an extra_bc table is not used further than this from its days
 
 
 def _add_hours(date_str, hours):
@@ -306,7 +307,8 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
 def _apply_extra_bc(traj, path, slot_days, counts, logger):
     """Decoder-bias table (radianced scripts/lw4dvar_tables/make_extra_bc.py):
     y -= b(channel, latitude band, day), the day nearest each slot's; only
-    the table's channels change."""
+    the table's channels change. A slot more than EXTRA_BC_MAX_DAYS from the
+    table's nearest day is an error."""
     with open(path) as fh:
         xb = json.load(fh)
     days = [datetime.strptime(d, '%Y%m%d') for d in xb['days']]
@@ -317,6 +319,9 @@ def _apply_extra_bc(traj, path, slot_days, counts, logger):
             continue
         day = datetime.strptime(day, '%Y%m%d')
         k = min(range(len(days)), key=lambda i: abs((days[i] - day).days))
+        if abs((days[k] - day).days) > EXTRA_BC_MAX_DAYS:
+            raise ValueError(f"{traj['sensor']} extra_bc {path} covers {xb['days'][0]} to {xb['days'][-1]}: "
+                             f"no day within {EXTRA_BC_MAX_DAYS} days of {day:%Y%m%d}")
         lat = traj['lat'][j, :n]
         for ib, (lo, hi) in enumerate(xb['bands']):
             m = (lat >= lo) & ((lat < hi) | (hi >= 90))

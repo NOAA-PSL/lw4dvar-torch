@@ -342,7 +342,7 @@ exp:
       # subtracted from y at read time
       # extra_bc: './decoders/atms_extra_bc_ch10-13.json'
       # scene_bc: static per-scene decoder bias (scene_bc.py table)
-      # scene_bc: './decoders/atms_scene_bc_ch5-7.json'
+      # scene_bc: './decoders/atms_scene_bc_2016_ch5-7.json'
       # sat_alias: {from: to} -- a satellite the decoder never saw is read
       # as its twin (sat_id indices of the decoder)
       # sat_alias: {2: 1}

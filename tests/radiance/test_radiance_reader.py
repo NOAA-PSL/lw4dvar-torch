@@ -160,6 +160,14 @@ def test_extra_bc_subtracts_the_band_bias(tmp_path):
     assert torch.allclose(d[8][v[8]][:, [2, 4]], torch.tensor(9.0))
 
 
+def test_extra_bc_rejects_a_date_its_table_does_not_cover(tmp_path):
+    table = {'channels': [3], 'bands': [[-90, 90]], 'days': ['20141201', '20141220'], 'bc': [[[1.0]], [[1.0]]]}
+    path = tmp_path / 'xbc.json'
+    path.write_text(json.dumps(table))
+    with pytest.raises(ValueError, match='covers 20141201 to 20141220: no day within 7 days'):
+        _read(tmp_path / 'a', extra_bc=str(path))
+
+
 def test_scene_bc_subtracts_the_fitted_bias(tmp_path):
     import scene_bc as sbc
     base, _, _ = _read(tmp_path / 'a', sensor='amsua')

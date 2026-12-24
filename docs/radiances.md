@@ -140,7 +140,7 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | `corr_r_masked` | False | Correlated R restricted to each ob's own channels (IASI). |
 | `corr_cond_max` | 50 | Recondition each correlation matrix to this condition number. |
 | `corr_r_window` | False | A separate correlated-R block for the window channels. |
-| `extra_bc` | — | Decoder-bias table b(channel, latitude band, day), subtracted from y\_o − BC. |
+| `extra_bc` | — | Decoder-bias table b(channel, latitude band, day), subtracted from y\_o − BC. An error more than 7 days from the table's days. |
 | `scene_bc` | — | Per-scene bias correction table. |
 
 Two options of the research branch are not here: the scattering screen (`si_screen`, neutral in the H2 ladder below) and decoders on model layers (rejected at read time).
@@ -209,7 +209,25 @@ The departures are whitened with the Cholesky factor of C′, so the term is r�
 
 ## Design choices and the experiments behind them
 
-The candidate is H2iRZ, the research branch's best cycled configuration on the T1 model; its radiance settings are the release's. They were built one change at a time on cycled T1 runs. The biggest single gain came from going from 30 to 77 IASI channels (z500 −4.6%, every variable 4–6% better); the scattering screen did nothing and was dropped.
+**The configuration here is H2iRZ without its stratospheric channels.** `configs/config_test_aifs_t1tend2z_radiances.yml` (golden variant `rad`) takes the H2iRZ settings described below, with three changes made on 2026-12-24:
+
+- ATMS 10–13 and the 36 IASI channels with at least half of their temperature sensitivity at 100 hPa and above are monitored, not assimilated.
+- No `extra_bc`. Its tables are 15-day means against ERA5 over the period being cycled, end on 2015-06-15, and would not exist in real time.
+- `scene_bc` on ATMS 5–7 is fitted on 2016 only, at all four times of day (`atms_scene_bc_2016_ch5-7.json`), so it can be used for any month of 2015.
+
+*Why.* Cycled every 6 h from 2015-01-01, the H2iRZ set made the equator too cold at 70 hPa, by 2 to 3 K in places. The bias of these channels against the decoder on ERA5 varies by latitude and longitude inside the tropics and from month to month: static corrections fitted on other months (latitude, scene, air mass) removed only 2–7% of it. The channels also see layers too thick to resolve the alternating errors that grow. Ten-day runs, T1-TEND2Z (the last two without `extra_bc` and with the 2016 `scene_bc`):
+
+| 2015-01-01 to 01-10 | no radiances | H2iRZ settings | 4 × σ on these channels | without them |
+| --- | --- | --- | --- | --- |
+| T at 70 hPa minus ERA5, 7.5°S–7.5°N, from 01-04 (K) | +0.70 | −1.00 | −0.39 | +0.18 |
+| z500 RMSE vs ERA5, global, change from no radiances | | −22.2% | −23.1% | −23.3% |
+| t50 RMSE vs ERA5, tropics, change from no radiances | | +16.6% | +11.9% | +9.3% |
+
+The cost is in the stratosphere outside the tropics: the 120 h fit to radiosonde temperatures above 100 hPa is 2.1% worse globally than with the H2iRZ settings.
+
+### How H2iRZ was built
+
+H2iRZ is the research branch's best cycled configuration on the T1 model, and "the candidate" in this section; its radiance settings are the release's. They were built one change at a time on cycled T1 runs. The biggest single gain came from going from 30 to 77 IASI channels (z500 −4.6%, every variable 4–6% better); the scattering screen did nothing and was dropped.
 
 **The H2 ladder** (each run adds one change to the previous; cycled daily, 151 cycles 2015-01-01 to 05-31; analysis RMSE vs the 37-level ERA5, change vs the previous run, negative = better):
 
@@ -262,8 +280,8 @@ The release's IASI configuration assimilates 77 of the 175 channels in GSI's rep
 channels plus the 58 channels that carry the most information by degrees of freedom for signal, with 11 in both sets.
 How they were chosen, and the decoder's accuracy on them, is in radianced `docs/lw4dvar_decoders.md`. IASI is used over open ocean only, on the channels
 GSI's cloud QC marks clear (NaN `yobc_*` elsewhere, which the background check rejects), with the masked correlated R
-(`corr_r_masked`), since the clear channels differ from ob to ob. The 77-channel list is the `assimilate_channels` of
-the IASI block in the experiment configs, matching the release's 77-channel `extra_bc` table.
+(`corr_r_masked`), since the clear channels differ from ob to ob. The configuration here assimilates 41 of the
+77 and monitors the other 36 (Design choices).
 
 ## Diagnostics
 
@@ -299,6 +317,7 @@ The file's attributes record the bundle, channel sets, scenes, `huber_c` and the
 - **Training period and test period.** A decoder must not be scored on months it was trained on. The 2015–16 IASI and AMSU-A decoders exclude only Jan–Feb 2015, so runs from March to June 2015 overlap their training data. The release manifest lists each decoder's training and held-out months. Before choosing a test period, always check the manifest and pick months outside the decoder's training data.
 - **New satellites.** A satellite the decoder never saw can only be mapped to a similar one with `sat_alias`. How much accuracy that costs has not been measured yet (open question).
 - **Bias tables are tied to one decoder and one model.** `extra_bc`, `scene_bc`, `oberr_table` and `corr_r` are fitted for one decoder against ERA5 (the release's against T1's training zarr, i.e. ERA5 on the 37 levels T1 and T2 share). They have not been refit for T2; changing the decoder, or a model whose state differs from ERA5 by more than T1's, means refitting them (radianced `scripts/lw4dvar_tables/`).
+- **Stratosphere.** With the channels above left out, radiances add little there, and tropical t50 is still worse than without radiances. Using them again needs a bias estimate that follows their bias in space and time.
 
 ## Tests
 
