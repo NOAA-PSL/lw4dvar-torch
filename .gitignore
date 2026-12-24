@@ -54,6 +54,8 @@ cover/
 # Long-cycle test
 configs/config*longcyc*.yml
 slurm/*longcyc*.sh
+configs/todelete
+slurm/todelete
 
 # Translations
 *.mo
