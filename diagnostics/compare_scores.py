@@ -44,7 +44,7 @@ UNITS = {'z500': 'm', 't850': 'K', 't250': 'K', 't50': 'K', 'q850': 'g/kg', 'u25
          'sp': 'hPa'}
 RAOB_UNITS = {'t': 'K', 'u': 'm/s', 'v': 'm/s', 'q': 'g/kg'}
 RAOB_LEVELS = (850, 500, 250, 100)
-COLORS = ('#4a4a4a', '#2a6fdb', '#d9822b', '#2e9e5b')   # baseline first
+COLORS = ('#4a4a4a', '#2a6fdb', '#d9822b', '#2e9e5b', '#a23b9e', '#c0392b')   # baseline first
 
 
 # ---------------------------------------------------------------- scores mode
