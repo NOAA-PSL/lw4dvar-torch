@@ -108,10 +108,10 @@ class RadProblem(Problem):
 
     def cost(self, increment, zeta=None):
         self.traj['zeta'] = zeta
-        J, _, _ = utils.compute_loss_4dvar(
+        J, *_ = utils.compute_loss_4dvar(
             self.model, increment, 1.0, self.state, self.verif_ic, self.psobs_traj, 1, self.exp,
             self.grid_interp, -1, self.interp_specs, self.keep_mask, self.ref_state1, self.jc_ref,
-            self.jcz_ref, self.raobs_traj, self.rad_trajs)
+            self.jcz_ref, raobs_traj=self.raobs_traj, rad_trajs=self.rad_trajs)
         return J
 
     def cost_and_grads(self, increment, zeta=None):

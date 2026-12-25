@@ -3094,7 +3094,11 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     # None when raobs is disabled, so existing psobs-only callers/golden
     # values are unaffected.
     Jraobs_np = np.array([j.item() for j in Jraobs]) if raobs_traj is not None else None
-    return J, Jol_np, Jraobs_np
+    # Per sensor in J, its per-slot Jo (the emissivity-control penalty Jz is
+    # not a slot term and is left out); None without radiances.
+    Jrad_np = None if rad_trajs is None else {
+        rad_traj['sensor']: np.array([float(j) for j in Jrad[k]]) for k, rad_traj in enumerate(rad_trajs)}
+    return J, Jol_np, Jraobs_np, Jrad_np
 
 
 _JB_CACHE = {}
@@ -3509,7 +3513,10 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         increment = control if jb_op is None else model.latent_from_grid(jb_op(control))
         wc = None if eta is None else {'step_index': {s: k for k, s in enumerate(wc_steps)},
                                        'scaled': eta / latent_scale, 'keep_mask': keep_mask}
-        loss, all_loss, all_loss_raobs = compute_loss_4dvar(model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp, print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, rad_loss, wc=wc)
+        loss, all_loss, all_loss_raobs, all_loss_rad = compute_loss_4dvar(
+            model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp,
+            print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref,
+            raobs_traj=raobs_traj, rad_trajs=rad_loss, wc=wc)
         if jb_op is not None:
             Jb = jb_weight * control.pow(2).sum()
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
@@ -3561,6 +3568,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             'loss': float(loss.item()),
             'all_loss': all_loss.tolist(),
             'all_loss_raobs': all_loss_raobs.tolist() if all_loss_raobs is not None else None,
+            'all_loss_rad': {k: v.tolist() for k, v in all_loss_rad.items()} if all_loss_rad is not None else None,
         })
         with open(json_file, 'w') as f:
             json.dump(history, f, indent=4)

@@ -319,6 +319,8 @@ Reading it:
 
 The file's attributes record the bundle, channel sets, scenes, `huber_c` and the window, so a file can be read on its own.
 
+The loss history (`<date>_loss_latent_<window>h<suffix>_<iterations>it.json`) has `all_loss_rad`: per epoch and per sensor in J, the radiance Jo of each obs slot, as `all_loss_raobs` has for radiosondes. The emissivity control's penalty is not in it. It is null without radiances.
+
 ## Known limits
 
 - **Learned Jacobians.** The decoder's q sensitivity is too large in places (ATMS 6–7: 2–8× CRTM's), hence the q detaching. Jacobian fine-tuning against torch-CRTM (the `jac` decoders) reduces this. Users should always use a `jac` decoder (Jacobian-tuned). What is left: K comes from clear-sky ocean only, so over land, snow and sea ice the Jacobian is not constrained.

@@ -38,14 +38,15 @@ def test_golden_configs_load(tmp_path, variant):
         utils.get_window(dict(loaded), name, loaded_windows)
 
 
+@pytest.mark.parametrize('case, sdate', [('jan2015', '2015-01-01T00'), ('may2015', '2015-05-01T00')])
 @pytest.mark.parametrize('variant', golden.variants('jan2015'))
-def test_jan2015_configs_load(tmp_path, variant):
-    """The 2015 case: the same settings as the golden runs, 2015 inputs, and
+def test_2015_configs_load(tmp_path, variant, case, sdate):
+    """The 2015 cases: the same settings as the golden runs, 2015 inputs, and
     `rad` = `all` + the three radiance sensors."""
     import long_window_4dvar_utils as utils
-    path, exp, windows = golden.config(tmp_path, variant, '/nonexistent/t1-tend2z.ckpt', case='jan2015')
+    path, exp, windows = golden.config(tmp_path, variant, '/nonexistent/t1-tend2z.ckpt', case=case)
     loaded, _ = utils.load_config(path)
-    assert exp['sdate'] == '2015-01-01T00' and 'aifs_zarr_paths' not in exp
+    assert exp['sdate'] == sdate and golden.cycle_dates(case)[0] == sdate and 'aifs_zarr_paths' not in exp
     base = 'all' if variant == golden.RAD_VARIANT else variant
     _, exp_g, windows_g = golden.config(tmp_path, base, '/nonexistent/t1-tend2z.ckpt')
     differ = {k for k in exp.keys() | exp_g.keys() if exp.get(k) != exp_g.get(k)}

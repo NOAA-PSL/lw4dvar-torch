@@ -25,10 +25,10 @@ aifs_t1tend2z_<variant>.json from H100 (GH200 reproduces them) and
 aifs_t1tend2z_<variant>_mi300x.json from MI300X. `check` and `regen` use the
 set of the GPU they run on (`gpu_family`).
 
-A second case, `--case jan2015`, runs the same variants from 2015-01-01T00 and
-adds `rad`: `all` with satellite radiances (ATMS and IASI in the cost, AMSU-A
+Two more cases, `--case jan2015` and `--case may2015`, run the same variants
+from 2015-01-01T00 and 2015-05-01T00 and add `rad`: `all` with satellite radiances (ATMS and IASI in the cost, AMSU-A
 held out; docs/radiances.md), whose obs files exist for 2015 but not for
-December 2025. It has no committed golden files: `run` writes the summaries of
+December 2025. They have no committed golden files: `run` writes the summaries of
 a code version, and `compare` tests two versions run on the same GPU type.
 
 Machine-specific inputs, overridable by environment variables:
@@ -78,11 +78,11 @@ ZARR_STANDINS = {
     'era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr': f'era5-o96-37lev-{ZARR_SPAN}-s4.zarr',
     'era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr': f'era5-o96-stl1-{ZARR_SPAN}.zarr',
 }
-# --case jan2015: the prepbufr archive of 2015; ICs, verification and forcings straight from the training zarrs
-CASES = ('dec2025', 'jan2015')
-SDATE_2015 = '2015-01-01T00'
+# the 2015 cases: the prepbufr archive of 2015; ICs, verification and forcings straight from the training zarrs
+SDATES_2015 = {'jan2015': '2015-01-01T00', 'may2015': '2015-05-01T00'}
+CASES = ('dec2025', *SDATES_2015)
 PARQUET_2015 = '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/prepbufr_to_parquet/data/prepbufr_parquet'
-RAD_VARIANT = 'rad'     # jan2015 only: `all` + the observations.<sensor> blocks of RAD_CONFIG
+RAD_VARIANT = 'rad'     # 2015 cases only: `all` + the observations.<sensor> blocks of RAD_CONFIG
 RAD_CONFIG = os.path.join(REPO_ROOT, 'configs', 'config_test_aifs_t1tend2z_radiances.yml')
 RAD_SENSORS = ('atms', 'amsua', 'iasi')
 CYCLE_DATES = tuple((datetime.strptime(SDATE, '%Y-%m-%dT%H') + timedelta(hours=6 * k)).strftime('%Y-%m-%dT%H')
@@ -144,12 +144,12 @@ def checkpoint_path(verify=True):
 def cycle_dates(case='dec2025'):
     if case == 'dec2025':
         return CYCLE_DATES
-    t0 = datetime.strptime(SDATE_2015, '%Y-%m-%dT%H')
+    t0 = datetime.strptime(SDATES_2015[case], '%Y-%m-%dT%H')
     return tuple((t0 + timedelta(hours=6 * k)).strftime('%Y-%m-%dT%H') for k in range(N_CYCLES))
 
 
 def variants(case='dec2025'):
-    return VARIANTS + ((RAD_VARIANT,) if case == 'jan2015' else ())
+    return VARIANTS + ((RAD_VARIANT,) if case in SDATES_2015 else ())
 
 
 def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
@@ -205,9 +205,9 @@ def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
         'reset_skt_ocean': True,
         'skt_ocean_lsm_threshold': 0.5,
     }
-    if case == 'jan2015':
+    if case in SDATES_2015:
         observations['psobs']['path'] = PARQUET_2015
-        exp['sdate'] = SDATE_2015
+        exp['sdate'] = SDATES_2015[case]
         exp['exp_name'] = f'golden_aifs_t1tend2z_2015_{variant}'
         del exp['aifs_zarr_paths']
     if variant in ('wc', 'wc_ps'):
@@ -461,6 +461,9 @@ def summarize(exp, windows, out, log, case='dec2025'):
         if history[0].get('all_loss_raobs') is not None:
             c['jo_raobs_per_slot_first'] = history[0]['all_loss_raobs']
             c['jo_raobs_per_slot_last'] = history[-1]['all_loss_raobs']
+        if history[0].get('all_loss_rad') is not None:
+            c['jo_rad_per_slot_first'] = history[0]['all_loss_rad']
+            c['jo_rad_per_slot_last'] = history[-1]['all_loss_rad']
         if os.path.exists(stem % 'raobs_diagnostics' + '.nc'):
             c['obs']['raobs'] = _raobs(stem % 'raobs_diagnostics' + '.nc')
         for sensor in RAD_SENSORS:
@@ -491,7 +494,8 @@ def main(argv=None):
            exit 1 on a mismatch. Meaningful only between runs on the same GPU type; no GPU needed.
     configs: rewrite configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml (the ref run's configs, the
            starting point for experiments); no GPU needed.
-    --case jan2015 (run, compare, ref): the same variants plus `rad` (all + radiances) from 2015-01-01T00."""
+    --case jan2015 / may2015 (run, compare, ref): the same variants plus `rad` (all + radiances) from the 1st of
+           that month of 2015."""
     import argparse
     sys.path[:0] = [os.path.join(REPO_ROOT, 'src'), os.path.join(REPO_ROOT, 'tests', 'golden')]
     from golden_compare import compare, report
@@ -545,7 +549,7 @@ def main(argv=None):
             continue
         if a.mode == 'ref':
             scores = os.path.join(workdir, 'scores.json')
-            era5 = []   # jan2015: score_cycling.py's defaults, the 1979-2023 zarrs
+            era5 = []   # 2015 cases: score_cycling.py's defaults, the 1979-2023 zarrs
             if a.case == 'dec2025':
                 era5 = ['--era5', zarr_paths()['era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr'],
                         '--era5-sfc', zarr_paths()['era5-o96-1979-2023-6h-v8.zarr']]

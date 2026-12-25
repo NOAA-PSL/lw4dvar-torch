@@ -259,7 +259,7 @@ for k in range(exp_config['n_init']):
         # save initial and final trajectory in model and observation space.
         utils.save_trajectory_diagnostics(
             exp_config, model, input_encoded, analysis_state, verif_ic, psobs_traj,
-            exp_config['save_levs'], grid_interp, logger, raobs_traj, rad_trajs=rad_trajs,
+            exp_config['save_levs'], grid_interp, logger, raobs_traj=raobs_traj, rad_trajs=rad_trajs,
         )
         # print z500 error before and after optimization. The latent
         # analysis_state is always valid at window_start + dt_verif, not
