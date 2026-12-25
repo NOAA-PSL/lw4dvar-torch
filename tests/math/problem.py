@@ -209,7 +209,7 @@ class Problem:
             # derivation (psobs_traj.get('bg_used') is not None) naturally
             # picks the live-recompute branch instead.
             self.model._prime_noise()  # no-op for ToyModel; matches compute_optimal's own call
-            _, _, raobs_background_hx = utils.compute_ps_observation_hx(
+            _, _, raobs_background_hx, _ = utils.compute_ps_observation_hx(
                 self.model, self.state, self.verif_ic, self.psobs_traj, self.exp, self.grid_interp,
                 self.interp_specs, step_start=0, raobs_traj=traj,
             )
@@ -238,7 +238,7 @@ class Problem:
 
     def cost(self, increment):
         """The solver's Jo (+ Jc) for a latent increment."""
-        J, _, _ = utils.compute_loss_4dvar(
+        J, *_ = utils.compute_loss_4dvar(
             self.model, increment, 1.0, self.state, self.verif_ic, self.psobs_traj, 1, self.exp,
             self.grid_interp, -1, self.interp_specs, self.keep_mask, self.ref_state1, self.jc_ref,
             self.jcz_ref, self.raobs_traj)

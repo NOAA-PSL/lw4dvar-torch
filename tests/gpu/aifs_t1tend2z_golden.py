@@ -25,6 +25,12 @@ aifs_t1tend2z_<variant>.json from H100 (GH200 reproduces them) and
 aifs_t1tend2z_<variant>_mi300x.json from MI300X. `check` and `regen` use the
 set of the GPU they run on (`gpu_family`).
 
+Two more cases, `--case jan2015` and `--case may2015`, run the same variants
+from 2015-01-01T00 and 2015-05-01T00 and add `rad`: `all` with satellite radiances (ATMS and IASI in the cost, AMSU-A
+held out; docs/radiances.md), whose obs files exist for 2015 but not for
+December 2025. They have no committed golden files: `run` writes the summaries of
+a code version, and `compare` tests two versions run on the same GPU type.
+
 Machine-specific inputs, overridable by environment variables:
   LW4DVAR_T1TEND2Z_CKPT     the checkpoint (sha256-checked)
   LW4DVAR_PREPBUFR_PARQUET  the normalized PREPBUFR parquet archive (2025-12 on)
@@ -72,6 +78,13 @@ ZARR_STANDINS = {
     'era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr': f'era5-o96-37lev-{ZARR_SPAN}-s4.zarr',
     'era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr': f'era5-o96-stl1-{ZARR_SPAN}.zarr',
 }
+# the 2015 cases: the prepbufr archive of 2015; ICs, verification and forcings straight from the training zarrs
+SDATES_2015 = {'jan2015': '2015-01-01T00', 'may2015': '2015-05-01T00'}
+CASES = ('dec2025', *SDATES_2015)
+PARQUET_2015 = '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/prepbufr_to_parquet/data/prepbufr_parquet'
+RAD_VARIANT = 'rad'     # 2015 cases only: `all` + the observations.<sensor> blocks of RAD_CONFIG
+RAD_CONFIG = os.path.join(REPO_ROOT, 'configs', 'config_test_aifs_t1tend2z_radiances.yml')
+RAD_SENSORS = ('atms', 'amsua', 'iasi')
 CYCLE_DATES = tuple((datetime.strptime(SDATE, '%Y-%m-%dT%H') + timedelta(hours=6 * k)).strftime('%Y-%m-%dT%H')
                     for k in range(N_CYCLES))
 REF_CYCLES = 124   # the reference run: December 2025 (one month of 6-h cycles from SDATE)
@@ -128,15 +141,26 @@ def checkpoint_path(verify=True):
     return path
 
 
-def config(workdir, variant, ckpt, overrides=None):
+def cycle_dates(case='dec2025'):
+    if case == 'dec2025':
+        return CYCLE_DATES
+    t0 = datetime.strptime(SDATES_2015[case], '%Y-%m-%dT%H')
+    return tuple((t0 + timedelta(hours=6 * k)).strftime('%Y-%m-%dT%H') for k in range(N_CYCLES))
+
+
+def variants(case='dec2025'):
+    return VARIANTS + ((RAD_VARIANT,) if case in SDATES_2015 else ())
+
+
+def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
     """Write the variant's config under workdir; returns (path, exp, windows).
     `overrides` ({'exp': {...}, 'windows': {...}}) is for planted-change checks."""
-    if variant not in VARIANTS:
-        raise ValueError(f'variant must be one of {VARIANTS}, got {variant!r}')
+    if variant not in variants(case):
+        raise ValueError(f'{case}: variant must be one of {variants(case)}, got {variant!r}')
     observations = {'psobs': {
         'path': os.environ.get('LW4DVAR_PREPBUFR_PARQUET', PARQUET), 'nobs_max': 15000, 'use_source_error': True,
     }}
-    if variant in ('all', 'wc'):
+    if variant in ('all', 'wc', RAD_VARIANT):
         # the settings established for AIFS (docs/integrate_multiple_parquetobs_history.md): all four
         # variables, dt_obs/2 time window; error tables, QC and drift corrections at their defaults
         observations['raobs'] = {
@@ -144,6 +168,10 @@ def config(workdir, variant, ckpt, overrides=None):
             'variables': ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
             'time_tolerance_hours': 3.0,
         }
+    if variant == RAD_VARIANT:
+        with open(RAD_CONFIG) as f:
+            rad = yaml.safe_load(f)['exp']['observations']
+        observations.update({sensor: rad[sensor] for sensor in RAD_SENSORS})
     out = os.path.join(str(workdir), 'output') + '/'
     exp = {
         'model_backend': 'aifs',
@@ -177,6 +205,11 @@ def config(workdir, variant, ckpt, overrides=None):
         'reset_skt_ocean': True,
         'skt_ocean_lsm_threshold': 0.5,
     }
+    if case in SDATES_2015:
+        observations['psobs']['path'] = PARQUET_2015
+        exp['sdate'] = SDATES_2015[case]
+        exp['exp_name'] = f'golden_aifs_t1tend2z_2015_{variant}'
+        del exp['aifs_zarr_paths']
     if variant in ('wc', 'wc_ps'):
         exp['weak_constraint'] = dict(WEAK_CONSTRAINT)
     windows = {str(WINDOW_H // 24): {
@@ -248,9 +281,9 @@ def write_tracked_configs():
         print(f'wrote {tracked_config_path(variant)}')
 
 
-def run(workdir, variant, ckpt, overrides=None, timeout=3 * 3600):
+def run(workdir, variant, ckpt, overrides=None, timeout=3 * 3600, case='dec2025'):
     """Run the solver. Returns (returncode, log, exp, windows, output directory)."""
-    cfg, exp, windows = config(workdir, variant, ckpt, overrides)
+    cfg, exp, windows = config(workdir, variant, ckpt, overrides, case)
     proc = subprocess.run([sys.executable, '-u', 'src/long_window_4dvar.py', cfg], cwd=REPO_ROOT,
                           capture_output=True, text=True, timeout=timeout)
     log = proc.stdout + proc.stderr
@@ -288,7 +321,9 @@ def _portable(exp):
     under its pinned name."""
     exp = {k: v for k, v in exp.items() if not k.startswith('path') and k not in ('rpath', 'aifs_zarr_paths')}
     exp['model_name'] = CHECKPOINT['name']
-    exp['observations'] = {name: {k: v for k, v in o.items() if k != 'path'}
+    # radiance bundles and tables: their file names (docs/radiances.md; sha256s in the radianced release manifest)
+    exp['observations'] = {name: {k: os.path.basename(v) if isinstance(v, str) and v.startswith('/') else v
+                                  for k, v in o.items() if k != 'path'}
                            for name, o in exp['observations'].items()}
     return exp
 
@@ -342,6 +377,24 @@ def _raobs(path):
     return out
 
 
+def _radobs(path):
+    """Per radiance sensor file: scenes read and screened, and per channel, over
+    the window, the used obs and mean and rms O-B and O-A; the emissivity
+    control's rms where there is one."""
+    with xr.open_dataset(path) as ds:
+        out = {'channels': ds['channel'].values.tolist(), 'monitor_only': int(ds.attrs['monitor_only']),
+               'obs': ds['latitude'].notnull().sum('obs_slot').values.tolist(),
+               'screened': ds['screened'].values.astype(bool).sum(axis=1).tolist()}
+        for kind, dep, used_var in (('background', 'omb', 'used'), ('analysis', 'oma', 'analysis_used')):
+            d, used = ds[dep].values.astype(np.float64), ds[used_var].values.astype(bool)
+            stats = [_stats(d[..., c][used[..., c]]) for c in range(d.shape[-1])]
+            out[kind] = {'used': used.sum(axis=(0, 1)).tolist(),
+                         'innov_mean': [m for m, _ in stats], 'innov_rms': [r for _, r in stats]}
+        if 'zeta' in ds:
+            out['zeta_rms'] = float(np.sqrt(np.nanmean(ds['zeta'].values.astype(np.float64) ** 2)))
+    return out
+
+
 def _forecast(path):
     out = {}
     with xr.open_dataset(path) as ds:
@@ -387,13 +440,13 @@ def log_metrics(log):
     return {'z500err': z, 'hydrostatic_z_change_rms': hyd_z, 'hydrostatic_sp_change_rms': hyd_sp}
 
 
-def summarize(exp, windows, out, log):
+def summarize(exp, windows, out, log, case='dec2025'):
     """The golden summary: per cycle, the cost history (total and Jo per obs
     slot at the first and last epoch), the obs diagnostics, and area-weighted
     mean and std of a few analysis-forecast fields per output time; plus the
     z500 errors and hydrostatic-reset changes from the log."""
     cycles = []
-    for date in CYCLE_DATES:
+    for date in cycle_dates(case):
         stem = os.path.join(out, f'{date}_%s_{WINDOW_H}h_{EPOCHS}it')
         with open(stem % 'loss_latent' + '.json') as f:
             history = json.load(f)
@@ -408,8 +461,14 @@ def summarize(exp, windows, out, log):
         if history[0].get('all_loss_raobs') is not None:
             c['jo_raobs_per_slot_first'] = history[0]['all_loss_raobs']
             c['jo_raobs_per_slot_last'] = history[-1]['all_loss_raobs']
+        if history[0].get('all_loss_rad') is not None:
+            c['jo_rad_per_slot_first'] = history[0]['all_loss_rad']
+            c['jo_rad_per_slot_last'] = history[-1]['all_loss_rad']
         if os.path.exists(stem % 'raobs_diagnostics' + '.nc'):
             c['obs']['raobs'] = _raobs(stem % 'raobs_diagnostics' + '.nc')
+        for sensor in RAD_SENSORS:
+            if sensor in exp['observations']:
+                c['obs'][sensor] = _radobs(stem % f'{sensor}_diagnostics' + '.nc')
         if exp.get('weak_constraint'):
             c['corrections'] = _corrections(stem % 'wc_correction' + '.pt')
         cycles.append(c)
@@ -422,7 +481,7 @@ def summarize(exp, windows, out, log):
 
 
 def main(argv=None):
-    """python tests/gpu/aifs_t1tend2z_golden.py MODE [VARIANT ...] [--workdir DIR] [--cycles N]
+    """python tests/gpu/aifs_t1tend2z_golden.py MODE [VARIANT ...] [--case CASE] [--workdir DIR] [--cycles N]
 
     check: run each variant (2 cycles) and compare with this GPU's golden file; exit 1 on a mismatch.
     regen: run each variant and rewrite this GPU's golden file (H100 and GH200: the H100 file; MI300X: the
@@ -430,20 +489,40 @@ def main(argv=None):
     ref:   the reference cycling run of each variant (--cycles, default 124: December 2025), scored
            against ERA5 and the obs by diagnostics/score_cycling.py into DIR/VARIANT/scores.json;
            --workdir is required (the run's outputs are kept).
+    run:   run each variant (2 cycles, any GPU) and write DIR/VARIANT/summary.json, no comparison.
+    compare: DIR/VARIANT/summary.json of two `run`s (--workdir NEW --base BASE) at the golden tolerance;
+           exit 1 on a mismatch. Meaningful only between runs on the same GPU type; no GPU needed.
     configs: rewrite configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml (the ref run's configs, the
-           starting point for experiments); no GPU needed."""
+           starting point for experiments); no GPU needed.
+    --case jan2015 / may2015 (run, compare, ref): the same variants plus `rad` (all + radiances) from the 1st of
+           that month of 2015."""
     import argparse
     sys.path[:0] = [os.path.join(REPO_ROOT, 'src'), os.path.join(REPO_ROOT, 'tests', 'golden')]
     from golden_compare import compare, report
 
     ap = argparse.ArgumentParser(description=main.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('mode', choices=['check', 'regen', 'ref', 'configs'])
-    ap.add_argument('variants', nargs='*', default=list(VARIANTS))
+    ap.add_argument('mode', choices=['check', 'regen', 'run', 'compare', 'ref', 'configs'])
+    ap.add_argument('variants', nargs='*', help="default: all of the case's")
+    ap.add_argument('--case', choices=CASES, default='dec2025')
+    ap.add_argument('--base', help='compare: the workdir of the run to compare with')
     ap.add_argument('--workdir', help='keep the runs here (default for check/regen: a temporary directory)')
     ap.add_argument('--cycles', type=int, default=REF_CYCLES, help='ref: number of 6-h cycles')
     ap.add_argument('--any-gpu', action='store_true',
                     help='check: compare with the H100 golden files on any GPU, to measure how far it is from them')
     a = ap.parse_args(argv)
+    a.variants = a.variants or list(variants(a.case))
+    if a.case != 'dec2025' and a.mode in ('check', 'regen', 'configs'):
+        ap.error(f'{a.mode}: only the dec2025 case has golden files and tracked configs')
+    if a.mode == 'compare':
+        if not (a.workdir and a.base):
+            ap.error('compare needs --workdir and --base')
+        failed = False
+        for variant in a.variants:
+            base, new = [json.load(open(os.path.join(d, variant, 'summary.json'))) for d in (a.base, a.workdir)]
+            mismatches = compare(base, new, tolerance)
+            print(f'{variant}: ' + (report(mismatches) if mismatches else 'the two runs match'))
+            failed |= bool(mismatches)
+        return 1 if failed else 0
     if a.mode == 'configs':
         write_tracked_configs()
         return 0
@@ -455,28 +534,36 @@ def main(argv=None):
                      f'{gpu!r}; run it on u1-h100, u1-gh or u1-mi300x '
                      '(ref runs and experiments may use any partition; check --any-gpu compares with the H100 files)')
         stamp = _generated_on(gpu)   # before regen rewrites a tracked file, which would mark the commit dirty
-    if a.mode == 'ref' and not a.workdir:
-        ap.error('ref needs --workdir')
+    if a.mode in ('run', 'ref') and not a.workdir:
+        ap.error(f'{a.mode} needs --workdir')
     ckpt = checkpoint_path()
     failed = False
     for variant in a.variants:
         workdir = os.path.join(a.workdir, variant) if a.workdir else tempfile.mkdtemp(prefix=f'golden_{variant}_')
         overrides = {'exp': {**REF_OVERRIDES, 'n_init': a.cycles}} if a.mode == 'ref' else None
         rc, log, exp, windows, out = run(workdir, variant, ckpt, overrides,
-                                         timeout=None if a.mode == 'ref' else 3 * 3600)
+                                         timeout=None if a.mode == 'ref' else 3 * 3600, case=a.case)
         if rc != 0:
             print(f'{variant}: the run failed (rc {rc}); log in {workdir}/run.log\n{log[-4000:]}')
             failed = True
             continue
         if a.mode == 'ref':
             scores = os.path.join(workdir, 'scores.json')
+            era5 = []   # 2015 cases: score_cycling.py's defaults, the 1979-2023 zarrs
+            if a.case == 'dec2025':
+                era5 = ['--era5', zarr_paths()['era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr'],
+                        '--era5-sfc', zarr_paths()['era5-o96-1979-2023-6h-v8.zarr']]
             rc = subprocess.run([sys.executable, os.path.join(REPO_ROOT, 'diagnostics', 'score_cycling.py'),
-                                 out, scores, '--suffix', f'{WINDOW_H}h_{EPOCHS}it',
-                                 '--era5', zarr_paths()['era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr'],
-                                 '--era5-sfc', zarr_paths()['era5-o96-1979-2023-6h-v8.zarr']]).returncode
+                                 out, scores, '--suffix', f'{WINDOW_H}h_{EPOCHS}it', *era5]).returncode
             failed |= rc != 0
             continue
-        got = summarize(exp, windows, out, log)
+        got = summarize(exp, windows, out, log, a.case)
+        if a.workdir:
+            with open(os.path.join(workdir, 'summary.json'), 'w') as f:
+                json.dump(got, f, indent=1)
+        if a.mode == 'run':
+            print(f'{variant}: wrote {workdir}/summary.json')
+            continue
         if a.mode == 'regen':
             path = golden_path(variant, family)
             with open(path, 'w') as f:

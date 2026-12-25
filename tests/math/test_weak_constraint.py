@@ -8,6 +8,7 @@ import copy
 import logging
 import os
 
+import numpy as np
 import pytest
 import torch
 
@@ -61,7 +62,7 @@ def _wc(p, scaled):
 
 def _cost(p, x, eta):
     p.model._prime_noise()            # as compute_optimal, every epoch
-    J, _, _ = utils.compute_loss_4dvar(
+    J, *_ = utils.compute_loss_4dvar(
         p.model, x, 1.0, p.state, p.verif_ic, p.psobs_traj, 1, p.exp, p.grid_interp, -1, p.interp_specs,
         p.keep_mask, p.ref_state1, p.jc_ref, p.jcz_ref, p.raobs_traj, wc=_wc(p, eta))
     return J
@@ -272,6 +273,47 @@ def test_cycling_hand_off_carry_and_restart(tmp_path, float64):
     a1_r, eta1_r = _cycle(restart, bg1_r, T1)
     torch.testing.assert_close(a1_r.state, a1.state, rtol=0, atol=0)
     torch.testing.assert_close(eta1_r, eta1, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('variant', [{}, {'control_variables': ['z', 'sp']}, {'noisy': True},
+                                     {'noisy': True, 'control_variables': ['z', 'sp']}])
+def test_background_carries_the_first_guess_corrections(tmp_path, float64, variant):
+    """The background pass (saved trajectory and O-B, frozen QC) is the
+    trajectory the minimization starts from: with the previous cycle's
+    corrections at the same valid times, and a plain advance in the first cycle."""
+    variant = dict(variant)
+    make = NoisyToyModel if variant.pop('noisy', False) else ToyModel
+    p = Problem(model=make(), **WINDOW, **variant)
+    prev = _random_corrections(p, seed=3)
+    carried = torch.stack([prev[1], prev[2], torch.zeros_like(prev[0])])     # a cycle every_hours later
+    exp = {**copy.deepcopy(p.exp), **OPT, 'weak_constraint': WC, 'cycle': True, 'dt_init': DT_INIT, 'max_epoch': 1,
+           'psobs_frozen_qc': True, 'date': T1, 'path_output': str(tmp_path) + os.sep}
+
+    def background(wc_state):
+        q = Problem(model=make(), **WINDOW, **variant)
+        utils.compute_optimal({**exp, 'wc_state': wc_state}, q.model, q.state, q.verif_ic, q.psobs_traj,
+                              q.grid_interp, LOG)
+        return q.psobs_traj
+
+    def rollout(eta):
+        return utils.compute_ps_observation_hx(p.model, p.state, p.verif_ic, p.psobs_traj, exp, p.grid_interp,
+                                               p.interp_specs, wc_state=None if eta is None else _wc(p, eta))
+
+    p.model._prime_noise()
+    plain_hx, plain_traj, *_ = rollout(None)
+    p.model._prime_noise()
+    want_hx, want_traj, *_ = rollout(carried)
+    got = background({**_wc(p, prev), 'date': T0, 'hours': HOURS, 'corrections': prev})
+    first = background(None)
+    for name in want_traj:
+        for have, want in ((got, want_traj), (first, plain_traj)):
+            torch.testing.assert_close(torch.as_tensor(np.stack(have['background_model_trajectory'][name])),
+                                       torch.as_tensor(np.stack(want[name])), rtol=0, atol=0)
+    for have, want in ((got, want_hx), (first, plain_hx)):
+        torch.testing.assert_close(torch.as_tensor(have['background_hx']['model_equivalent']),
+                                   torch.as_tensor(want['model_equivalent']), rtol=0, atol=0)
+        torch.testing.assert_close(have['bg_used'], torch.as_tensor((want['qc_flag'].astype(np.int64) & 8) == 0))
+    assert not np.array_equal(want_hx['model_equivalent'], plain_hx['model_equivalent'])
 
 
 def test_restart_without_corrections_file_is_an_error(tmp_path):

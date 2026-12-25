@@ -77,6 +77,11 @@ first guess (there is no `Jq` prior term).
 
 The first cycle of a run starts with all corrections at zero.
 
+**Background.** The background trajectory is the one the minimization starts
+from: the new background state advanced through the window with the carried
+corrections and no `δx0`. The saved `control_forecast`, the saved O-B and
+background `used` flags, and the `frozen_qc` decisions all come from it.
+
 ## Outputs
 
 Per cycle, next to the usual files:
