@@ -165,9 +165,9 @@ comparator and the mini-ACE2 tolerance routing have their own unit tests
 
 - `tests/data/golden/aifs_t1tend2z_{ps,all}.json` (marker `gpu`, never in
   `make check` or CI): two 6-h cycles of the full solver with the real
-  T1-TEND2Z AIFS on an Ursa H100, for surface pressure alone and for every
+  T1-TEND2Z AIFS on an Ursa H100 (MI300X has its own `..._mi300x.json`), for surface pressure alone and for every
   obs type. Run with `sbatch slurm/run_golden_aifs_t1tend2z.sh check`;
-  bitwise reproducible on the H100s, so compared to 1e-6. It also has a
+  bitwise reproducible on each GPU type, so compared to 1e-6. It also has a
   December 2025 reference cycling run, the score baseline for science PRs.
   Its reference run's configs are tracked as
   `configs/config_golden_aifs_t1tend2z_{ps,all}.yml`, the starting point for

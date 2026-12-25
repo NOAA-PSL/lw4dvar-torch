@@ -19,8 +19,11 @@ jc_ps_weight 25, the hydrostatic reset of each analysis):
 
 The model is T1-TEND2Z (37-level O96 AIFS, step 100000), pinned by sha256.
 It runs in bf16 on the GPU, but on Ursa's H100 NVL repeat runs are bitwise
-identical (same GPU and across nodes), so `tolerance` is tight; the golden
-files are from u1-h100 and other GPUs (MI300x) are not expected to match.
+identical (same GPU and across nodes), so `tolerance` is tight. MI300X also
+reproduces itself but not the H100, so there are two sets of golden files:
+aifs_t1tend2z_<variant>.json from H100 (GH200 reproduces them) and
+aifs_t1tend2z_<variant>_mi300x.json from MI300X. `check` and `regen` use the
+set of the GPU they run on (`gpu_family`).
 
 A second case, `--case jan2015`, runs the same variants from 2015-01-01T00 and
 adds `rad`: `all` with satellite radiances (ATMS and IASI in the cost, AMSU-A
@@ -95,8 +98,31 @@ def zarr_paths():
     return {name: os.path.join(root, standin) for name, standin in ZARR_STANDINS.items()}
 
 
-def golden_path(variant):
-    return os.path.join(GOLDEN_DIR, f'aifs_t1tend2z_{variant}.json')
+def gpu_family(name):
+    """Which set of golden files a GPU reproduces: 'h100' (H100, and GH200 bit for bit: check all,
+    job 29171990, 2026-12-15), 'mi300x', or None (no golden files)."""
+    if 'H100' in name or 'GH200' in name:
+        return 'h100'
+    return 'mi300x' if 'MI300X' in name.upper() else None
+
+
+def golden_path(variant, family='h100'):
+    suffix = '' if family == 'h100' else f'_{family}'
+    return os.path.join(GOLDEN_DIR, f'aifs_t1tend2z_{variant}{suffix}.json')
+
+
+def load_golden(variant, family='h100'):
+    """The golden summary, without its `generated_on` stamp (GPU, commit, job), which is not compared."""
+    with open(golden_path(variant, family)) as f:
+        golden = json.load(f)
+    golden.pop('generated_on', None)
+    return golden
+
+
+def _generated_on(gpu):
+    commit = subprocess.run(['git', 'describe', '--always', '--dirty', '--exclude', '*'], cwd=REPO_ROOT,
+                            capture_output=True, text=True).stdout.strip()
+    return {'gpu': gpu, 'commit': commit, 'slurm_job': os.environ.get('SLURM_JOB_ID', '')}
 
 
 def _sha256(path):
@@ -454,8 +480,9 @@ def summarize(exp, windows, out, log, case='dec2025'):
 def main(argv=None):
     """python tests/gpu/aifs_t1tend2z_golden.py MODE [VARIANT ...] [--case CASE] [--workdir DIR] [--cycles N]
 
-    check: run each variant (2 cycles) and compare with its golden file; exit 1 on a mismatch.
-    regen: run each variant and rewrite its golden file (on an H100 only).
+    check: run each variant (2 cycles) and compare with this GPU's golden file; exit 1 on a mismatch.
+    regen: run each variant and rewrite this GPU's golden file (H100 and GH200: the H100 file; MI300X: the
+           _mi300x file). An intended change needs both sets rewritten, one run on each.
     ref:   the reference cycling run of each variant (--cycles, default 124: December 2025), scored
            against ERA5 and the obs by diagnostics/score_cycling.py into DIR/VARIANT/scores.json;
            --workdir is required (the run's outputs are kept).
@@ -477,7 +504,7 @@ def main(argv=None):
     ap.add_argument('--workdir', help='keep the runs here (default for check/regen: a temporary directory)')
     ap.add_argument('--cycles', type=int, default=REF_CYCLES, help='ref: number of 6-h cycles')
     ap.add_argument('--any-gpu', action='store_true',
-                    help='check: run on a GPU other than an H100 anyway, to measure how far it is from the golden files')
+                    help='check: compare with the H100 golden files on any GPU, to measure how far it is from them')
     a = ap.parse_args(argv)
     a.variants = a.variants or list(variants(a.case))
     if a.case != 'dec2025' and a.mode in ('check', 'regen', 'configs'):
@@ -497,11 +524,12 @@ def main(argv=None):
         return 0
     if a.mode in ('check', 'regen'):
         gpu = gpu_name()
-        # GH200 reproduces the H100 golden files bit for bit (check all, job 29171990, 2026-12-15); MI300X does not
-        if 'H100' not in gpu and 'GH200' not in gpu and not (a.mode == 'check' and a.any_gpu):
-            ap.error(f'{a.mode}: the golden files are from H100 (GH200 reproduces them) and this GPU is {gpu!r}; '
-                     'run it on u1-h100 or u1-gh '
-                     '(ref runs and experiments may use any partition; check --any-gpu measures the difference)')
+        family = 'h100' if a.mode == 'check' and a.any_gpu else gpu_family(gpu)
+        if family is None:
+            ap.error(f'{a.mode}: there are golden files for H100 (GH200 reproduces them) and MI300X, and this GPU is '
+                     f'{gpu!r}; run it on u1-h100, u1-gh or u1-mi300x '
+                     '(ref runs and experiments may use any partition; check --any-gpu compares with the H100 files)')
+        stamp = _generated_on(gpu)   # before regen rewrites a tracked file, which would mark the commit dirty
     if a.mode in ('run', 'ref') and not a.workdir:
         ap.error(f'{a.mode} needs --workdir')
     ckpt = checkpoint_path()
@@ -533,14 +561,13 @@ def main(argv=None):
             print(f'{variant}: wrote {workdir}/summary.json')
             continue
         if a.mode == 'regen':
-            with open(golden_path(variant), 'w') as f:
-                json.dump(got, f, indent=1)
-            print(f'{variant}: wrote {golden_path(variant)}')
+            path = golden_path(variant, family)
+            with open(path, 'w') as f:
+                json.dump({'generated_on': stamp, **got}, f, indent=1)
+            print(f'{variant}: wrote {path}')
             continue
-        with open(golden_path(variant)) as f:
-            golden = json.load(f)
-        mismatches = compare(golden, got, tolerance)
-        print(f'{variant}: ' + (report(mismatches) if mismatches else 'matches the golden output'))
+        mismatches = compare(load_golden(variant, family), got, tolerance)
+        print(f'{variant} ({gpu}, against {os.path.basename(golden_path(variant, family))}): ' + (report(mismatches) if mismatches else 'matches the golden output'))
         failed |= bool(mismatches)
     return 1 if failed else 0
 
