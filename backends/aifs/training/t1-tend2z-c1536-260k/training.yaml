@@ -1,0 +1,760 @@
+# T1-TEND2Z-C1536-260K (2026-12-23): T1-TEND2Z-C1536 with the AIFS-single v1.1 pretraining recipe: 260000 steps, cosine lr
+# decay over all of them (t_initial = max_steps) from the same effective peak 5e-4 (8 GPUs x 6.25e-5) after the same 1000-step
+# linear warmup to lr_min 3e-7; effective batch 16 (8 GPUs x 1 x accum_grad_batches 2) as v1.1. Data: the 1979-2023 zarrs
+# (as before) concatenated with 2024-2025 from the 2024-2026 extension zarrs; training 1979-2024 (was 1979-2021), validation
+# 2025 (was 2022), test 2025. Normalization statistics are still the 1979-2023 zarrs' (as before). Only the last 5 per-epoch checkpoints are kept (diagnostics/evaluation.yaml).
+# Everything else as T1-TEND2Z-C1536: loss and weights, model, initial weights and sample order (same base seed). Made by
+# make_config.py. Original header:
+# T1-TEND2Z-C1536 (2026-12-22): T1-TEND2Z with the latent width model.num_channels 1536 instead of 1024 (518 M parameters
+# instead of 231 M), to test whether more capacity eases the trade-off between levels. Everything else as T1-TEND2Z: data,
+# loss weights, schedule and lr, graph (o48 hidden grid), sample order (same base seed). Made by make_config.py. Original header:
+# T1-TEND2Z (2026-12-03): T1-TEND2 (w removed) but with z_* back as ordinary prognostic variables
+# (as in T1-TEND), to separate the effects of removing w and of making z diagnostic.
+defaults:
+- data: zarr
+- dataloader: native_grid
+- diagnostics: evaluation
+- system: slurm
+- graph: encoder_decoder_only
+- model: transformer
+- task: forecaster
+- training: single
+- _self_
+config_validation: false
+data:
+  frequency: 6h
+  datasets:
+    data:
+      diagnostic:
+      - tp
+      - cp
+      - q_1
+      - q_2
+      - q_3
+      - q_5
+      - q_7
+      - q_10
+      - q_20
+      - q_30
+      - q_50
+      processors:
+        normalizer:
+          _target_: anemoi.models.preprocessing.normalizer.InputNormalizer
+          config:
+            default: mean-std
+            remap:
+              cp: tp
+            std:
+            - tp
+            - cp
+            - tcw
+            - sd
+            - swvl1
+            - q_1
+            - q_2
+            - q_3
+            - q_5
+            - q_7
+            - q_10
+            - q_20
+            - q_30
+            - q_50
+            - q_70
+            - q_100
+            - q_125
+            - q_150
+            - q_175
+            - q_200
+            - q_225
+            - q_250
+            - q_300
+            - q_350
+            - q_400
+            - q_450
+            - q_500
+            - q_550
+            - q_600
+            - q_650
+            - q_700
+            - q_750
+            - q_775
+            - q_800
+            - q_825
+            - q_850
+            - q_875
+            - q_900
+            - q_925
+            - q_950
+            - q_975
+            - q_1000
+            min-max: null
+            max:
+            - sdor
+            - slor
+            - z
+            - slt
+            none:
+            - cos_latitude
+            - cos_longitude
+            - sin_latitude
+            - sin_longitude
+            - cos_julian_day
+            - cos_local_time
+            - sin_julian_day
+            - sin_local_time
+            - insolation
+            - lsm
+            - siconc
+            - cvh
+            - cvl
+            stdev_min:
+              q_*: 1.0e-05
+      forcing:
+      - cos_latitude
+      - cos_longitude
+      - sin_latitude
+      - sin_longitude
+      - cos_julian_day
+      - cos_local_time
+      - sin_julian_day
+      - sin_local_time
+      - insolation
+      - lsm
+      - sdor
+      - slor
+      - z
+      - cvh
+      - cvl
+      - lai_hv
+      - lai_lv
+      - slt
+      - fsr
+dataloader:
+  batch_size:
+    training: 1
+    validation: 1
+    test: 4
+  limit_batches:
+    training: null
+    validation: 100
+    test: 20
+  # 1979-2023 (as T1-TEND2Z-C1536) + 2024-2025 from the extension zarrs (the golden tests' aifs_zarr_paths)
+  dataset:
+    concat:
+    - join:
+      - dataset: /scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/aifs-single-mse-2.0-1deg/data/training/era5-o96-1979-2023-6h-v8.zarr
+        select:
+        - 10u
+        - 10v
+        - 2d
+        - 2t
+        - cos_julian_day
+        - cos_latitude
+        - cos_local_time
+        - cos_longitude
+        - cp
+        - insolation
+        - lsm
+        - msl
+        - sdor
+        - sin_julian_day
+        - sin_latitude
+        - sin_local_time
+        - sin_longitude
+        - skt
+        - slor
+        - sp
+        - tcw
+        - tp
+        - z
+        start: '1979-01-01 00:00:00'
+        end: '2023-12-31 18:00:00'
+      - dataset: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr
+        select:
+        - q_1
+        - q_2
+        - q_3
+        - q_5
+        - q_7
+        - q_10
+        - q_20
+        - q_30
+        - q_50
+        - q_70
+        - q_100
+        - q_125
+        - q_150
+        - q_175
+        - q_200
+        - q_225
+        - q_250
+        - q_300
+        - q_350
+        - q_400
+        - q_450
+        - q_500
+        - q_550
+        - q_600
+        - q_650
+        - q_700
+        - q_750
+        - q_775
+        - q_800
+        - q_825
+        - q_850
+        - q_875
+        - q_900
+        - q_925
+        - q_950
+        - q_975
+        - q_1000
+        - t_1
+        - t_2
+        - t_3
+        - t_5
+        - t_7
+        - t_10
+        - t_20
+        - t_30
+        - t_50
+        - t_70
+        - t_100
+        - t_125
+        - t_150
+        - t_175
+        - t_200
+        - t_225
+        - t_250
+        - t_300
+        - t_350
+        - t_400
+        - t_450
+        - t_500
+        - t_550
+        - t_600
+        - t_650
+        - t_700
+        - t_750
+        - t_775
+        - t_800
+        - t_825
+        - t_850
+        - t_875
+        - t_900
+        - t_925
+        - t_950
+        - t_975
+        - t_1000
+        - u_1
+        - u_2
+        - u_3
+        - u_5
+        - u_7
+        - u_10
+        - u_20
+        - u_30
+        - u_50
+        - u_70
+        - u_100
+        - u_125
+        - u_150
+        - u_175
+        - u_200
+        - u_225
+        - u_250
+        - u_300
+        - u_350
+        - u_400
+        - u_450
+        - u_500
+        - u_550
+        - u_600
+        - u_650
+        - u_700
+        - u_750
+        - u_775
+        - u_800
+        - u_825
+        - u_850
+        - u_875
+        - u_900
+        - u_925
+        - u_950
+        - u_975
+        - u_1000
+        - v_1
+        - v_2
+        - v_3
+        - v_5
+        - v_7
+        - v_10
+        - v_20
+        - v_30
+        - v_50
+        - v_70
+        - v_100
+        - v_125
+        - v_150
+        - v_175
+        - v_200
+        - v_225
+        - v_250
+        - v_300
+        - v_350
+        - v_400
+        - v_450
+        - v_500
+        - v_550
+        - v_600
+        - v_650
+        - v_700
+        - v_750
+        - v_775
+        - v_800
+        - v_825
+        - v_850
+        - v_875
+        - v_900
+        - v_925
+        - v_950
+        - v_975
+        - v_1000
+        - z_1
+        - z_2
+        - z_3
+        - z_5
+        - z_7
+        - z_10
+        - z_20
+        - z_30
+        - z_50
+        - z_70
+        - z_100
+        - z_125
+        - z_150
+        - z_175
+        - z_200
+        - z_225
+        - z_250
+        - z_300
+        - z_350
+        - z_400
+        - z_450
+        - z_500
+        - z_550
+        - z_600
+        - z_650
+        - z_700
+        - z_750
+        - z_775
+        - z_800
+        - z_825
+        - z_850
+        - z_875
+        - z_900
+        - z_925
+        - z_950
+        - z_975
+        - z_1000
+        - sd
+        - siconc
+        - swvl1
+        - cvh
+        - cvl
+        - lai_hv
+        - lai_lv
+        - slt
+        - fsr
+      - /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr
+      drop: []
+    - join:
+      - dataset: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr
+        select:
+        - 10u
+        - 10v
+        - 2d
+        - 2t
+        - cos_julian_day
+        - cos_latitude
+        - cos_local_time
+        - cos_longitude
+        - cp
+        - insolation
+        - lsm
+        - msl
+        - sdor
+        - sin_julian_day
+        - sin_latitude
+        - sin_local_time
+        - sin_longitude
+        - skt
+        - slor
+        - sp
+        - tcw
+        - tp
+        - z
+      - dataset: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr
+        select:
+        - q_1
+        - q_2
+        - q_3
+        - q_5
+        - q_7
+        - q_10
+        - q_20
+        - q_30
+        - q_50
+        - q_70
+        - q_100
+        - q_125
+        - q_150
+        - q_175
+        - q_200
+        - q_225
+        - q_250
+        - q_300
+        - q_350
+        - q_400
+        - q_450
+        - q_500
+        - q_550
+        - q_600
+        - q_650
+        - q_700
+        - q_750
+        - q_775
+        - q_800
+        - q_825
+        - q_850
+        - q_875
+        - q_900
+        - q_925
+        - q_950
+        - q_975
+        - q_1000
+        - t_1
+        - t_2
+        - t_3
+        - t_5
+        - t_7
+        - t_10
+        - t_20
+        - t_30
+        - t_50
+        - t_70
+        - t_100
+        - t_125
+        - t_150
+        - t_175
+        - t_200
+        - t_225
+        - t_250
+        - t_300
+        - t_350
+        - t_400
+        - t_450
+        - t_500
+        - t_550
+        - t_600
+        - t_650
+        - t_700
+        - t_750
+        - t_775
+        - t_800
+        - t_825
+        - t_850
+        - t_875
+        - t_900
+        - t_925
+        - t_950
+        - t_975
+        - t_1000
+        - u_1
+        - u_2
+        - u_3
+        - u_5
+        - u_7
+        - u_10
+        - u_20
+        - u_30
+        - u_50
+        - u_70
+        - u_100
+        - u_125
+        - u_150
+        - u_175
+        - u_200
+        - u_225
+        - u_250
+        - u_300
+        - u_350
+        - u_400
+        - u_450
+        - u_500
+        - u_550
+        - u_600
+        - u_650
+        - u_700
+        - u_750
+        - u_775
+        - u_800
+        - u_825
+        - u_850
+        - u_875
+        - u_900
+        - u_925
+        - u_950
+        - u_975
+        - u_1000
+        - v_1
+        - v_2
+        - v_3
+        - v_5
+        - v_7
+        - v_10
+        - v_20
+        - v_30
+        - v_50
+        - v_70
+        - v_100
+        - v_125
+        - v_150
+        - v_175
+        - v_200
+        - v_225
+        - v_250
+        - v_300
+        - v_350
+        - v_400
+        - v_450
+        - v_500
+        - v_550
+        - v_600
+        - v_650
+        - v_700
+        - v_750
+        - v_775
+        - v_800
+        - v_825
+        - v_850
+        - v_875
+        - v_900
+        - v_925
+        - v_950
+        - v_975
+        - v_1000
+        - z_1
+        - z_2
+        - z_3
+        - z_5
+        - z_7
+        - z_10
+        - z_20
+        - z_30
+        - z_50
+        - z_70
+        - z_100
+        - z_125
+        - z_150
+        - z_175
+        - z_200
+        - z_225
+        - z_250
+        - z_300
+        - z_350
+        - z_400
+        - z_450
+        - z_500
+        - z_550
+        - z_600
+        - z_650
+        - z_700
+        - z_750
+        - z_775
+        - z_800
+        - z_825
+        - z_850
+        - z_875
+        - z_900
+        - z_925
+        - z_950
+        - z_975
+        - z_1000
+        - sd
+        - siconc
+        - swvl1
+        - cvh
+        - cvl
+        - lai_hv
+        - lai_lv
+        - slt
+        - fsr
+      - /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-stl1-2024-01-01T00-2026-12-05T18.zarr
+      drop: []
+      start: '2024-01-01 00:00:00'
+      end: '2025-12-31 18:00:00'
+  training:
+    datasets:
+      data:
+        start: 1979
+        end: 2024
+  validation:
+    datasets:
+      data:
+        start: 2025
+        end: 2025
+  test:
+    datasets:
+      data:
+        start: 2025
+        end: 2025
+diagnostics:
+  log:
+    interval: 100
+    mlflow:
+      enabled: true
+      offline: true
+      authentication: false
+      tracking_uri: null
+      experiment_name: aifs-r2
+      project_name: Anemoi
+      run_name: aifs-t1-tend2z-c1536-260k
+      system: false
+      terminal: true
+      on_resume_create_child: true
+      expand_hyperparams:
+      - config
+      http_max_retries: 35
+      max_params_length: 4000
+  plot:
+    callbacks: []
+system:
+  hardware:
+    num_gpus_per_model: 1
+  input:
+    dataset: /scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/aifs-single-mse-2.0-1deg/data/training/era5-o96-1979-2023-6h-v8.zarr
+    graph: /scratch4/BMC/gsienkf/Sergey.Frolov/eagle/latent/EAGLE/run/aifs-r2-t1/training/outputs/graph.pt
+  output:
+    root: /scratch4/BMC/gsienkf/whitaker/aifs_runs/t1-tend2z-c1536-260k/training/outputs/
+model:
+  num_channels: 1536  # T1-TEND2Z: 1024
+  processor:
+    num_chunks: 2
+    attention_implementation: flex_attention
+  bounding:
+    datasets:
+      data:
+      - _target_: anemoi.models.layers.bounding.ReluBounding
+        variables:
+        - tp
+        - tcw
+        - sd
+        - swvl1
+        - q_1
+        - q_2
+        - q_3
+        - q_5
+        - q_7
+        - q_10
+        - q_20
+        - q_30
+        - q_50
+        - q_70
+        - q_100
+        - q_125
+        - q_150
+        - q_175
+        - q_200
+        - q_225
+        - q_250
+        - q_300
+        - q_350
+        - q_400
+        - q_450
+        - q_500
+        - q_550
+        - q_600
+        - q_650
+        - q_700
+        - q_750
+        - q_775
+        - q_800
+        - q_825
+        - q_850
+        - q_875
+        - q_900
+        - q_925
+        - q_950
+        - q_975
+        - q_1000
+      - _target_: anemoi.models.layers.bounding.HardtanhBounding
+        variables:
+        - siconc
+        min_val: 0
+        max_val: 1
+      - _target_: anemoi.models.layers.bounding.FractionBounding
+        variables:
+        - cp
+        min_val: 0
+        max_val: 1
+        total_var: tp
+      - _target_: anemoi.models.layers.bounding.GlobalDryMassFixer
+        variables:
+        - sp
+        water_var: tcw
+task:
+  multistep_input: 2
+  multistep_output: 1
+  timestep: 6h
+  rollout:
+    start: 1
+    epoch_increment: 0
+    maximum: 1
+  validation_rollout: 1
+training:
+  max_steps: 260000  # T1-TEND2Z-C1536: 100000
+  optimization:
+    lr: 6.25e-05
+    lr_scheduler:
+      warmup_t: 1000
+      lr_min: 3.0e-07
+  training_loss:
+    datasets:
+      data:
+        _target_: anemoi.training.losses.MSELoss
+        scalers:
+        - ace2_like
+        - nan_mask_weights
+        - node_weights
+        - time_steps
+        ignore_nans: false
+  validation_metrics:
+    datasets:
+      data:
+        mse:
+          _target_: anemoi.training.losses.MSELoss
+          scalers: []
+          ignore_nans: true
+  scalers:
+    datasets:
+      data:
+        ace2_like:
+          _target_: ace2_like_scaler.Ace2LikeScaler
+          path: /scratch4/BMC/gsienkf/whitaker/aifs_runs/tendency_stats_6h_t1_37lev.yaml
+          level_bands:  # [[p_max (hPa, exclusive), weight], ...]: ACE2 32L T/u/v 0.25 above ~144 hPa, 0.5 below
+            default: [[150, 0.25], [100000, 0.5]]
+            q: [[150, 0.071], [300, 0.25], [100000, 0.5]]  # ACE2 humidity 0.071 / 0.25 (144-253 hPa) / 0.5
+          surface:  # ACE2: PRESsfc, surface_temperature, TMP2m, UGRD10m, VGRD10m, soil 1; Q2m 0.5; PRATEsfc 0.5 (full-field)
+            default: 1.0
+            msl: 0.5    # no ACE2 analogue; half, so sp + msl is not twice ACE2's surface pressure weight
+            2d: 0.5
+            tcw: 0.5
+            tp: 0.5     # diagnostic: full-field normalized, as ACE2's precipitation
+            cp: 0.25
+          unscaled: [siconc]          # normalizer 'none': s_full = 1
+          tendency_exclude: [siconc, sd, swvl1]  # near-zero 6-h change (sd factor 2.7e7): full-field weight 1, as T1
+          stdev_min:
+            q: 1.0e-05                # as the normalizer
+          total: 52.0                 # T1: 6 pl groups x 6.5 + surface (10u/10v 0.5)
+  precision: bf16-mixed
+  accum_grad_batches: 2

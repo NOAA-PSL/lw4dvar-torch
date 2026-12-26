@@ -1,0 +1,1023 @@
+description: 6h tendency statistics of the T1 37-level training dataset (/scratch4/BMC/gsienkf/whitaker/aifs_runs/t1-d2/training/training.yaml),
+  1500 evenly spaced pairs, 1979-2021
+variables:
+  10u:
+    stdev: 5.398713516547602
+    tendency_mean: 0.0002673625718033503
+    tendency_stdev: 2.1365690011820413
+  10v:
+    stdev: 4.468782676175329
+    tendency_mean: 0.0010744374027958623
+    tendency_stdev: 2.3995737057104085
+  2d:
+    stdev: 15.311397638874721
+    tendency_mean: -0.00011234324571316835
+    tendency_stdev: 1.6952556708354511
+  2t:
+    stdev: 15.52426354073502
+    tendency_mean: -0.0006151704023754786
+    tendency_stdev: 2.7821184321467136
+  cos_julian_day:
+    stdev: 0.7071182993553455
+    tendency_mean: -8.476898074150086e-09
+    tendency_stdev: 0.003039994183816426
+  cos_latitude:
+    stdev: 0.22745343732901516
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  cos_local_time:
+    stdev: 0.7071067811865476
+    tendency_mean: 0.0
+    tendency_stdev: 0.9999999991876846
+  cos_longitude:
+    stdev: 0.7071067811865476
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  cp:
+    stdev: 0.0012941073990547182
+    tendency_mean: 3.64552966501347e-07
+    tendency_stdev: 0.0013477299672354885
+  cvh:
+    stdev: 0.2588316855652788
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  cvl:
+    stdev: 0.28665528967731657
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  fsr:
+    stdev: 0.4388776552002145
+    tendency_mean: 1.7701498561359706e-06
+    tendency_stdev: 0.0035631192459230484
+  insolation:
+    stdev: 0.32597986862190953
+    tendency_mean: 1.426211306703432e-09
+    tendency_stdev: 0.4683723957158507
+  lai_hv:
+    stdev: 1.270943766654528
+    tendency_mean: 8.068991830429666e-08
+    tendency_stdev: 0.0010533457008090603
+  lai_lv:
+    stdev: 0.7201138111833754
+    tendency_mean: 2.1217752267389305e-08
+    tendency_stdev: 0.0004968644207912301
+  lsm:
+    stdev: 0.4402175721577573
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  msl:
+    stdev: 1080.191897753633
+    tendency_mean: 0.0075777261078042325
+    tendency_stdev: 252.02300705524195
+  q_1:
+    stdev: 1.3500312752824717e-07
+    tendency_mean: -5.962065942366949e-11
+    tendency_stdev: 5.0243948243552836e-08
+  q_10:
+    stdev: 3.1004576723214484e-07
+    tendency_mean: 5.246475541839789e-12
+    tendency_stdev: 3.9682984379422744e-08
+  q_100:
+    stdev: 6.274649332818448e-07
+    tendency_mean: -3.222897164721004e-11
+    tendency_stdev: 1.926261922495833e-07
+  q_1000:
+    stdev: 0.00585415897776823
+    tendency_mean: 3.0220942119618985e-07
+    tendency_stdev: 0.0008355551819736008
+  q_125:
+    stdev: 1.3129133831736442e-06
+    tendency_mean: 1.614172221457424e-10
+    tendency_stdev: 5.931858265291588e-07
+  q_150:
+    stdev: 4.179545411740508e-06
+    tendency_mean: -5.659232713235468e-10
+    tendency_stdev: 1.8173445607710344e-06
+  q_175:
+    stdev: 1.1303962013692596e-05
+    tendency_mean: -7.135734528892781e-10
+    tendency_stdev: 5.074675934603609e-06
+  q_2:
+    stdev: 2.2026136724151e-07
+    tendency_mean: 6.820785704613632e-13
+    tendency_stdev: 3.865429985947201e-08
+  q_20:
+    stdev: 2.5775442402308376e-07
+    tendency_mean: 1.8771478259154526e-11
+    tendency_stdev: 3.643721451198782e-08
+  q_200:
+    stdev: 2.570588891953234e-05
+    tendency_mean: -9.671353916594626e-10
+    tendency_stdev: 1.212161782922305e-05
+  q_225:
+    stdev: 5.025100929065269e-05
+    tendency_mean: 6.543493993107398e-09
+    tendency_stdev: 2.469632158029887e-05
+  q_250:
+    stdev: 8.60419790503286e-05
+    tendency_mean: 1.4389336775425167e-09
+    tendency_stdev: 4.2069111290006073e-05
+  q_3:
+    stdev: 2.6742839786644696e-07
+    tendency_mean: -7.383209506207051e-12
+    tendency_stdev: 3.780818412994283e-08
+  q_30:
+    stdev: 2.3531598528027866e-07
+    tendency_mean: 1.833655875932809e-12
+    tendency_stdev: 3.380777738186854e-08
+  q_300:
+    stdev: 0.0001956889907939373
+    tendency_mean: -6.309314917046892e-10
+    tendency_stdev: 8.873581383018118e-05
+  q_350:
+    stdev: 0.0003645998405202622
+    tendency_mean: -1.0308253273242226e-08
+    tendency_stdev: 0.0001579241183725067
+  q_400:
+    stdev: 0.0005929742000084223
+    tendency_mean: -5.529519156106499e-08
+    tendency_stdev: 0.00025021296034851917
+  q_450:
+    stdev: 0.0008869654500177749
+    tendency_mean: -6.237603920372604e-09
+    tendency_stdev: 0.000363465253996433
+  q_5:
+    stdev: 3.044089785433164e-07
+    tendency_mean: 6.778145177126106e-11
+    tendency_stdev: 3.816197261952411e-08
+  q_50:
+    stdev: 2.621133537542257e-07
+    tendency_mean: 1.0034539036733273e-11
+    tendency_stdev: 3.6266440963459555e-08
+  q_500:
+    stdev: 0.0012583042412890684
+    tendency_mean: -2.3347701307417372e-08
+    tendency_stdev: 0.0004844671208435033
+  q_550:
+    stdev: 0.0016842911875982378
+    tendency_mean: -7.601817765512422e-08
+    tendency_stdev: 0.0006166861747121917
+  q_600:
+    stdev: 0.0020162600188362687
+    tendency_mean: -1.1251615172456165e-07
+    tendency_stdev: 0.0007152245944601458
+  q_650:
+    stdev: 0.0023702092905494607
+    tendency_mean: -2.2419351357398858e-07
+    tendency_stdev: 0.0008435432301990347
+  q_7:
+    stdev: 3.1535934077691294e-07
+    tendency_mean: 2.531985680215493e-11
+    tendency_stdev: 4.0561780147702216e-08
+  q_70:
+    stdev: 3.6102461173608416e-07
+    tendency_mean: 2.7044554797862142e-12
+    tendency_stdev: 5.849665682061561e-08
+  q_700:
+    stdev: 0.0028262634269288467
+    tendency_mean: -1.463089432841339e-07
+    tendency_stdev: 0.0009782987636076626
+  q_750:
+    stdev: 0.003339498818693449
+    tendency_mean: -1.4025864462665556e-07
+    tendency_stdev: 0.0011320206395724042
+  q_775:
+    stdev: 0.0035932190918951815
+    tendency_mean: -2.5824697567544907e-07
+    tendency_stdev: 0.0011931381392195437
+  q_800:
+    stdev: 0.003837232130384585
+    tendency_mean: -1.097133908969499e-07
+    tendency_stdev: 0.0012452928073978613
+  q_825:
+    stdev: 0.004062707980807237
+    tendency_mean: 3.3560556908690123e-07
+    tendency_stdev: 0.0012817298289106776
+  q_850:
+    stdev: 0.004275502245423996
+    tendency_mean: 2.7514618377359926e-07
+    tendency_stdev: 0.0012868596768748671
+  q_875:
+    stdev: 0.00449325637318581
+    tendency_mean: 1.2158160151483675e-07
+    tendency_stdev: 0.0012408955674280478
+  q_900:
+    stdev: 0.004741046166094161
+    tendency_mean: 4.72967778902958e-07
+    tendency_stdev: 0.001161518317611008
+  q_925:
+    stdev: 0.005060843271734656
+    tendency_mean: 3.806326009764566e-07
+    tendency_stdev: 0.0010547876304030598
+  q_950:
+    stdev: 0.005477996799480545
+    tendency_mean: -2.20130863952543e-09
+    tendency_stdev: 0.0009221728609250187
+  q_975:
+    stdev: 0.005756848906208664
+    tendency_mean: 9.321684506995007e-08
+    tendency_stdev: 0.0008578032731042811
+  sd:
+    stdev: 1.7699962140527654
+    tendency_mean: 3.464751993353164e-08
+    tendency_stdev: 0.00034102100465025186
+  sdor:
+    stdev: 61.71079510154032
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  siconc:
+    stdev: 0.1775549357370204
+    tendency_mean: 1.2447617157189769e-06
+    tendency_stdev: 0.005433799566612895
+  sin_julian_day:
+    stdev: 0.707095264487739
+    tendency_mean: 2.8062667697668077e-06
+    tendency_stdev: 0.0030419742395189804
+  sin_latitude:
+    stdev: 0.5600521480301136
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  sin_local_time:
+    stdev: 0.7071067811865476
+    tendency_mean: 0.0
+    tendency_stdev: 0.9999999991876846
+  sin_longitude:
+    stdev: 0.7071067811865476
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  skt:
+    stdev: 16.39058998664981
+    tendency_mean: -0.0007115311668032692
+    tendency_stdev: 4.734269546847501
+  slor:
+    stdev: 0.010003946010435439
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  slt:
+    stdev: 1.2281978742618027
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  sp:
+    stdev: 6802.313085673789
+    tendency_mean: 0.014959674233734292
+    tendency_stdev: 238.20626207808564
+  stl1:
+    stdev: 15.395221858626805
+    tendency_mean: -0.0008419132447116589
+    tendency_stdev: 2.781757805142646
+  swvl1:
+    stdev: 0.13812514205536497
+    tendency_mean: 3.7984585847614795e-06
+    tendency_stdev: 0.004994140199533596
+  t_1:
+    stdev: 9.375506178041265
+    tendency_mean: 0.0024852529023690196
+    tendency_stdev: 3.683478637948709
+  t_10:
+    stdev: 8.948275135746822
+    tendency_mean: 0.0012745978499215747
+    tendency_stdev: 2.111326332411067
+  t_100:
+    stdev: 11.424609441468327
+    tendency_mean: 0.0003111653446520447
+    tendency_stdev: 1.1417741903330583
+  t_1000:
+    stdev: 13.402493657398066
+    tendency_mean: -0.0011385463136844535
+    tendency_stdev: 1.8409256419197388
+  t_125:
+    stdev: 9.671591769495302
+    tendency_mean: -0.00021352615633969584
+    tendency_stdev: 1.0255960926898346
+  t_150:
+    stdev: 7.374162171401923
+    tendency_mean: -0.000640399118706032
+    tendency_stdev: 1.0909659387226256
+  t_175:
+    stdev: 5.628600619088189
+    tendency_mean: -0.00043126706193994595
+    tendency_stdev: 1.269712062458258
+  t_2:
+    stdev: 11.499980048449617
+    tendency_mean: -0.0017624488805336926
+    tendency_stdev: 3.9140859681021074
+  t_20:
+    stdev: 7.64429652913508
+    tendency_mean: 0.00029083674420755376
+    tendency_stdev: 1.6972024097609195
+  t_200:
+    stdev: 5.194386220005023
+    tendency_mean: -0.0005970820595978429
+    tendency_stdev: 1.4136867367688544
+  t_225:
+    stdev: 6.010200973747488
+    tendency_mean: -0.0009872371348123702
+    tendency_stdev: 1.4261584664653022
+  t_250:
+    stdev: 7.256081591784805
+    tendency_mean: -0.0005945491586412702
+    tendency_stdev: 1.3253139530595506
+  t_3:
+    stdev: 11.347157534739445
+    tendency_mean: -0.001741673933513581
+    tendency_stdev: 3.58565307766132
+  t_30:
+    stdev: 6.9710488215389494
+    tendency_mean: -0.00027761249289941535
+    tendency_stdev: 1.5290050866582543
+  t_300:
+    stdev: 9.36280920709973
+    tendency_mean: -0.0006986454456571549
+    tendency_stdev: 1.108940196824755
+  t_350:
+    stdev: 10.443938270752707
+    tendency_mean: -0.0004934000754482532
+    tendency_stdev: 1.1203232475514702
+  t_400:
+    stdev: 10.86006611801734
+    tendency_mean: -0.0004188788376157246
+    tendency_stdev: 1.203242818363822
+  t_450:
+    stdev: 10.958316632662752
+    tendency_mean: -5.3082418189477666e-05
+    tendency_stdev: 1.2518169390143996
+  t_5:
+    stdev: 10.178978593428642
+    tendency_mean: 0.0008898473772422347
+    tendency_stdev: 2.8186289017173736
+  t_50:
+    stdev: 7.435358070500392
+    tendency_mean: -5.0162290139173075e-06
+    tendency_stdev: 1.416252732897592
+  t_500:
+    stdev: 10.909098204773702
+    tendency_mean: 0.00026798797158337145
+    tendency_stdev: 1.2570067456692489
+  t_550:
+    stdev: 10.845885722403535
+    tendency_mean: 0.00011473245418891705
+    tendency_stdev: 1.2498016000978847
+  t_600:
+    stdev: 10.882095704108
+    tendency_mean: -3.3021716970615284e-05
+    tendency_stdev: 1.2320513215079105
+  t_650:
+    stdev: 11.16812533675329
+    tendency_mean: -6.139007497716833e-05
+    tendency_stdev: 1.212305192105242
+  t_7:
+    stdev: 9.566081650197185
+    tendency_mean: 0.0022897516427216706
+    tendency_stdev: 2.4756355858699135
+  t_70:
+    stdev: 9.758982605689637
+    tendency_mean: 0.0005721836877247644
+    tendency_stdev: 1.4034748689703518
+  t_700:
+    stdev: 11.501169969767323
+    tendency_mean: -0.0002050265312194824
+    tendency_stdev: 1.2094400090728181
+  t_750:
+    stdev: 11.774437837150767
+    tendency_mean: -0.0004852535676703882
+    tendency_stdev: 1.2461997101148945
+  t_775:
+    stdev: 11.904759287886126
+    tendency_mean: -0.0006492325159607741
+    tendency_stdev: 1.276530195526554
+  t_800:
+    stdev: 12.046448261773484
+    tendency_mean: -0.0009302050701524845
+    tendency_stdev: 1.3214455439041952
+  t_825:
+    stdev: 12.19836356558108
+    tendency_mean: -0.0012181966494000148
+    tendency_stdev: 1.3962927935745897
+  t_850:
+    stdev: 12.34183723126263
+    tendency_mean: -0.0007217553883002548
+    tendency_stdev: 1.474912459142465
+  t_875:
+    stdev: 12.472557304053224
+    tendency_mean: -0.0005422251196765395
+    tendency_stdev: 1.5398933588515402
+  t_900:
+    stdev: 12.610952141389415
+    tendency_mean: -0.0009496201777584338
+    tendency_stdev: 1.5911195395599027
+  t_925:
+    stdev: 12.757510381142565
+    tendency_mean: -0.0009482411243297436
+    tendency_stdev: 1.6531985861066532
+  t_950:
+    stdev: 12.90668521300805
+    tendency_mean: -0.0007463491810692681
+    tendency_stdev: 1.7513788461639361
+  t_975:
+    stdev: 13.131096409456148
+    tendency_mean: -0.0006110809010803384
+    tendency_stdev: 1.8353918962202584
+  tcw:
+    stdev: 17.1599969686331
+    tendency_mean: -0.0002309970848784023
+    tendency_stdev: 3.180730771445863
+  tp:
+    stdev: 0.0023545720072642054
+    tendency_mean: 1.9871567292188212e-07
+    tendency_stdev: 0.0023216116464158435
+  u_1:
+    stdev: 39.16030035162028
+    tendency_mean: -0.0252776519625208
+    tendency_stdev: 8.154570737104176
+  u_10:
+    stdev: 24.704330888256813
+    tendency_mean: 0.0005759134917061033
+    tendency_stdev: 3.7923469951911497
+  u_100:
+    stdev: 14.20076704072766
+    tendency_mean: 0.0005849169232866909
+    tendency_stdev: 2.8177933546770406
+  u_1000:
+    stdev: 5.98472525892386
+    tendency_mean: 0.0003299218695724867
+    tendency_stdev: 2.2076759001632418
+  u_125:
+    stdev: 15.994600354835704
+    tendency_mean: -0.00491906003447799
+    tendency_stdev: 3.045671767751113
+  u_150:
+    stdev: 17.429518416135508
+    tendency_mean: -0.0038976956420710895
+    tendency_stdev: 3.333021400108146
+  u_175:
+    stdev: 18.337581449046418
+    tendency_mean: -0.005064187528205073
+    tendency_stdev: 3.70350059660398
+  u_2:
+    stdev: 34.73716073797907
+    tendency_mean: -0.00604875753017304
+    tendency_stdev: 6.574923226700268
+  u_20:
+    stdev: 21.06793372524348
+    tendency_mean: -0.0022176895219162304
+    tendency_stdev: 3.14542636140417
+  u_200:
+    stdev: 18.808903975979568
+    tendency_mean: -0.002688537137268939
+    tendency_stdev: 4.187331131784251
+  u_225:
+    stdev: 18.838946216066688
+    tendency_mean: 0.000708788394440766
+    tendency_stdev: 4.666145550947251
+  u_250:
+    stdev: 18.497412214541786
+    tendency_mean: 0.0021667081447762863
+    tendency_stdev: 4.993824614510359
+  u_3:
+    stdev: 31.48103467361837
+    tendency_mean: -0.002877535226755823
+    tendency_stdev: 5.664855018738444
+  u_30:
+    stdev: 18.280084450691316
+    tendency_mean: 0.0046245210190212285
+    tendency_stdev: 2.910866474259289
+  u_300:
+    stdev: 17.18093724850672
+    tendency_mean: 0.0022608068555200426
+    tendency_stdev: 5.162449469020604
+  u_350:
+    stdev: 15.629596116746557
+    tendency_mean: 0.0015849117515369252
+    tendency_stdev: 4.891972451770532
+  u_400:
+    stdev: 14.195829750312358
+    tendency_mean: -0.002349231333964275
+    tendency_stdev: 4.435262619113607
+  u_450:
+    stdev: 12.94884644213044
+    tendency_mean: -0.0007051971210806922
+    tendency_stdev: 3.9743061384294616
+  u_5:
+    stdev: 28.263043862397943
+    tendency_mean: -0.008373545652856335
+    tendency_stdev: 4.733946206605462
+  u_50:
+    stdev: 14.62940307258489
+    tendency_mean: 0.0030912650015626295
+    tendency_stdev: 2.72750112130228
+  u_500:
+    stdev: 11.870241338707658
+    tendency_mean: -0.0003742776955432596
+    tendency_stdev: 3.574139239831713
+  u_550:
+    stdev: 10.969147237624375
+    tendency_mean: 0.002120163224370125
+    tendency_stdev: 3.2687684038980858
+  u_600:
+    stdev: 10.221954979194518
+    tendency_mean: 0.0032791742552786074
+    tendency_stdev: 3.028336550856666
+  u_650:
+    stdev: 9.593340200310278
+    tendency_mean: 0.0036746306883774643
+    tendency_stdev: 2.862468801643207
+  u_7:
+    stdev: 26.500158768944537
+    tendency_mean: -0.0058058452429867735
+    tendency_stdev: 4.344659358673426
+  u_70:
+    stdev: 13.008638778753753
+    tendency_mean: -0.00623779365833275
+    tendency_stdev: 2.6762838187381894
+  u_700:
+    stdev: 9.046273124978292
+    tendency_mean: 0.0027640331683078025
+    tendency_stdev: 2.7517384254115282
+  u_750:
+    stdev: 8.589110041279612
+    tendency_mean: 0.0018535021140513109
+    tendency_stdev: 2.7032759813662746
+  u_775:
+    stdev: 8.393430978664604
+    tendency_mean: 0.001620672829235971
+    tendency_stdev: 2.698521525439968
+  u_800:
+    stdev: 8.22699399489734
+    tendency_mean: 0.0013707208425133741
+    tendency_stdev: 2.710012779679926
+  u_825:
+    stdev: 8.095704084515779
+    tendency_mean: 0.0009376335547360174
+    tendency_stdev: 2.7359538628001854
+  u_850:
+    stdev: 7.998181009402625
+    tendency_mean: 0.0007108716626733255
+    tendency_stdev: 2.7684722182848245
+  u_875:
+    stdev: 7.922361195374598
+    tendency_mean: 0.0008852726112906875
+    tendency_stdev: 2.8086158484452017
+  u_900:
+    stdev: 7.844489804998174
+    tendency_mean: 0.0009257248952901469
+    tendency_stdev: 2.856678876781828
+  u_925:
+    stdev: 7.702992229310389
+    tendency_mean: 0.0008088674396077673
+    tendency_stdev: 2.8777770092316897
+  u_950:
+    stdev: 7.3936573031984345
+    tendency_mean: 0.000597281379503872
+    tendency_stdev: 2.7968646317729453
+  u_975:
+    stdev: 6.80559077328096
+    tendency_mean: 0.000481713447623988
+    tendency_stdev: 2.5580966107435104
+  v_1:
+    stdev: 12.029624463899678
+    tendency_mean: 0.01096866104171305
+    tendency_stdev: 9.472877118689386
+  v_10:
+    stdev: 8.215249743892455
+    tendency_mean: 0.00966421542059257
+    tendency_stdev: 4.350276583199152
+  v_100:
+    stdev: 6.933432479421693
+    tendency_mean: -0.00540131119762321
+    tendency_stdev: 3.1139854661663406
+  v_1000:
+    stdev: 4.972797007424784
+    tendency_mean: 0.0012587476192480673
+    tendency_stdev: 2.532622824037967
+  v_125:
+    stdev: 8.308089405322873
+    tendency_mean: -0.005598934402871469
+    tendency_stdev: 3.381129346949014
+  v_150:
+    stdev: 9.587654608505696
+    tendency_mean: -0.00030051411807195715
+    tendency_stdev: 3.7285435043395085
+  v_175:
+    stdev: 10.770165709738562
+    tendency_mean: 0.0022479299496268343
+    tendency_stdev: 4.23395139201166
+  v_2:
+    stdev: 10.690687755710702
+    tendency_mean: 0.00416706370181772
+    tendency_stdev: 7.421197588736188
+  v_20:
+    stdev: 6.877046647702637
+    tendency_mean: -0.004083466103163716
+    tendency_stdev: 3.6267212519141445
+  v_200:
+    stdev: 11.785938040906062
+    tendency_mean: 0.002064447469478757
+    tendency_stdev: 4.913611216787945
+  v_225:
+    stdev: 12.45539256062307
+    tendency_mean: 0.0013514809006125608
+    tendency_stdev: 5.594872205640863
+  v_250:
+    stdev: 12.696598529169671
+    tendency_mean: -0.0034138654072878635
+    tendency_stdev: 6.081363536806313
+  v_3:
+    stdev: 9.978433860605223
+    tendency_mean: -0.0132728931295641
+    tendency_stdev: 6.349605783235506
+  v_30:
+    stdev: 6.140423608109553
+    tendency_mean: -0.002170954949541267
+    tendency_stdev: 3.3281986218748996
+  v_300:
+    stdev: 12.226361268298104
+    tendency_mean: -0.004041360690583276
+    tendency_stdev: 6.372548559820304
+  v_350:
+    stdev: 11.183917577957114
+    tendency_mean: -0.0015584926438944385
+    tendency_stdev: 6.051611713065582
+  v_400:
+    stdev: 10.058647979853983
+    tendency_mean: -0.0005028240660110102
+    tendency_stdev: 5.48124643527953
+  v_450:
+    stdev: 9.047653889309379
+    tendency_mean: -0.0017941013032266025
+    tendency_stdev: 4.891210226446535
+  v_5:
+    stdev: 9.306894407067373
+    tendency_mean: 0.0062826835858120125
+    tendency_stdev: 5.395425573137161
+  v_50:
+    stdev: 5.499592284087969
+    tendency_mean: -0.004616081511427287
+    tendency_stdev: 3.0586387160966724
+  v_500:
+    stdev: 8.194905491505706
+    tendency_mean: -0.0016112132943207913
+    tendency_stdev: 4.365216547988938
+  v_550:
+    stdev: 7.513890123977978
+    tendency_mean: -0.000991251004119397
+    tendency_stdev: 3.94890100708033
+  v_600:
+    stdev: 6.965703327500325
+    tendency_mean: -0.00031772145783334613
+    tendency_stdev: 3.614109754483184
+  v_650:
+    stdev: 6.520436486641694
+    tendency_mean: 0.00029812419712400314
+    tendency_stdev: 3.3703993181575225
+  v_7:
+    stdev: 8.87293852427052
+    tendency_mean: 0.010945149591598733
+    tendency_stdev: 4.998375999016332
+  v_70:
+    stdev: 5.607164888672076
+    tendency_mean: 0.0008911683080400984
+    tendency_stdev: 2.984076594717019
+  v_700:
+    stdev: 6.144859703405917
+    tendency_mean: 0.0004248896694061795
+    tendency_stdev: 3.19711327927071
+  v_750:
+    stdev: 5.857568970855963
+    tendency_mean: 0.0012359106168008075
+    tendency_stdev: 3.0998433167225063
+  v_775:
+    stdev: 5.750083841119754
+    tendency_mean: 0.0017671834971162274
+    tendency_stdev: 3.078331331340229
+  v_800:
+    stdev: 5.6730655870998214
+    tendency_mean: 0.0017059093648636454
+    tendency_stdev: 3.0796577207840428
+  v_825:
+    stdev: 5.6329977249518
+    tendency_mean: 0.0012386094311482392
+    tendency_stdev: 3.104670147269533
+  v_850:
+    stdev: 5.641248530400764
+    tendency_mean: 0.0006686566847974646
+    tendency_stdev: 3.150939013739829
+  v_875:
+    stdev: 5.709626310614062
+    tendency_mean: 5.944827147321101e-05
+    tendency_stdev: 3.217312660591608
+  v_900:
+    stdev: 5.833644569473532
+    tendency_mean: 8.721761953347423e-05
+    tendency_stdev: 3.293010789683103
+  v_925:
+    stdev: 5.951936118358695
+    tendency_mean: 0.0007762683432589771
+    tendency_stdev: 3.331412057575881
+  v_950:
+    stdev: 5.936630877839392
+    tendency_mean: 0.0012784891990472213
+    tendency_stdev: 3.2489661500300873
+  v_975:
+    stdev: 5.618755491111727
+    tendency_mean: 0.00122020196926149
+    tendency_stdev: 2.973932184793271
+  w_1:
+    stdev: 0.000861674257350866
+    tendency_mean: 3.705520261553238e-09
+    tendency_stdev: 0.001227281837745627
+  w_10:
+    stdev: 0.004107436377894052
+    tendency_mean: 1.5605934400205933e-07
+    tendency_stdev: 0.005753506596720257
+  w_100:
+    stdev: 0.023694647378739206
+    tendency_mean: -5.679875576364048e-07
+    tendency_stdev: 0.030362484834199375
+  w_1000:
+    stdev: 0.08957210128993638
+    tendency_mean: -6.734960444833786e-06
+    tendency_stdev: 0.0699731850440975
+  w_125:
+    stdev: 0.036022220660279276
+    tendency_mean: -8.892172042081306e-07
+    tendency_stdev: 0.04488758734545146
+  w_150:
+    stdev: 0.05049717247696222
+    tendency_mean: -1.607233862504041e-06
+    tendency_stdev: 0.061636488281372095
+  w_175:
+    stdev: 0.06586977180365888
+    tendency_mean: -3.653597822311555e-06
+    tendency_stdev: 0.07846162552909847
+  w_2:
+    stdev: 0.0015222415356695952
+    tendency_mean: -7.03625964273462e-08
+    tendency_stdev: 0.002143923263844359
+  w_20:
+    stdev: 0.006250148644743022
+    tendency_mean: 6.764894962879308e-08
+    tendency_stdev: 0.008714247950134854
+  w_200:
+    stdev: 0.08141954546490539
+    tendency_mean: -3.383029554674268e-06
+    tendency_stdev: 0.09414217810568092
+  w_225:
+    stdev: 0.09656781147317327
+    tendency_mean: -1.886812223441637e-06
+    tendency_stdev: 0.1086823261840982
+  w_250:
+    stdev: 0.11100083787856183
+    tendency_mean: -2.702811652167919e-06
+    tendency_stdev: 0.12296142995943946
+  w_3:
+    stdev: 0.0019516899692022067
+    tendency_mean: -1.3677047567648525e-07
+    tendency_stdev: 0.0027396119452182217
+  w_30:
+    stdev: 0.007942663081776035
+    tendency_mean: 3.439898611847145e-07
+    tendency_stdev: 0.011032519976458441
+  w_300:
+    stdev: 0.13768841206419735
+    tendency_mean: -1.9429353382096476e-06
+    tendency_stdev: 0.15274621258547874
+  w_350:
+    stdev: 0.15933132973804026
+    tendency_mean: -7.214797994837573e-07
+    tendency_stdev: 0.17941052971264218
+  w_400:
+    stdev: 0.17447944666378526
+    tendency_mean: -4.137269830575437e-06
+    tendency_stdev: 0.1987552024126819
+  w_450:
+    stdev: 0.1836963197866228
+    tendency_mean: -3.3529311696978124e-06
+    tendency_stdev: 0.21059946824134157
+  w_5:
+    stdev: 0.002555503897748415
+    tendency_mean: -2.5897974389375473e-07
+    tendency_stdev: 0.003574348333324413
+  w_50:
+    stdev: 0.010963982598724616
+    tendency_mean: 2.0667339439248205e-07
+    tendency_stdev: 0.015030422858473905
+  w_500:
+    stdev: 0.18785904443379872
+    tendency_mean: -4.183761072502396e-06
+    tendency_stdev: 0.21625726975136503
+  w_550:
+    stdev: 0.18963955305593055
+    tendency_mean: -2.336999171966739e-06
+    tendency_stdev: 0.2197309749375439
+  w_600:
+    stdev: 0.19083779527440534
+    tendency_mean: -2.508557279629323e-07
+    tendency_stdev: 0.22272510908697923
+  w_650:
+    stdev: 0.19254097314578975
+    tendency_mean: -5.805248125377213e-07
+    tendency_stdev: 0.22536300820339583
+  w_7:
+    stdev: 0.003236641098095084
+    tendency_mean: -4.908220392600658e-08
+    tendency_stdev: 0.0045371305773994315
+  w_70:
+    stdev: 0.014294346922599345
+    tendency_mean: -1.6221068256726266e-07
+    tendency_stdev: 0.01913678251735769
+  w_700:
+    stdev: 0.19285347122518365
+    tendency_mean: -1.1892067195869355e-06
+    tendency_stdev: 0.22530585064855174
+  w_750:
+    stdev: 0.19141572884329028
+    tendency_mean: -3.5386839895092624e-06
+    tendency_stdev: 0.2226177650047125
+  w_775:
+    stdev: 0.18961156422523587
+    tendency_mean: -4.8763967517781685e-06
+    tendency_stdev: 0.21939327701481665
+  w_800:
+    stdev: 0.18692048951321186
+    tendency_mean: -6.785028588101247e-06
+    tendency_stdev: 0.2147404708488182
+  w_825:
+    stdev: 0.18287024892902493
+    tendency_mean: -9.271182584457085e-06
+    tendency_stdev: 0.20822429025031627
+  w_850:
+    stdev: 0.17706448893452664
+    tendency_mean: -9.249899190457889e-06
+    tendency_stdev: 0.19935549006490647
+  w_875:
+    stdev: 0.16890898763146978
+    tendency_mean: -7.388106496100571e-06
+    tendency_stdev: 0.1871114390942921
+  w_900:
+    stdev: 0.15740662561472496
+    tendency_mean: -6.997529637317975e-06
+    tendency_stdev: 0.16997223213829776
+  w_925:
+    stdev: 0.1411994344574126
+    tendency_mean: -8.438560702584725e-06
+    tendency_stdev: 0.1464096588228297
+  w_950:
+    stdev: 0.12092249575099047
+    tendency_mean: -8.875268346754025e-06
+    tendency_stdev: 0.11718973560269237
+  w_975:
+    stdev: 0.10116627072043745
+    tendency_mean: -9.012189693503018e-06
+    tendency_stdev: 0.08780225730109922
+  z:
+    stdev: 6171.401150581053
+    tendency_mean: 0.0
+    tendency_stdev: 0.0
+  z_1:
+    stdev: 11540.364272788143
+    tendency_mean: -0.10141236100777117
+    tendency_stdev: 1127.4397660655377
+  z_10:
+    stdev: 6398.106279787246
+    tendency_mean: -0.14331551339285714
+    tendency_stdev: 359.6189488253767
+  z_100:
+    stdev: 4096.5685268226525
+    tendency_mean: -0.24395172655216601
+    tendency_stdev: 192.43663695703964
+  z_1000:
+    stdev: 870.597724573015
+    tendency_mean: 0.004298654437932016
+    tendency_stdev: 202.2424680449853
+  z_125:
+    stdev: 4458.394442474585
+    tendency_mean: -0.2570060107680225
+    tendency_stdev: 199.51486431082998
+  z_150:
+    stdev: 4701.013698862626
+    tendency_mean: -0.23060749460048777
+    tendency_stdev: 211.40786955742894
+  z_175:
+    stdev: 4813.59748812975
+    tendency_mean: -0.202484566437252
+    tendency_stdev: 227.9919330526335
+  z_2:
+    stdev: 9956.643645248472
+    tendency_mean: -0.06138632502480159
+    tendency_stdev: 779.5721573291539
+  z_20:
+    stdev: 5094.530516946848
+    tendency_mean: -0.16531903366815476
+    tendency_stdev: 281.41189738095505
+  z_200:
+    stdev: 4815.366428042321
+    tendency_mean: -0.18807677563864086
+    tendency_stdev: 249.05988634034352
+  z_225:
+    stdev: 4730.305233322784
+    tendency_mean: -0.1589839541480655
+    tendency_stdev: 270.04637851630645
+  z_250:
+    stdev: 4582.764340216201
+    tendency_mean: -0.13397957253430887
+    tendency_stdev: 285.83816373657197
+  z_3:
+    stdev: 8962.8395566258
+    tendency_mean: 0.21994307880704364
+    tendency_stdev: 615.1788308525602
+  z_30:
+    stdev: 4440.289987352566
+    tendency_mean: -0.18594341259507274
+    tendency_stdev: 247.11555229760438
+  z_300:
+    stdev: 4192.493702108535
+    tendency_mean: -0.10664406337838955
+    tendency_stdev: 295.72628079492154
+  z_350:
+    stdev: 3774.6779349278454
+    tendency_mean: -0.08138304152715774
+    tendency_stdev: 284.13591847228855
+  z_400:
+    stdev: 3382.1364124955844
+    tendency_mean: -0.06241253461888228
+    tendency_stdev: 263.5317596429596
+  z_450:
+    stdev: 3027.613115987334
+    tendency_mean: -0.053531987653459824
+    tendency_stdev: 241.78075639092617
+  z_5:
+    stdev: 7817.751139596413
+    tendency_mean: 0.25141676432291665
+    tendency_stdev: 478.84683908384005
+  z_50:
+    stdev: 3839.94585732795
+    tendency_mean: -0.1280442325975529
+    tendency_stdev: 212.68859429097787
+  z_500:
+    stdev: 2710.5374194115598
+    tendency_mean: -0.05812403596746858
+    tendency_stdev: 222.35891609318494
+  z_550:
+    stdev: 2426.367300235169
+    tendency_mean: -0.06443680051773314
+    tendency_stdev: 206.5437171500059
+  z_600:
+    stdev: 2169.459463259668
+    tendency_mean: -0.06501092277405754
+    tendency_stdev: 194.501146398435
+  z_650:
+    stdev: 1934.3018955811585
+    tendency_mean: -0.06511079437417328
+    tendency_stdev: 186.05338678224848
+  z_7:
+    stdev: 7118.868459005771
+    tendency_mean: 0.053454029224537035
+    tendency_stdev: 415.64625270132746
+  z_70:
+    stdev: 3736.594365563729
+    tendency_mean: -0.17085369543650794
+    tendency_stdev: 196.99157297141875
+  z_700:
+    stdev: 1717.4246302196082
+    tendency_mean: -0.06251652244285301
+    tendency_stdev: 180.76069582104583
+  z_750:
+    stdev: 1518.1243858265489
+    tendency_mean: -0.05706525268554687
+    tendency_stdev: 178.28264483355767
+  z_775:
+    stdev: 1425.162405307728
+    tendency_mean: -0.052138164395125454
+    tendency_stdev: 178.02341517919695
+  z_800:
+    stdev: 1336.9325654418626
+    tendency_mean: -0.0455144276452443
+    tendency_stdev: 178.45292124975535
+  z_825:
+    stdev: 1253.8070648501123
+    tendency_mean: -0.03693420666891431
+    tendency_stdev: 179.54171684334466
+  z_850:
+    stdev: 1176.549338903641
+    tendency_mean: -0.029753005392084676
+    tendency_stdev: 181.3657192586903
+  z_875:
+    stdev: 1105.9273332601986
+    tendency_mean: -0.025949608083250662
+    tendency_stdev: 183.89035101864485
+  z_900:
+    stdev: 1042.5425106706932
+    tendency_mean: -0.020479841028445613
+    tendency_stdev: 186.98040350452328
+  z_925:
+    stdev: 986.8823691642132
+    tendency_mean: -0.01347283634034493
+    tendency_stdev: 190.51061575675934
+  z_950:
+    stdev: 939.4783683271112
+    tendency_mean: -0.00725134745095125
+    tendency_stdev: 194.36875631879943
+  z_975:
+    stdev: 900.7679084184103
+    tendency_mean: -0.002376602579858557
+    tendency_stdev: 198.37151878640685
