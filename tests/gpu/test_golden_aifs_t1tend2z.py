@@ -47,14 +47,27 @@ def test_2015_configs_load(tmp_path, variant, case, sdate):
     path, exp, windows = golden.config(tmp_path, variant, '/nonexistent/t1-tend2z.ckpt', case=case)
     loaded, _ = utils.load_config(path)
     assert exp['sdate'] == sdate and golden.cycle_dates(case)[0] == sdate and 'aifs_zarr_paths' not in exp
-    base = 'all' if variant == golden.RAD_VARIANT else variant
+    base = 'all' if variant in golden.RAD_VARIANTS else variant
     _, exp_g, windows_g = golden.config(tmp_path, base, '/nonexistent/t1-tend2z.ckpt')
     differ = {k for k in exp.keys() | exp_g.keys() if exp.get(k) != exp_g.get(k)}
     assert differ == {'sdate', 'exp_name', 'aifs_zarr_paths', 'observations'} and windows == windows_g
-    sensors = set(golden.RAD_SENSORS) if variant == golden.RAD_VARIANT else set()
+    sensors = set(golden.RAD_SENSORS) if variant in golden.RAD_VARIANTS else set()
     assert set(exp['observations']) - set(exp_g['observations']) == sensors
     import radiance_obs
     assert set(radiance_obs.enabled_sensors(loaded)) == sensors
+
+
+def test_rad_varbc_differs_from_rad_only_in_the_bias_correction(tmp_path):
+    """`rad_varbc` = `rad` with raw-Tb obs files, decoders and error tables, and
+    `varbc` in place of `scene_bc`: same channels, QC and held-out AMSU-A."""
+    rad, new = (golden.config(tmp_path, v, '/nonexistent/t1-tend2z.ckpt', case='jan2015')[1]['observations']
+                for v in ('rad', 'rad_varbc'))
+    differ = {name: {k for k in rad[name].keys() | new[name].keys() if rad[name].get(k) != new[name].get(k)}
+              for name in rad}
+    assert differ == {'psobs': set(), 'raobs': set(), 'amsua': set(),
+                      'atms': {'path', 'bundle', 'oberr_table', 'corr_r', 'scene_bc', 'varbc'},
+                      'iasi': {'path', 'bundle', 'corr_r', 'varbc'}}
+    assert not any({'scene_bc', 'extra_bc'} & set(new[s]) for s in golden.RAD_SENSORS)
 
 
 @pytest.mark.parametrize('variant', golden.VARIANTS)

@@ -133,7 +133,9 @@ and MI300X.
 2015-01-01T00 and 2015-05-01T00 (the 2015 prepbufr archive; ICs, verification and forcings straight from the training zarrs) and
 adds **`rad`**: `all` with ATMS and IASI radiances in the cost and AMSU-A held
 out (the sensor blocks of `configs/config_test_aifs_t1tend2z_radiances.yml`,
-`docs/radiances.md`). Radiance obs files exist for 2015 but not for December
+`docs/radiances.md`). They also add **`rad_varbc`**: `rad` on raw brightness
+temperatures, whose bias lw4dvar corrects online
+(`configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). Radiance obs files exist for 2015 but not for December
 2025, so radiances are not in `all` or `wc` and have no golden file.
 
 To test a branch, run its code and main's on the same GPU type, then compare:
@@ -141,7 +143,7 @@ To test a branch, run its code and main's on the same GPU type, then compare:
 ```
 sbatch ... slurm/run_golden_aifs_t1tend2z.sh run [VARIANT] --case jan2015 --workdir DIR
 python tests/gpu/aifs_t1tend2z_golden.py compare ps all wc wc_ps --workdir DIR --base DIR_MAIN
-sbatch ... slurm/run_golden_aifs_t1tend2z.sh ref [all|rad] --case jan2015 --workdir DIR   # January 2015, 124 cycles (may2015: May)
+sbatch ... slurm/run_golden_aifs_t1tend2z.sh ref [all|rad|rad_varbc] --case jan2015 --workdir DIR   # January 2015, 124 cycles (may2015: May)
 ```
 
 `run` works on any GPU. `compare` uses the golden tolerance, so it means

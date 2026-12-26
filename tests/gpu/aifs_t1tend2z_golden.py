@@ -27,8 +27,8 @@ set of the GPU they run on (`gpu_family`).
 
 Two more cases, `--case jan2015` and `--case may2015`, run the same variants
 from 2015-01-01T00 and 2015-05-01T00 and add `rad`: `all` with satellite radiances (ATMS and IASI in the cost, AMSU-A
-held out; docs/radiances.md), whose obs files exist for 2015 but not for
-December 2025. They have no committed golden files: `run` writes the summaries of
+held out; docs/radiances.md), and `rad_varbc`: `rad` on raw brightness temperatures with online bias correction
+(`varbc`). Their obs files exist for 2015 but not for December 2025. They have no committed golden files: `run` writes the summaries of
 a code version, and `compare` tests two versions run on the same GPU type.
 
 Machine-specific inputs, overridable by environment variables:
@@ -82,8 +82,9 @@ ZARR_STANDINS = {
 SDATES_2015 = {'jan2015': '2015-01-01T00', 'may2015': '2015-05-01T00'}
 CASES = ('dec2025', *SDATES_2015)
 PARQUET_2015 = '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/prepbufr_to_parquet/data/prepbufr_parquet'
-RAD_VARIANT = 'rad'     # 2015 cases only: `all` + the observations.<sensor> blocks of RAD_CONFIG
-RAD_CONFIG = os.path.join(REPO_ROOT, 'configs', 'config_test_aifs_t1tend2z_radiances.yml')
+# 2015 cases only: `all` + the observations.<sensor> blocks of these configs
+RAD_VARIANTS = {'rad': 'config_test_aifs_t1tend2z_radiances.yml',
+                'rad_varbc': 'config_test_aifs_t1tend2z_radiances_varbc.yml'}
 RAD_SENSORS = ('atms', 'amsua', 'iasi')
 CYCLE_DATES = tuple((datetime.strptime(SDATE, '%Y-%m-%dT%H') + timedelta(hours=6 * k)).strftime('%Y-%m-%dT%H')
                     for k in range(N_CYCLES))
@@ -149,7 +150,7 @@ def cycle_dates(case='dec2025'):
 
 
 def variants(case='dec2025'):
-    return VARIANTS + ((RAD_VARIANT,) if case in SDATES_2015 else ())
+    return VARIANTS + (tuple(RAD_VARIANTS) if case in SDATES_2015 else ())
 
 
 def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
@@ -160,7 +161,7 @@ def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
     observations = {'psobs': {
         'path': os.environ.get('LW4DVAR_PREPBUFR_PARQUET', PARQUET), 'nobs_max': 15000, 'use_source_error': True,
     }}
-    if variant in ('all', 'wc', RAD_VARIANT):
+    if variant in ('all', 'wc', *RAD_VARIANTS):
         # the settings established for AIFS (docs/integrate_multiple_parquetobs_history.md): all four
         # variables, dt_obs/2 time window; error tables, QC and drift corrections at their defaults
         observations['raobs'] = {
@@ -168,8 +169,8 @@ def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
             'variables': ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
             'time_tolerance_hours': 3.0,
         }
-    if variant == RAD_VARIANT:
-        with open(RAD_CONFIG) as f:
+    if variant in RAD_VARIANTS:
+        with open(os.path.join(REPO_ROOT, 'configs', RAD_VARIANTS[variant])) as f:
             rad = yaml.safe_load(f)['exp']['observations']
         observations.update({sensor: rad[sensor] for sensor in RAD_SENSORS})
     out = os.path.join(str(workdir), 'output') + '/'
@@ -494,8 +495,8 @@ def main(argv=None):
            exit 1 on a mismatch. Meaningful only between runs on the same GPU type; no GPU needed.
     configs: rewrite configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml (the ref run's configs, the
            starting point for experiments); no GPU needed.
-    --case jan2015 / may2015 (run, compare, ref): the same variants plus `rad` (all + radiances) from the 1st of
-           that month of 2015."""
+    --case jan2015 / may2015 (run, compare, ref): the same variants plus `rad` (all + radiances) and
+           `rad_varbc` (raw radiances, online bias correction) from the 1st of that month of 2015."""
     import argparse
     sys.path[:0] = [os.path.join(REPO_ROOT, 'src'), os.path.join(REPO_ROOT, 'tests', 'golden')]
     from golden_compare import compare, report
