@@ -252,6 +252,22 @@ All of January 2015 (124 cycles from a fresh start) confirms it:
 
 The cost is in the stratosphere outside the tropics: the 120 h fit to radiosonde temperatures above 100 hPa is 1.8% worse globally than with the H2iRZ settings (2.7% in the NH). The configuration was chosen on the first 10 days of the same month; 11–31 January alone gives the same picture, but no other season has been run. Record: `frolovsa/pr41-golden-2015` in lw4dvar-torch-experiments.
 
+**The same channels with their bias corrected online** (golden variant `rad_varbc`, `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). ATMS and IASI enter as raw brightness temperatures, through decoders and error tables trained on raw brightness temperatures (radianced branch `raw-target`, not in a release yet). `varbc` starts from 0 and replaces both GSI's bias correction and `scene_bc`. AMSU-A is unchanged: held out, GSI-corrected. All of January 2015, 124 cycles, RMSE vs ERA5; brackets are 95% block-bootstrap intervals:
+
+| 2015-01-01 to 01-31 | `rad`, change from no radiances | `rad_varbc`, change from no radiances | `rad_varbc`, change from `rad` |
+| --- | --- | --- | --- |
+| z500, global | −28.1% | −27.8% | +0.4% [+0.1, +0.8] |
+| z500, SH | −41.2% | −40.1% | +2.0% [+1.2, +2.8] |
+| z500, tropics | −15.5% | −17.1% | −1.9% [−2.7, −1.0] |
+| t850, global | −17.9% | −17.2% | +1.0% [+0.7, +1.3] |
+| t250, global | −12.6% | −13.8% | −1.4% [−2.0, −0.6] |
+| t250, SH | −20.9% | −24.2% | −4.2% [−5.3, −2.9] |
+| t50, global | +5.6% | +6.7% | +1.1% [+0.2, +2.0] |
+| t50, tropics | +9.7% | +11.7% | +1.8% [+0.3, +3.4] |
+| q850, global | −26.0% | −26.1% | 0.0% [−0.2, +0.1] |
+
+So the online correction does about as well as GSI's correction plus a table fitted against ERA5, and needs neither. It is slightly worse for SH z500, where the mean error doubles (−1.24 against −0.63 m), t850 and tropical t50. At 120 h, on obs not yet assimilated, the fit to surface pressure and radiosondes is within about 1% of `rad`; surface pressure is 2.9% worse than without radiances. What this does not show: it is one month, GSI's QC still selects the obs, and ERA5 is both the decoders' training state and the reference here. The stratospheric channels stay monitored only.
+
 ### How H2iRZ was built
 
 H2iRZ is the research branch's best cycled configuration on the T1 model, and "the candidate" in this section; its radiance settings are the release's. They were built one change at a time on cycled T1 runs. The biggest single gain came from going from 30 to 77 IASI channels (z500 −4.6%, every variable 4–6% better); the scattering screen did nothing and was dropped.
@@ -346,6 +362,7 @@ The loss history (`<date>_loss_latent_<window>h<suffix>_<iterations>it.json`) ha
 - **Training period and test period.** A decoder must not be scored on months it was trained on. The 2015–16 IASI and AMSU-A decoders exclude only Jan–Feb 2015, so runs from March to June 2015 overlap their training data. The release manifest lists each decoder's training and held-out months. Before choosing a test period, always check the manifest and pick months outside the decoder's training data.
 - **New satellites.** A satellite the decoder never saw can only be mapped to a similar one with `sat_alias`. How much accuracy that costs has not been measured yet (open question).
 - **Bias tables are tied to one decoder and one model.** `extra_bc`, `scene_bc`, `oberr_table` and `corr_r` are fitted for one decoder against ERA5 (the release's against T1's training zarr, i.e. ERA5 on the 37 levels T1 and T2 share). They have not been refit for T2; changing the decoder, or a model whose state differs from ERA5 by more than T1's, means refitting them (radianced `scripts/lw4dvar_tables/`).
+- **`varbc` can absorb model bias.** No channel is an anchor in the `rad_varbc` configuration, so a broad, steady model bias can go into β. No drift was seen in one month; longer runs have not been done.
 - **Stratosphere.** With the channels above left out, radiances add little there, and t50 in the tropics and the NH is still worse than without radiances. Using them again needs a bias estimate that follows their bias in space and time.
 
 ## Tests
