@@ -23,7 +23,19 @@ The header of each `training.yaml` says what changed from the run before it.
 - **`ace2_like_scaler.py`:** the loss scaler of `training.scalers` (`_target_: ace2_like_scaler.Ace2LikeScaler`),
   which gives ACE2-like loss weights: each prognostic's error is measured in units of the standard deviation of its
   6-h change, times ACE2's per-level and per-variable weights. It replaces T1's pressure-level and general-variable
-  scalers, and must be on `PYTHONPATH`.
+  scalers, and must be on `PYTHONPATH`. anemoi's own `VarTendencyScaler` computes the same (stdev / 6-h change
+  stdev)² factor, but it can't be used here, for three reasons:
+  - **Some variables have to keep plain stdev scaling.** The built-in scaler applies the factor to every
+    prognostic variable. Snow depth, soil moisture and sea ice barely change in 6 h, so the factor would be 2.7e7
+    for `sd`, 765 for `swvl1` and 1070 for `siconc`, and they would dominate the loss. `tendency_exclude` leaves
+    these three at their full-field weight, as in T1.
+  - **The factor has to match the normalizer.** The built-in scaler always takes the dataset stdev. This one uses
+    1 for variables the normalizer leaves unscaled (`siconc`), and the normalizer's `stdev_min` floor for `q`.
+  - **The zarrs have no tendency statistics.** The built-in scaler reads them from the dataset, and none of the
+    three training zarrs has them, so they come from a file made from T1's own join/select
+    (`compute_tendency_stats_t1.py`).
+
+  The same scaler also applies ACE2's per-level and per-variable weights, and rescales all weights to T1's total.
 - **`tendency_stats_6h_t1_37lev.yaml`:** the 6-h change statistics the scaler reads (`path:` in `training.yaml`),
   made by `compute_tendency_stats_t1.py` (`run_tendency_stats_t1.slurm`).
 
