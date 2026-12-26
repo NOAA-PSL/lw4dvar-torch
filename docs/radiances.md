@@ -252,7 +252,7 @@ All of January 2015 (124 cycles from a fresh start) confirms it:
 
 The cost is in the stratosphere outside the tropics: the 120 h fit to radiosonde temperatures above 100 hPa is 1.8% worse globally than with the H2iRZ settings (2.7% in the NH). The configuration was chosen on the first 10 days of the same month; 11–31 January alone gives the same picture, but no other season has been run. Record: `frolovsa/pr41-golden-2015` in lw4dvar-torch-experiments.
 
-**The same channels with their bias corrected online** (golden variant `rad_varbc`, `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). ATMS and IASI enter as raw brightness temperatures, through decoders and error tables trained on raw brightness temperatures (radianced branch `raw-target`, not in a release yet). `varbc` starts from 0 and replaces both GSI's bias correction and `scene_bc`. AMSU-A is unchanged: held out, GSI-corrected. All of January 2015, 124 cycles, RMSE vs ERA5; brackets are 95% block-bootstrap intervals:
+**The same channels with their bias corrected online** (golden variant `rad_varbc`, `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). ATMS and IASI enter as raw brightness temperatures, through decoders and error tables trained on raw brightness temperatures (radianced release `lw4dvar-raw-2026-12`, NOAA-PSL/radianced#2). `varbc` starts from 0 and replaces both GSI's bias correction and `scene_bc`. AMSU-A is unchanged: held out, GSI-corrected. All of January 2015, 124 cycles, RMSE vs ERA5; brackets are 95% block-bootstrap intervals:
 
 | 2015-01-01 to 01-31 | `rad`, change from no radiances | `rad_varbc`, change from no radiances | `rad_varbc`, change from `rad` |
 | --- | --- | --- | --- |
