@@ -213,6 +213,20 @@ On 2022 pairs, with the 2015-2016 raw decoders and such a bias fitted on half of
 AMSU-A MetOp-C (read as MetOp-B) fit the other half as well as their twins, channel by channel. With one bias for both
 twins, up to 0.16 K (ATMS 7) and 0.24 K (AMSU-A 12) stay in the departures.
 
+*Keys to change for 2026* in `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`, with the 2015-2016 raw decoders:
+
+```yaml
+    atms:
+      path: '/scratch4/BMC/gsienkf/Sergey.Frolov/obs/atms_2026_screened'
+      sat_alias: {1: 0}
+      surface_check: True
+    amsua:       # the config's decoder expects GSI-corrected Tb; these files hold raw Tb
+      path: '/scratch4/BMC/gsienkf/Sergey.Frolov/obs/amsua_2026_screened'
+      bundle: '/scratch4/BMC/gsienkf/Sergey.Frolov/atms/outputs/amsua_a1q70raw_1516_s1_jacall10/amsua_twohead_t1rawjac_s1.pt'
+      sat_alias: {5: 4}
+      surface_check: True
+```
+
 ## Error model and bias correction
 
 Each sensor adds one term to the cost. For ob i and channel c, with the departure d = y − H(x) in K and the error σ:
