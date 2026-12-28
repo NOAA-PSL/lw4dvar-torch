@@ -32,6 +32,7 @@ import numpy as np
 import torch
 
 import radiance_bias
+import radiance_screen
 
 SENSORS = ('atms', 'amsua', 'iasi')
 # The decoders were trained on AIFS (ERA5-trained, 37-level) model variables.
@@ -64,7 +65,7 @@ CONFIG_KEYS = (
     'time_tolerance_hours', 'capacity', 'scenes', 'emis_control', 'emis_channels', 'z_learn_rate',
     'oberr_model', 'oberr_table', 'cloud_max', 'window_state_scenes', 'corr_r', 'corr_cond_max',
     'corr_r_window', 'corr_r_masked', 'extra_bc', 'scene_bc', 'channel_scenes', 'detach_q_channels',
-    'varbc',
+    'varbc', 'surface_check', 'cloud_check',
 )
 
 _DATE_FMT = '%Y-%m-%dT%H'
@@ -262,6 +263,8 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
         'valid': torch.zeros((n_obs, capacity), dtype=torch.bool, device=device),
         'withheld': torch.zeros((n_obs, capacity), dtype=torch.bool, device=device),
         'scene': torch.full((n_obs, capacity), -1, dtype=torch.int8, device=device),
+        # the satellite in the file, before `sat_alias`: varbc keeps one bias per real satellite
+        'sat_id_file': torch.zeros((n_obs, capacity), dtype=torch.long, device=device),
     }
     # cloud-aware decoders also take the ob's own clw retrieval (clipped to [0, 3] by the operator)
     obs_inputs = OBS_INPUTS + (('clw_obs',) if 'clw_obs' in op.input_features else ())
@@ -277,6 +280,8 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
         traj['valid'][j, :n] = True
         traj['withheld'][j, :n] = torch.as_tensor(d['withheld'].to_numpy(copy=True), device=device)
         traj['scene'][j, :n] = torch.as_tensor(d['scene'].to_numpy(copy=True), dtype=torch.int8, device=device)
+        traj['sat_id_file'][j, :n] = torch.as_tensor(
+            d['sat_id_orig' if 'sat_id_orig' in d else 'sat_id'].to_numpy(copy=True), dtype=torch.long, device=device)
         for name in obs_inputs:
             traj['obs_' + name][j, :n] = torch.as_tensor(d[name].to_numpy(copy=True), **f32)
     if cfg('extra_bc'):
@@ -290,6 +295,7 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
     _setup_corr_r(traj, cfg('corr_r'), float(cfg('corr_cond_max', 50.)), bool(cfg('corr_r_window', False)),
                   logger, device, masked=bool(cfg('corr_r_masked', False)))
     traj['lsm_max'] = float(cfg('lsm_max', 0.01))
+    radiance_screen.setup(traj, cfg, model, logger)
     _setup_varbc(traj, exp, slots, logger)
 
     idx_list, wts_list = [], []
@@ -700,9 +706,15 @@ def hx_at_time(model, decoded, traj, grid_interp, oind, z=None, return_inputs=Fa
     sigma = sigma_at(traj, oind, model_equivalent)
     if traj['oberr_model'] != 'none':
         screened = screened & traj['cloud_ok'][oind]
+    channel_ok = None
+    if traj['surface_check'] or traj['cloud_check']:
+        channel_ok = radiance_screen.screen(traj, oind, decoded, idx, innovation, sigma)
+        screened = screened & channel_ok.any(dim=-1)
     passed = (innovation.abs() <= traj['bg_check'] * sigma).detach()
     used = screened[:, None] & passed & ~traj['withheld'][oind][:, None]
     used = used & traj['chan_scene_ok'][scene.long().clamp(min=0)]
+    if channel_ok is not None:
+        used = used & channel_ok
     if return_inputs:
         return innovation, model_equivalent, screened, used, (x, log_sig)
     return innovation, model_equivalent, screened, used

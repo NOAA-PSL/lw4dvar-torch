@@ -158,7 +158,7 @@ class RadianceBias:
         self.nch = traj['y'].shape[-1]
         n_obs = traj['y'].shape[0]
         scene = traj['scene'].long()
-        sat = traj['obs_sat_id'].long()
+        sat = traj['sat_id_file']   # not obs_sat_id: `sat_alias` would give an aliased satellite its twin's bias
         if int(sat.max()) >= n_sat:
             raise ValueError(f"{sensor} varbc: satellite index {int(sat.max())}, expected < {n_sat}")
         # group per ob, -1: padding or a mixed scene
