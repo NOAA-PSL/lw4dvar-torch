@@ -1,0 +1,115 @@
+# Radiances where there is no GSI run: the December 2025 golden run `all` (surface pressure and raobs) plus ATMS from
+# NNJA-AI, thinned as GSI does and screened (radianced scripts/build_nnja_obs.py), raw Tb with varbc. AMSU-A is held out:
+# raw Tb, and varbc does not correct a monitor_only sensor, so its O-B keeps the instrument's mean bias.
+# Obs files: 2025-12-01T00 to 2026-02-28T18. n_init 2 is a test; 124 cycles is December 2025 (its last 5-day window
+# reads January obs). docs/radiances.md, "Obs without a GSI run".
+exp:
+  model_backend: aifs
+  nhrs_back: 48
+  restart: false
+  rpath: ./output/aifs_t1tend2z_nnja2026/
+  observations:
+    atms:
+      enabled: True
+      path: '/scratch4/BMC/gsienkf/Sergey.Frolov/obs/atms_2026_screened'   # December 2025 to February 2026
+      sat_alias: {1: 0}   # NOAA-20 read as S-NPP, with its own varbc bias, until the 2026 decoder is ready
+      surface_check: True
+      bundle: '/scratch4/BMC/gsienkf/Sergey.Frolov/atms_raw/outputs/atms_a1q70clwobs_raw_no15h1_s1_jac10/atms_twohead_raw.pt'
+      scenes: ['ocean_clear', 'land', 'snow', 'seaice', 'ocean_cloudy']
+      emis_control: 'per_obs'
+      window_state_scenes: ['ocean_clear', 'ocean_cloudy']
+      oberr_model: 'scene_cloud'
+      oberr_table: '/scratch4/BMC/gsienkf/Sergey.Frolov/atms_raw/outputs/lw4dvar_tables/raw/atms_oberr_table.json'
+      assimilate_channels: [5, 6, 7, 18, 19, 20, 21, 22]
+      monitor_channels: [8, 9, 10, 11, 12, 13, 14, 15]   # 10-13: a tropical bias at 70 hPa (docs/radiances.md)
+      sigma_o: {18: 0.86, 19: 0.94, 20: 1.04, 21: 1.17, 22: 1.28}
+      varbc: {predictors: ['1', scan, scan2, clw, si], by_scene: True, timescale_days: 20, ridge_obs: 1000}
+      detach_q_above_hpa: 250.
+      detach_q_channels: [6, 7]
+      corr_r: '/scratch4/BMC/gsienkf/Sergey.Frolov/atms_raw/outputs/lw4dvar_tables/raw/atms_corr_r.json'
+      corr_cond_max: 50.
+      huber_c: 1.5
+    amsua:
+      enabled: True
+      monitor_only: True   # held out: read, QC'd and scored, never in J
+      path: '/scratch4/BMC/gsienkf/Sergey.Frolov/obs/amsua_2026_screened'
+      sat_alias: {5: 4}   # MetOp-C read as MetOp-B
+      surface_check: True
+      bundle: '/scratch4/BMC/gsienkf/Sergey.Frolov/atms/outputs/amsua_a1q70raw_1516_s1_jacall10/amsua_twohead_t1rawjac_s1.pt'
+      scenes: ['ocean_clear', 'land', 'snow', 'seaice', 'ocean_cloudy']
+      assimilate_channels: [9, 10, 11, 12, 13]
+      monitor_channels: [4, 5, 6, 7, 8]
+      detach_q_above_hpa: 250.
+      huber_c: 1.5
+    psobs:
+      path: /scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_parquet
+      nobs_max: 15000
+      use_source_error: true
+    raobs:
+      enabled: true
+      variables:
+      - temperature
+      - u_component_of_wind
+      - v_component_of_wind
+      - specific_humidity
+      time_tolerance_hours: 3.0
+  ic_suffix: 120h_50it
+  sdate: 2025-12-01T00
+  n_init: 2
+  dt_init: 6
+  save_levs:
+  - 1000
+  - 850
+  - 500
+  - 250
+  - 50
+  cycle: true
+  hydrostatic_rebuild_z: true
+  reset_sp_from_z: true
+  exp_name: aifs_t1tend2z_nnja2026
+  model_name: t1-tend2z-step100000-inference.ckpt
+  path_model: /scratch4/BMC/gsienkf/whitaker/golden/
+  aifs_config: backends/aifs/aifs_inference_aifs37.yaml
+  aifs_ic_source: training_zarr
+  aifs_zarr_paths:
+    era5-o96-1979-2023-6h-v8.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr
+    era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr
+    era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-stl1-2024-01-01T00-2026-12-05T18.zarr
+  device: cuda
+  path_output: ./output/
+  print_every: 10
+  oberrstart: -1
+  oberrdeltaperday: 0
+  control_variables:
+  - u
+  - v
+  - t
+  - z
+  - q
+  - sp
+  - msl
+  - 2t
+  - 2d
+  - 10u
+  - 10v
+  - tcw
+  checkpoint_stride: 0
+  obs_density_box_deg: 10.0
+  jc_ps_weight: 25
+  reset_skt_ocean: true
+  skt_ocean_lsm_threshold: 0.5
+windows:
+  '5':
+    n_verif: 20
+    dt_verif: 6
+    dt_obs: 6
+    learn_rate: 0.002
+    weight_decay: 0.001
+    max_epoch: 50
+    warmup_steps: 10
+    start_factor: 0.1
+    end_factor: 1.0
+    bg_check: 4.0
+    zthresh: 500.0
+    zconst: 0.003
+    suffix: ''
