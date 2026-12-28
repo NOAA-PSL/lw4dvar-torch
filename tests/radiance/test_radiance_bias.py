@@ -281,3 +281,128 @@ def test_scattering_and_cloud_predictors(tmp_path):
     torch.testing.assert_close(vb.P[..., 1], want)
     torch.testing.assert_close(vb.P[..., 0], 0.3 * ocean.double(), rtol=1e-6, atol=1e-7)
     assert ocean.any() and (t['valid'] & ~ocean).any()
+
+
+# -- on by default for a decoder trained on raw Tb --------------------------------
+
+def _mark_raw(path):
+    b = torch.load(path, weights_only=True)
+    torch.save({**b, 'target': 'raw'}, path)
+
+
+@pytest.mark.parametrize('raw, varbc, monitor_only, on', [
+    (True, None, False, True), (True, False, False, False), (True, True, False, True), (True, None, True, False),
+    (False, None, False, False), (False, True, False, True), (False, {'ridge_obs': 5.0}, False, True),
+])
+def test_varbc_follows_the_bundle_unless_the_config_sets_it(tmp_path, caplog, monkeypatch, raw, varbc, monitor_only, on):
+    import rad_problem
+    make_files = rad_problem.make_files
+
+    def files(*a, **k):
+        obs_dir, bundle = make_files(*a, **k)
+        if raw:
+            _mark_raw(bundle)
+        return obs_dir, bundle
+    monkeypatch.setattr(rad_problem, 'make_files', files)
+    with caplog.at_level(logging.INFO):
+        p = _problem(tmp_path, varbc=varbc, monitor_only=monitor_only)
+    vb = p.traj['varbc']
+    assert (vb is not None) == on
+    if on:
+        assert vb.predictors == ['1', 'scan', 'scan2']
+        assert vb.ridge_obs == (5.0 if isinstance(varbc, dict) else 1000.0)
+    assert ('varbc is off' in caplog.text) == (raw and not on)
+    # a restart asks for the saved state exactly when the solve will use it
+    exp = {**p.exp, 'rpath': str(tmp_path) + '/', 'ic_suffix': 'none'}
+    if on:
+        with pytest.raises(FileNotFoundError, match='no bias state'):
+            radiance_bias.load_state(exp, exp['date'], LOG)
+    else:
+        assert radiance_bias.load_state(exp, exp['date'], LOG) is None
+
+
+def test_unknown_bundle_target_is_an_error(tmp_path):
+    p = _problem(tmp_path, varbc=None)
+    f = p.traj['bundle']
+    torch.save({**torch.load(f, weights_only=True), 'target': 'cooked'}, f)
+    with pytest.raises(ValueError, match="target 'cooked'"):
+        radiance_bias.settings(p.exp, 'atms')
+
+
+def test_default_predictors():
+    assert radiance_bias.default_predictors('atms', 22) == ['1', 'scan', 'scan2', 'clw', 'si']
+    assert radiance_bias.default_predictors('iasi', 175) == ['1', 'scan', 'scan2']
+
+
+# -- air-mass predictors ------------------------------------------------------------
+
+def test_layer_thickness_matches_the_hypsometric_equation():
+    levels, q_levels = [100.0, 200.0, 300.0, 500.0, 1000.0], [500.0, 1000.0]
+    t = torch.full((5, 2), 250.0)
+    z = radiance_bias.layer_thickness(t, levels, torch.zeros(2, 2), q_levels, 1000.0, 300.0)
+    np.testing.assert_allclose(z, 287.05 * 250.0 / 9.80665 * np.log(1000.0 / 300.0), rtol=1e-12)
+    # moist, and T linear in ln p: exact with the mean Tv of each sublayer
+    t = torch.tensor([210.0, 220.0, 230.0, 255.0, 290.0])[:, None]
+    q = torch.tensor([2e-3, 1e-2])[:, None]
+    tv = [230.0, 255.0 * (1 + 0.608 * 2e-3), 290.0 * (1 + 0.608 * 1e-2)]
+    want = 287.05 / 9.80665 * (0.5 * (tv[0] + tv[1]) * np.log(500 / 300) + 0.5 * (tv[1] + tv[2]) * np.log(2.0))
+    np.testing.assert_allclose(radiance_bias.layer_thickness(t, levels, q, q_levels, 1000.0, 300.0), want, rtol=1e-12)
+
+
+def test_ifs_layers_are_on_the_release_decoders_levels():
+    levels = {1, 5, 10, 50, 200, 300, 1000}
+    assert {p for v in radiance_bias.THICKNESS.values() for p in v[:2]} == levels
+    assert len(radiance_bias.THICKNESS) == 4
+
+
+@pytest.fixture
+def toy_layer(monkeypatch):
+    """A layer on the toy decoder's levels (500, 850, 1000 hPa)."""
+    monkeypatch.setitem(radiance_bias.THICKNESS, 'thick_1000_500', (1000.0, 500.0, 5500.0, 200.0))
+    return {**VARBC, 'predictors': ['1', 'thick_1000_500']}
+
+
+def test_thickness_is_the_backgrounds_and_stays_fixed(tmp_path, toy_layer):
+    p = _problem(tmp_path, varbc=toy_layer)
+    vb = p.traj['varbc']
+    before = vb.P.clone()
+    assert all(vb.background_set) and before[..., 1][p.traj['valid']].std() > 0
+    assert torch.count_nonzero(before[..., 1][~p.traj['valid']]) == 0
+    p.cost(0.3 * torch.ones(p.model.latent_shape))                     # another state
+    torch.testing.assert_close(vb.P, before, rtol=0, atol=0)
+    vb.background_set[0] = False
+    with pytest.raises(RuntimeError, match='before its thickness'):
+        vb.bias(0)
+
+
+def test_planted_air_mass_bias_is_recovered(tmp_path, toy_layer):
+    p = _problem(tmp_path, varbc=toy_layer)
+    vb, t = p.traj['varbc'], p.traj
+    for c in (3, 4, 5):
+        b = t['sigma_o'][c - 1] * (1.0 + 0.7 * vb.P[..., 1])
+        t['y'][..., c - 1] += (b * t['valid']).to(t['y'].dtype)
+    _evaluate(p)
+    vb.update()
+    seen = vb._posterior()[0][:, 0, 0, 0] > 0
+    beta = vb.beta[seen] / _sigma(p)[None, :, None]
+    torch.testing.assert_close(beta[..., 0], torch.ones_like(beta[..., 0]), rtol=0, atol=1e-3)
+    torch.testing.assert_close(beta[..., 1], torch.full_like(beta[..., 1], 0.7), rtol=0, atol=1e-3)
+
+
+def test_gradient_ignores_the_thickness_predictors(tmp_path, toy_layer):
+    """The predictors are constants of the window: no gradient path to the state."""
+    p = _problem(tmp_path, noise=1.0, varbc=toy_layer)
+    vb = p.traj['varbc']
+    vb.beta = 0.5 * torch.ones_like(vb.beta)
+    g = torch.Generator().manual_seed(1)
+    x, v = (0.05 * torch.randn(p.model.latent_shape, generator=g) for _ in range(2))
+    _, grad, _ = p.cost_and_grads(x)
+    eps = 1e-4
+    with torch.no_grad():
+        fd = (p.cost(x + eps * v) - p.cost(x - eps * v)) / (2 * eps)
+    assert (grad * v).sum().item() == pytest.approx(fd.item(), rel=1e-5)
+
+
+def test_a_layer_the_decoder_does_not_have_is_an_error(tmp_path):
+    with pytest.raises(ValueError, match='temperature levels'):
+        _problem(tmp_path, varbc={**VARBC, 'predictors': ['1', 'thick_50_5']})

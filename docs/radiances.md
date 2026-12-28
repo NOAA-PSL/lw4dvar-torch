@@ -142,7 +142,7 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | `corr_r_window` | False | A separate correlated-R block for the window channels. |
 | `extra_bc` | — | Decoder-bias table b(channel, latitude band, day), subtracted from y\_o − BC. An error more than 7 days from the table's days. |
 | `scene_bc` | — | Per-scene bias correction table. |
-| `varbc` | — | Online bias correction, estimated with the state (see "Online bias correction"). |
+| `varbc` | on for a raw decoder, else off | Online bias correction, estimated with the state (see "Online bias correction"). |
 
 Two options of the research branch are not here: the scattering screen (`si_screen`, neutral in the H2 ladder below) and decoders on model layers (rejected at read time).
 
@@ -195,10 +195,27 @@ Without `huber_c`, ρ(r) = r². A channel is used when the ob is screened in, is
 - `extra_bc` subtracts the decoder's own mean bias, b(channel, latitude band, day): the mean of (y\_o − BC) − H(x\_ERA5).
 - `scene_bc` subtracts a linear model per scene and channel, Σ β\_k p\_k, whose predictors come only from the obs file: cloud (clw, clw²), scattering index, scan angle, Legendre terms in sin(lat), season and satellite offsets.
 
-**Online bias correction** (`varbc`, `src/radiance_bias.py`; off by default). The cost sees y − Σ β\_k p\_k. The
-predictors p\_k come from the obs file only: offset, scan angle, scan angle squared, cloud liquid water (`clw`) and, for ATMS, the scattering index Tb(89) − Tb(165)
-(`si`: ice cloud and precipitation; 0 when negative), the last two over ocean only. β is one set
-per satellite, scene (`by_scene`) and channel, constant over the window.
+**Online bias correction** (`varbc`, `src/radiance_bias.py`). The cost sees y − Σ β\_k p\_k. β is one set per satellite,
+scene (`by_scene`) and channel, constant over the window.
+
+*When it is on.* A decoder trained on raw brightness temperatures needs it, and its bundle says so (`target: raw`, written
+by radianced's `export_operator.py`). With such a bundle `varbc` is on, with the defaults, unless the config says
+`varbc: False`, which logs a warning. With any other bundle it is off unless the config sets `varbc: True` or a block. A `monitor_only` sensor
+never has it: nothing would estimate its bias.
+
+*Predictors* p\_k:
+
+| name | what | default |
+| --- | --- | --- |
+| `1`, `scan`, `scan2` | offset, scan angle, scan angle squared | yes |
+| `scan3` | scan angle cubed | no |
+| `clw` | the ob's cloud liquid water, over ocean | ATMS |
+| `si` | scattering index Tb(89) − Tb(165), 0 when negative, over ocean: ice cloud and precipitation | ATMS |
+| `thick_1000_300`, `thick_200_50`, `thick_50_5`, `thick_10_1` | air mass: thickness of the layer between the two pressures (hPa), standardized; the layers the IFS uses | no |
+
+The thicknesses are computed at each ob from the background's T and q, once per window, and then held fixed, so the
+analysis cannot change its own correction. They let the bias follow the air mass, but they also let more of a model
+temperature bias into β, so use them with `anchor_channels`. They have not been cycled yet.
 
 - *In the window:* β is re-solved after every iteration by weighted least squares on the obs the cost uses, so it has no
   learning rate and lags the trajectory by one iteration. The solve ignores inter-channel correlations.

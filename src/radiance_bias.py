@@ -6,8 +6,9 @@ scene and channel,
 
     b(ob) = sum_k beta[group, channel, k] * p_k(ob),
 
-whose predictors p_k come only from the observation file. beta is constant
-over the window and is estimated together with the state:
+whose predictors p_k come from the observation file and, optionally, from the
+background (layer thicknesses). beta is constant over the window and is
+estimated together with the state:
 
 - **In the window.** Each epoch's cost uses the current beta and stores, per
   obs slot, the least-squares normal equations of y - H(x) on the predictors
@@ -27,6 +28,10 @@ over the window and is estimated together with the state:
 
 A broad, steady model bias looks the same as an obs bias. Only the anchors and
 the other observations can tell the two apart.
+
+A decoder trained on raw brightness temperatures needs this correction, and its
+bundle says so (`target: raw`): `varbc` is then on unless the config says
+`varbc: False` (`settings`).
 """
 
 import math
@@ -35,11 +40,62 @@ from datetime import datetime, timedelta
 
 import torch
 
-PREDICTORS = ('1', 'scan', 'scan2', 'clw', 'si')
+# Air-mass predictors: thickness of a layer of the background, (z - mean) / std.
+# name: (bottom hPa, top hPa, mean m, std m), the four layers the IFS uses; mean
+# and std from ERA5 at ATMS obs in January, April, July and October 2016.
+THICKNESS = {
+    'thick_1000_300': (1000.0, 300.0, 9192.0, 411.0),
+    'thick_200_50': (200.0, 50.0, 8536.0, 359.0),
+    'thick_50_5': (50.0, 5.0, 15060.0, 589.0),
+    'thick_10_1': (10.0, 1.0, 16632.0, 735.0),
+}
+OBS_PREDICTORS = ('1', 'scan', 'scan2', 'scan3', 'clw', 'si')
+R_OVER_G = 287.05 / 9.80665
+TARGETS = ('obsbc', 'raw')   # what a decoder was trained on: y_o - BC (GSI's correction), or y_o
 KEYS = ('anchor_channels', 'channels', 'predictors', 'by_scene', 'timescale_days', 'ridge_obs', 'lead_term', 'init')
 N_SCENES = 5                 # radiance_obs.SCENES
 OCEAN_SCENES = (0, 4)
 _DATE_FMT = '%Y-%m-%dT%H'
+
+
+def bundle_target(path):
+    """What the decoder in bundle `path` was trained on; bundles without the
+    entry are GSI-corrected ones."""
+    target = str(torch.load(path, map_location='cpu', weights_only=True).get('target', 'obsbc'))
+    if target not in TARGETS:
+        raise ValueError(f"bundle {path}: target {target!r}, expected one of {TARGETS}")
+    return target
+
+
+def settings(exp, sensor):
+    """The sensor's `varbc` block, None if it is off. Not set in the config:
+    on, with the defaults, for a sensor that is assimilated through a decoder
+    trained on raw brightness temperatures; off otherwise."""
+    block = exp.get(f'{sensor}_varbc')
+    if block is None:
+        on = not exp.get(f'{sensor}_monitor_only', False) and bundle_target(exp[f'{sensor}_bundle']) == 'raw'
+        return {} if on else None
+    if block is False:
+        return None
+    return {} if block is True else dict(block)
+
+
+def default_predictors(sensor, nch):
+    """Offset and scan angle; for ATMS also cloud and scattering."""
+    return ['1', 'scan', 'scan2'] + (['clw', 'si'] if sensor == 'atms' and nch >= 17 else [])
+
+
+def layer_thickness(t, t_levels, q, q_levels, bottom, top):
+    """Thickness (m) of the layer between pressure levels `bottom` and `top`
+    (hPa) from T (K, levels x obs, top -> bottom) and q (kg/kg, on its own
+    levels; 0 where it has none), with Tv linear in ln p between levels."""
+    tv = t.clone()
+    for k, p in enumerate(q_levels):
+        if p in t_levels:
+            tv[t_levels.index(p)] *= 1.0 + 0.608 * q[k]
+    i, j = t_levels.index(top), t_levels.index(bottom)
+    dlnp = torch.log(torch.as_tensor(t_levels[i:j + 1], dtype=t.dtype, device=t.device)).diff()
+    return R_OVER_G * (0.5 * (tv[i:j] + tv[i + 1:j + 1]) * dlnp[:, None]).sum(0)
 
 
 class RadianceBias:
@@ -57,12 +113,19 @@ class RadianceBias:
         if traj['monitor_only']:
             raise ValueError(f"observations.{sensor}.varbc: a monitor_only sensor is not in the cost, "
                              f"so nothing would estimate its bias")
-        self.sensor = sensor
-        self.predictors = list(cfg.get('predictors', ['1', 'scan', 'scan2']))
-        bad = [p for p in self.predictors if p not in PREDICTORS]
+        self.sensor, self.op = sensor, traj['op']
+        self.predictors = list(cfg.get('predictors', default_predictors(sensor, traj['y'].shape[-1])))
+        known_predictors = OBS_PREDICTORS + tuple(THICKNESS)
+        bad = [p for p in self.predictors if p not in known_predictors]
         if bad or len(set(self.predictors)) != len(self.predictors) or not self.predictors:
-            raise ValueError(f"observations.{sensor}.varbc.predictors must be distinct names from {PREDICTORS}, "
+            raise ValueError(f"observations.{sensor}.varbc.predictors must be distinct names from {known_predictors}, "
                              f"got {self.predictors}")
+        # background thicknesses: filled slot by slot by `set_background`
+        self.thickness = [p for p in self.predictors if p in THICKNESS]
+        absent = [p for p in self.thickness if not set(THICKNESS[p][:2]) <= set(traj['op'].t_levels_hpa)]
+        if absent:
+            raise ValueError(f"observations.{sensor}.varbc.predictors {absent}: the decoder's temperature levels "
+                             f"do not include the layer's bottom and top")
         known = traj['assimilate_channels'] + traj['monitor_channels'] + traj['emis_channels']
         anchors = list(cfg.get('anchor_channels', []) or [])
         channels = cfg.get('channels')
@@ -114,9 +177,11 @@ class RadianceBias:
                 raise ValueError(f"observations.{sensor}.varbc: the 'si' predictor needs ATMS channels 16 and 17")
             si = torch.nan_to_num((traj['y'][..., 15] - traj['y'][..., 16]).double(), nan=0.0).clamp(0.0, 50.0) / 10.0
             si = torch.where(ocean, si, torch.zeros_like(si))
-        cols = {'1': torch.ones_like(s), 'scan': s, 'scan2': s ** 2, 'clw': clw, 'si': si}
+        cols = {'1': torch.ones_like(s), 'scan': s, 'scan2': s ** 2, 'scan3': s ** 3, 'clw': clw, 'si': si,
+                **{p: torch.zeros_like(s) for p in self.thickness}}
         P = torch.stack([cols[p] for p in self.predictors], dim=-1)
         self.P = torch.where((self.group >= 0)[..., None], P, torch.zeros_like(P))
+        self.background_set = [not self.thickness] * len(self.P)
         self.lead = torch.as_tensor(lead_hours, **f64) / float(window_hours)
 
         K, C, G = len(self.predictors), len(channels), self.n_groups
@@ -132,12 +197,30 @@ class RadianceBias:
 
     # -- the correction ----------------------------------------------------
 
+    @torch.no_grad()
+    def set_background(self, oind, t, q):
+        """Thickness predictors of slot `oind` from T and q at the obs, on the
+        decoder's levels. Set by the slot's first evaluation in a window (the
+        background), then held fixed: the analysis cannot change the
+        correction through its own temperature."""
+        if self.background_set[oind]:
+            return
+        q_levels = self.op.q_levels_hpa[len(self.op.q_levels_hpa) - q.shape[0]:]   # the model may lack the top ones
+        for p in self.thickness:
+            bottom, top, mean, std = THICKNESS[p]
+            z = layer_thickness(t.detach().double(), self.op.t_levels_hpa, q.detach().double(), q_levels, bottom, top)
+            z = torch.nan_to_num((z - mean) / std, nan=0.0)   # no H(x) there either: the ob is not used
+            self.P[oind, :, self.predictors.index(p)] = torch.where(self.group[oind] >= 0, z, torch.zeros_like(z))
+        self.background_set[oind] = True
+
     def window_bias(self, beta):
         """b (n_obs, capacity, nch) with coefficients `beta`, as numpy (diagnostics)."""
         return torch.stack([self.bias(j, beta=beta) for j in range(len(self.group))]).cpu().numpy()
 
     def bias(self, oind, dtype=torch.float32, beta=None):
         """b (capacity, nch), K, at obs slot `oind`; 0 on uncorrected channels."""
+        if not self.background_set[oind]:
+            raise RuntimeError(f"{self.sensor} varbc: slot {oind} used before its thickness predictors were set")
         beta = self.beta if beta is None else beta
         g = self.group[oind]
         b = torch.einsum('nck,nk->nc', beta[g.clamp(min=0)], self.P[oind])
@@ -263,7 +346,7 @@ def load_state(exp, date, logger):
     """The `exp['varbc_state']` of the cycle at `date`, from its saved file, for
     a restart (the driver calls it with the restart analysis' date, before it
     moves on to the next cycle). None if no sensor uses `varbc`."""
-    if not any(exp.get(f'{s}_enabled') and exp.get(f'{s}_varbc') for s in ('atms', 'amsua', 'iasi')):
+    if not any(exp.get(f'{s}_enabled') and settings(exp, s) is not None for s in ('atms', 'amsua', 'iasi')):
         return None
     f = exp['rpath'] + date + '_radiance_varbc_' + exp['ic_suffix'] + '.pt'
     if not os.path.exists(f):

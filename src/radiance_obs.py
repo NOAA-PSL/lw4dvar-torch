@@ -290,7 +290,7 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
     _setup_corr_r(traj, cfg('corr_r'), float(cfg('corr_cond_max', 50.)), bool(cfg('corr_r_window', False)),
                   logger, device, masked=bool(cfg('corr_r_masked', False)))
     traj['lsm_max'] = float(cfg('lsm_max', 0.01))
-    _setup_varbc(traj, cfg('varbc'), exp, slots)
+    _setup_varbc(traj, exp, slots, logger)
 
     idx_list, wts_list = [], []
     lon_np = traj['lon'].detach().cpu().numpy()
@@ -371,12 +371,21 @@ def _apply_scene_bc(traj, path, slots, slot_days, logger):
                             for kk, sn in enumerate(sbc.SCENES)))
 
 
-def _setup_varbc(traj, block, exp, slots):
+def _setup_varbc(traj, exp, slots, logger):
     """Online bias correction (`varbc`, radiance_bias.RadianceBias): estimated
-    with the state, subtracted from y wherever a departure is formed."""
+    with the state, subtracted from y wherever a departure is formed. On by
+    default if the bundle was trained on raw brightness temperatures."""
     traj['varbc'] = None
-    if block is None or block is False:
+    sensor = traj['sensor']
+    block = radiance_bias.settings(exp, sensor)
+    raw = radiance_bias.bundle_target(traj['bundle']) == 'raw'
+    if block is None:
+        if raw:
+            logger.warning(f"{sensor}: the decoder was trained on raw brightness temperatures but varbc is off: "
+                           f"its departures keep the instrument's bias")
         return
+    if raw and exp.get(f'{sensor}_varbc') is None:
+        logger.info(f'{sensor}: the decoder was trained on raw brightness temperatures: varbc is on')
     import scene_bc
     clw = torch.zeros_like(traj['lat'])
     for j, d in enumerate(slots):
@@ -384,7 +393,7 @@ def _setup_varbc(traj, block, exp, slots):
     window = exp['n_verif'] * exp['dt_verif']
     dt_init = int(exp['dt_init']) if exp.get('cycle', False) else window
     traj['varbc'] = radiance_bias.RadianceBias(
-        traj, {} if block is True else block, scene_bc.NSAT[traj['sensor']], clw,
+        traj, block, scene_bc.NSAT[traj['sensor']], clw,
         [j * exp['dt_obs'] for j in range(len(slots))], window, overlap=window / dt_init, dt_init=dt_init)
 
 
@@ -672,6 +681,8 @@ def hx_at_time(model, decoded, traj, grid_interp, oind, z=None, return_inputs=Fa
         fields[name] = grid_interp.interp(idx, wts, decoded[OPERATOR_FIELDS[name]]).to(dtype)
     obs = {name: traj['obs_' + name][oind] for name in traj['obs_inputs']}
     x = op.assemble(fields, obs)
+    if traj.get('varbc') is not None:
+        traj['varbc'].set_background(oind, t, q)
     model_equivalent, _, log_sig = op(x, z)
     if z is None and traj.get('zeta_eval') is not None:
         z = zeta_to_z(traj, traj['zeta_eval'], oind, log_sig)
