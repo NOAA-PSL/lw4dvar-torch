@@ -100,7 +100,7 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | `assimilate_channels` | ATMS 5–7, AMSU-A 4–8, IASI none | Channels in Jo. |
 | `monitor_channels` | ATMS 8–11, AMSU-A 9–10, IASI none | O-B and O-A only. |
 | `monitor_only` | False | Read, QC and score the whole sensor, never in J: a held-out check. |
-| `sat_alias` | — | `{from: to}` sat\_id map at read time, for a satellite the decoder never saw (2022: ATMS NOAA-20 1:0, AMSU-A MetOp-C 5:4, IASI MetOp-C 2:1). |
+| `sat_alias` | — | `{from: to}` sat\_id map at read time, for a satellite the decoder never saw (2022: ATMS NOAA-20 1:0, AMSU-A MetOp-C 5:4, IASI MetOp-C 2:1). `varbc` still gives it its own bias. |
 | `time_tolerance_hours` | dt\_obs / 2 | Slot j takes obs in \[t\_j − tol, t\_j + tol). |
 | `capacity` | max obs per slot | Padded obs per slot. |
 

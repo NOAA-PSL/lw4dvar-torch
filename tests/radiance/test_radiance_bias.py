@@ -63,6 +63,21 @@ def _sigma(p, channels=(3, 4, 5)):
     return p.traj['sigma_o'].double()[[c - 1 for c in channels]]
 
 
+def test_aliased_satellites_keep_their_own_bias(tmp_path):
+    """`sat_alias` changes which satellite the decoder reads, not whose bias it is: 1 is read as 0, but a bias planted
+    on 1 alone ends up in 1's coefficients and leaves 0's at zero."""
+    p = _problem(tmp_path, sat_alias={1: 0})
+    t, vb = p.traj, p.traj['varbc']
+    assert int(t['obs_sat_id'][t['valid']].max()) == 0 and int(t['sat_id_file'][t['valid']].max()) == 1
+    for c in (3, 4, 5):
+        t['y'][..., c - 1] += (2.0 * t['sigma_o'][c - 1] * (t['sat_id_file'] == 1) * t['valid']).to(t['y'].dtype)
+    _evaluate(p)
+    vb.update()
+    offset = vb.beta[:, :, 0].double() / _sigma(p)
+    np.testing.assert_allclose(offset[1].numpy(), 2.0, atol=1e-3)
+    np.testing.assert_allclose(offset[0].numpy(), 0.0, atol=1e-3)
+
+
 @pytest.mark.parametrize('huber_c', [None, 1.5])
 def test_solve_matches_written_out_least_squares(tmp_path, huber_c):
     p = _problem(tmp_path, noise=1.0, huber_c=huber_c, varbc={**VARBC, 'by_scene': True, 'ridge_obs': 10.0})

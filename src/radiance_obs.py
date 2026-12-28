@@ -262,6 +262,8 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
         'valid': torch.zeros((n_obs, capacity), dtype=torch.bool, device=device),
         'withheld': torch.zeros((n_obs, capacity), dtype=torch.bool, device=device),
         'scene': torch.full((n_obs, capacity), -1, dtype=torch.int8, device=device),
+        # the satellite in the file, before `sat_alias`: varbc keeps one bias per real satellite
+        'sat_id_file': torch.zeros((n_obs, capacity), dtype=torch.long, device=device),
     }
     # cloud-aware decoders also take the ob's own clw retrieval (clipped to [0, 3] by the operator)
     obs_inputs = OBS_INPUTS + (('clw_obs',) if 'clw_obs' in op.input_features else ())
@@ -277,6 +279,8 @@ def read_sensor(exp, model, logger, grid_interp, psobs_traj, sensor):
         traj['valid'][j, :n] = True
         traj['withheld'][j, :n] = torch.as_tensor(d['withheld'].to_numpy(copy=True), device=device)
         traj['scene'][j, :n] = torch.as_tensor(d['scene'].to_numpy(copy=True), dtype=torch.int8, device=device)
+        traj['sat_id_file'][j, :n] = torch.as_tensor(
+            d['sat_id_orig' if 'sat_id_orig' in d else 'sat_id'].to_numpy(copy=True), dtype=torch.long, device=device)
         for name in obs_inputs:
             traj['obs_' + name][j, :n] = torch.as_tensor(d[name].to_numpy(copy=True), **f32)
     if cfg('extra_bc'):
