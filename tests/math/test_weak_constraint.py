@@ -62,7 +62,7 @@ def _wc(p, scaled):
 
 def _cost(p, x, eta):
     p.model._prime_noise()            # as compute_optimal, every epoch
-    J, _, _ = utils.compute_loss_4dvar(
+    J, *_ = utils.compute_loss_4dvar(
         p.model, x, 1.0, p.state, p.verif_ic, p.psobs_traj, 1, p.exp, p.grid_interp, -1, p.interp_specs,
         p.keep_mask, p.ref_state1, p.jc_ref, p.jcz_ref, p.raobs_traj, wc=_wc(p, eta))
     return J
@@ -300,9 +300,9 @@ def test_background_carries_the_first_guess_corrections(tmp_path, float64, varia
                                                p.interp_specs, wc_state=None if eta is None else _wc(p, eta))
 
     p.model._prime_noise()
-    plain_hx, plain_traj, _ = rollout(None)
+    plain_hx, plain_traj, *_ = rollout(None)
     p.model._prime_noise()
-    want_hx, want_traj, _ = rollout(carried)
+    want_hx, want_traj, *_ = rollout(carried)
     got = background({**_wc(p, prev), 'date': T0, 'hours': HOURS, 'corrections': prev})
     first = background(None)
     for name in want_traj:
