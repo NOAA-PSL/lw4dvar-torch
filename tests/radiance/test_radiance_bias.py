@@ -324,7 +324,7 @@ def test_varbc_follows_the_bundle_unless_the_config_sets_it(tmp_path, caplog, mo
     vb = p.traj['varbc']
     assert (vb is not None) == on
     if on:
-        assert vb.predictors == ['1', 'scan', 'scan2']
+        assert vb.predictors == ['1', 'scan', 'scan2', 'scan3']   # the toy decoder has none of the air-mass layers
         assert vb.ridge_obs == (5.0 if isinstance(varbc, dict) else 1000.0)
     assert ('varbc is off' in caplog.text) == (raw and not on)
     # a restart asks for the saved state exactly when the solve will use it
@@ -345,8 +345,22 @@ def test_unknown_bundle_target_is_an_error(tmp_path):
 
 
 def test_default_predictors():
-    assert radiance_bias.default_predictors('atms', 22) == ['1', 'scan', 'scan2', 'clw', 'si']
-    assert radiance_bias.default_predictors('iasi', 175) == ['1', 'scan', 'scan2']
+    """Air mass by default, with the layers the decoder has."""
+    levels = [1.0, 5.0, 10.0, 50.0, 200.0, 300.0, 1000.0]
+    scan, layers = ['1', 'scan', 'scan2', 'scan3'], ['thick_1000_300', 'thick_200_50', 'thick_50_5', 'thick_10_1']
+    assert radiance_bias.default_predictors('atms', 22, levels) == scan + layers + ['clw', 'si']
+    assert radiance_bias.default_predictors('iasi', 175, levels) == scan + layers
+    assert radiance_bias.default_predictors('iasi', 175, levels[2:]) == scan + layers[:2]   # top at 10 hPa
+
+
+def test_default_air_mass_predictors_reach_the_solve(tmp_path, monkeypatch):
+    """`varbc: True` takes the air-mass layers of the decoder and fills them from the background."""
+    monkeypatch.setitem(radiance_bias.THICKNESS, 'thick_1000_500', (1000.0, 500.0, 5500.0, 200.0))
+    p = _problem(tmp_path, varbc=True)
+    vb = p.traj['varbc']
+    assert vb.predictors == ['1', 'scan', 'scan2', 'scan3', 'thick_1000_500'] and vb.thickness == ['thick_1000_500']
+    _evaluate(p)
+    assert all(vb.background_set) and vb.P[..., -1][p.traj['valid']].std() > 0
 
 
 # -- air-mass predictors ------------------------------------------------------------

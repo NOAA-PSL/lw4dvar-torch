@@ -6,8 +6,8 @@ scene and channel,
 
     b(ob) = sum_k beta[group, channel, k] * p_k(ob),
 
-whose predictors p_k come from the observation file and, optionally, from the
-background (layer thicknesses). beta is constant over the window and is
+whose predictors p_k come from the observation file and from the background
+(layer thicknesses: the air mass). beta is constant over the window and is
 estimated together with the state:
 
 - **In the window.** Each epoch's cost uses the current beta and stores, per
@@ -80,9 +80,12 @@ def settings(exp, sensor):
     return {} if block is True else dict(block)
 
 
-def default_predictors(sensor, nch):
-    """Offset and scan angle; for ATMS also cloud and scattering."""
-    return ['1', 'scan', 'scan2'] + (['clw', 'si'] if sensor == 'atms' and nch >= 17 else [])
+def default_predictors(sensor, nch, t_levels):
+    """Offset, scan angle and air mass (the layers whose bottom and top are
+    among the decoder's temperature levels `t_levels`); for ATMS also cloud
+    and scattering."""
+    layers = [p for p, layer in THICKNESS.items() if set(layer[:2]) <= set(t_levels)]
+    return ['1', 'scan', 'scan2', 'scan3'] + layers + (['clw', 'si'] if sensor == 'atms' and nch >= 17 else [])
 
 
 def layer_thickness(t, t_levels, q, q_levels, bottom, top):
@@ -114,7 +117,8 @@ class RadianceBias:
             raise ValueError(f"observations.{sensor}.varbc: a monitor_only sensor is not in the cost, "
                              f"so nothing would estimate its bias")
         self.sensor, self.op = sensor, traj['op']
-        self.predictors = list(cfg.get('predictors', default_predictors(sensor, traj['y'].shape[-1])))
+        self.predictors = list(cfg.get('predictors', default_predictors(sensor, traj['y'].shape[-1],
+                                                                         traj['op'].t_levels_hpa)))
         known_predictors = OBS_PREDICTORS + tuple(THICKNESS)
         bad = [p for p in self.predictors if p not in known_predictors]
         if bad or len(set(self.predictors)) != len(self.predictors) or not self.predictors:

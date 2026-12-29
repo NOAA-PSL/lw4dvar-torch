@@ -4,7 +4,8 @@
 #   * obs files with raw Tb, and decoders and error tables trained on raw Tb,
 #     with surface labels from ERA5 and without obs near ice edges and coasts
 #     (radianced branch nnja-obs: jobs/decoders_2026.sh, SET=clean1516);
-#   * no scene_bc: lw4dvar estimates the bias itself, from 0, with the state.
+#   * no scene_bc: lw4dvar estimates the bias itself, from 0, with the state, on
+#     the default predictors (air mass included).
 # Channels and QC are the same. AMSU-A (held out, GSI-corrected Tb) keeps its
 # decoder; its obs get the same screening.
 # Runs the first two cycles:
@@ -32,7 +33,7 @@ exp:
       assimilate_channels: [5, 6, 7, 18, 19, 20, 21, 22]
       monitor_channels: [8, 9, 10, 11, 12, 13, 14, 15]   # 10-13: a tropical bias at 70 hPa (docs/radiances.md)
       sigma_o: {18: 0.86, 19: 0.94, 20: 1.04, 21: 1.17, 22: 1.28}
-      varbc: {predictors: ['1', scan, scan2, clw, si], by_scene: True, timescale_days: 20, ridge_obs: 1000}
+      varbc: {by_scene: True, timescale_days: 20, ridge_obs: 1000}
       detach_q_above_hpa: 250.
       detach_q_channels: [6, 7]
       corr_r: '/scratch4/BMC/gsienkf/Sergey.Frolov/atms_nnja/outputs/lw4dvar_tables/clean1516_clw/atms_corr_r.json'
@@ -61,7 +62,7 @@ exp:
       corr_cond_max: 50.
       detach_q_above_hpa: 250.
       huber_c: 1.5
-      varbc: {predictors: ['1', scan, scan2], by_scene: True, timescale_days: 20, ridge_obs: 1000}
+      varbc: {by_scene: True, timescale_days: 20, ridge_obs: 1000}
   ic_suffix: '120h_50it'
   sdate: '2015-01-01T00'
   n_init: 2
