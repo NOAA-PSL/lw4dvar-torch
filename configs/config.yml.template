@@ -461,9 +461,11 @@ exp:
       # sum_k beta_k p_k per record (the PREPBUFR SID), predictors
       # [1, r, r^2] of the altitude rate r (m/s, uncapped); beta is
       # optimized with the latent increment, penalized by
-      # (beta - previous beta)^2 / V with UFO's per-tail prior variance V
+      # (beta - previous beta)^2 / (f V) with UFO's per-tail prior variance V
       # (previous analysis variance x inflation_ratio, capped by
-      # variance_range; new tails start at the largest variance). Error
+      # variance_range; new tails start at the largest variance) and f =
+      # hessian_factor below, which also scales H in the analysis-variance
+      # update (1 = plain UFO). Error
       # x1.5 where r >= 30 m/s (GDASApp) is error_inflation.t_climb above,
       # applied whether or not VarBC is enabled.
       # Coefficients/variances are written per cycle to
