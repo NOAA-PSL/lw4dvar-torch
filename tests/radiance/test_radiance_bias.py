@@ -270,7 +270,7 @@ def test_held_out_sensor_gets_a_bias_but_never_touches_the_analysis(tmp_path, mo
     other.mkdir()
     q = _problem(other, cycle_h=6, noise=0.3, bg_check=4.0, huber_c=1.5, monitor_only=True, varbc=False)
     _, reference, _ = _solve(q, other, max_epoch=3)
-    torch.testing.assert_close(analysis.latent, reference.latent, rtol=0, atol=0)
+    torch.testing.assert_close(analysis.state, reference.state, rtol=0, atol=0)
 
     def diagnostics(e):
         utils.save_trajectory_diagnostics(e, p.model, p.state, analysis, p.verif_ic, p.psobs_traj, 'all',
