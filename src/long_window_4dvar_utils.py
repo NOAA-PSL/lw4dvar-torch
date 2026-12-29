@@ -2653,21 +2653,32 @@ def _refresh_aircraft_bias(exp, aircraft_traj, logger):
     background pass: `_setup_aircraft_bias` ran at read time, before the
     below-surface check rejected obs (`mask_t`) and inflated their errors
     (`error_t`), so its obs counts, Hessian and update flags included obs
-    that are never assimilated, with their pre-inflation errors. The tails,
-    their indices and priors stay as they are (the background pass already
-    used them for the corrected innovation)."""
+    that are never assimilated, with their pre-inflation errors. With
+    observations.aircraft.density_control on t, H also takes each usable
+    ob's Jo weight min(1, cap/n) (_aircraft_density_weights over each
+    slot's usable t obs), as Jo does. The tails, their indices and priors
+    stay as they are (the background pass already used them for the
+    corrected innovation)."""
     bias_t = aircraft_traj.get('bias_t')
     if bias_t is None:
         return
     import aircraft_bias
     window = bias_t['window']
     n_before, update_before = int(window['n_obs'].sum()), int(window['update'].sum())
+    mask_t = aircraft_traj['mask_t']
+    weight_t = None
+    density = aircraft_traj.get('density_control')
+    if density is not None and 't' in density['variables']:
+        weight_t = torch.stack([_aircraft_density_weights(aircraft_traj, j, 't', mask_t[j])
+                                for j in range(mask_t.shape[0])]).detach().cpu().numpy()
     aircraft_bias.refresh_window(window, exp.get('aircraft_bias_correction') or {},
-                                 aircraft_traj['mask_t'].detach().cpu().numpy(),
-                                 aircraft_traj['error_t'].detach().cpu().numpy())
+                                 mask_t.detach().cpu().numpy(),
+                                 aircraft_traj['error_t'].detach().cpu().numpy(), weight_t)
     bias_t['update'] = torch.as_tensor(window['update'], device=bias_t['update'].device)
     if logger is not None:
-        logger.info(f"aircraft bias correction after the below-surface check: {int(window['n_obs'].sum())} "
+        logger.info(f"aircraft bias correction after the below-surface check"
+                    f"{' and with the density_control weights' if weight_t is not None else ''}: "
+                    f"{int(window['n_obs'].sum())} "
                     f"t obs on a tail (was {n_before}), {int(window['update'].sum())} tails to update "
                     f"(was {update_before})")
 
@@ -4528,6 +4539,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             }
         if aircraft_traj.get('below_surface') is not None:
             _log_aircraft_below_surface(aircraft_traj, logger)
+        density = aircraft_traj.get('density_control')
+        if aircraft_traj.get('below_surface') is not None or (density is not None and 't' in density['variables']):
             _refresh_aircraft_bias(exp, aircraft_traj, logger)
 
     jb_op = get_jb_operator(exp, model, logger) if exp.get('jb_samples') else None
@@ -4638,6 +4651,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     bias_t = aircraft_traj.get('bias_t') if aircraft_traj is not None else None
     beta = None
     if bias_t is not None:
+        import aircraft_bias
         bias_lr = float(exp['aircraft_bias_correction']['learn_rate'])
         beta = bias_t['beta_prior'].clone().requires_grad_(True)
         param_groups.append({'params': [beta], 'lr': bias_lr, 'weight_decay': 0.0})
@@ -4711,7 +4725,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             loss = loss + Jb
         Jbeta = None
         if beta is not None:
-            Jbeta = ((beta_eff - bias_t['beta_prior']) ** 2 / bias_t['prior_variance'] * bias_update).sum()
+            # divided by hessian_factor, as the carried variance counts H (aircraft_bias.prior_penalty)
+            Jbeta = aircraft_bias.prior_penalty(beta_eff, bias_t['beta_prior'], bias_t['prior_variance'],
+                                                bias_update, exp['aircraft_bias_correction'].get('hessian_factor'))
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
                 print(f"epoch {epoch}, J_aircraft_bias = {Jbeta.item()}")
             loss = loss + Jbeta

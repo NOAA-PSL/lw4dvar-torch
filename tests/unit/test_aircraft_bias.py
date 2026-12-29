@@ -230,3 +230,58 @@ def test_overlap_hessian_factor_rejects_bad_input():
         ab.overlap_hessian_factor([0.], 6., True)
     with pytest.raises(ValueError, match='dt_init'):
         ab.overlap_hessian_factor([120.], 0., True)
+
+
+def test_prior_penalty_is_divided_by_the_hessian_factor():
+    # J. Whitaker's review of #49: J_beta must carry the overlap factor f that the
+    # carried variance's H carries, or each window fits beta ~1/f times too tightly.
+    beta = np.array([[0.5, 0.1, 0.0], [2.0, 0.0, 0.0]])
+    prior = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    V = np.array([[10., 1., 0.1], [2., 2., 2.]])
+    update = np.array([[True], [False]])          # B frozen: not in J_beta
+    plain = (0.5 ** 2 / 10. + 0.1 ** 2 / 1.)
+    np.testing.assert_allclose(ab.prior_penalty(beta, prior, V, update, None), plain)
+    np.testing.assert_allclose(ab.prior_penalty(beta, prior, V, update, 1.0), plain)
+    np.testing.assert_allclose(ab.prior_penalty(beta, prior, V, update, 0.05), plain / 0.05)
+
+
+def test_penalty_and_hessian_give_the_bookkeeping_minimizer():
+    # one tail, one predictor: minimizing (b - b0)^2 / (f V) + H (b - y)^2 must land on the
+    # posterior mean of precision 1/V + f H, the one A = 1 / (1/V + f H) describes
+    b0, V, H, y, f = 0.2, 4.0, 50.0, 1.0, 0.05
+    b = np.linspace(0., 1.5, 15001)
+    J = np.array([ab.prior_penalty(np.array([bi]), b0, V, True, f) for bi in b]) + H * (b - y) ** 2
+    expected = (b0 / V + f * H * y) / (1. / V + f * H)
+    assert abs(b[np.argmin(J)] - expected) < 2e-4
+
+
+def test_refresh_window_weights_h_by_the_density_weights():
+    # the smaller point of the same review: H must carry the density_control Jo weights
+    c = cfg(minimal_required_obs_number=1)
+    tail = np.array([['A', 'A', 'B']], dtype=object)
+    rate = np.zeros((1, 3))
+    usable, error = np.ones((1, 3), bool), np.full((1, 3), 2.)
+    w = ab.build_window({}, c, tail, rate, usable, error)
+    plain = w['hessian'].copy()
+    ab.refresh_window(w, c, usable, error, np.array([[0.5, 0.5, 1.0]]))
+    np.testing.assert_allclose(w['hessian'][0], 0.5 * plain[0])
+    np.testing.assert_allclose(w['hessian'][1], plain[1])
+    assert w['n_obs'].tolist() == [2, 1]          # still counts obs
+
+
+def test_solver_recount_takes_the_density_control_weights():
+    import torch
+    import long_window_4dvar_utils as utils
+    c = cfg(minimal_required_obs_number=0)
+    tail = np.array([['A', 'A']], dtype=object)
+    window = ab.build_window({}, c, tail, np.zeros((1, 2)), np.ones((1, 2), bool), np.ones((1, 2)))
+    traj = {'bias_t': {'window': window, 'update': torch.tensor([True])},
+            'mask_t': torch.tensor([[True, True]]), 'error_t': torch.tensor([[1., 1.]]),
+            # both obs in one (1 deg box, level) cell: weight min(1, 1/2) each
+            'density_control': {'box_deg': 1.0, 'cap': 1.0, 'variables': ['t'], 'time_hours': None},
+            'lat': torch.tensor([[10.2, 10.4]]), 'lon': torch.tensor([[20.2, 20.3]]),
+            'level_idx_t': torch.tensor([[3, 3]]), 'levels_hpa': {'t': torch.arange(10.)}}
+    utils._refresh_aircraft_bias({'aircraft_bias_correction': c}, traj, utils.get_logger())
+    f = c['hessian_factor'] if c['hessian_factor'] is not None else 1.0
+    np.testing.assert_allclose(window['hessian'][0, 0], f * (0.5 + 0.5))
+    assert window['n_obs'].tolist() == [2]

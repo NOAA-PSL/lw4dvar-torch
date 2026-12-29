@@ -631,7 +631,9 @@ observations:
     bias_i = sum_k beta_jk p_ik,  p_i = [1, r_i, r_i^2]
     innovation_i = O_i - bias_i - H(x)_i
     J = Jo(innovations) + ... + J_beta,
-    J_beta = sum over updated tails j, predictors k (beta_jk - beta_prior_jk)^2 / V_jk
+    J_beta = sum over updated tails j, predictors k (beta_jk - beta_prior_jk)^2 / (f V_jk)
+
+with f the overlap correction (`hessian_factor`, below; 1 = plain UFO).
 
 - **Record** = `stationIdentification`, i.e. the raw PREPBUFR SID (UFO
   `bc by record: true`). Not the reader's `station_id`, which prefers
@@ -676,7 +678,10 @@ observations:
   usable obs is not updated and its state entry stays as it was. The log
   shows `aircraft bias correction after the below-surface check: ...`.
   The live background check is not part of the count (it can change every
-  epoch).
+  epoch). With `density_control` on t, each ob's term in H carries its Jo
+  weight min(1, cap/n), computed over each slot's usable t obs, as Jo
+  weights it (the recount then also runs without `below_surface`); n
+  still counts obs.
 
 **Overlap correction (`hessian_factor`).** This solver's windows overlap
 (120 h windows cycled every 6 h: each ob is in ~20 windows), so the
@@ -693,19 +698,18 @@ with window length = `n_verif * dt_verif` of every window run per cycle
 0.167; 6 h / 6 h -> 1; 24 h + 120 h windows every 6 h -> 1/24. It follows
 any change of window length or cycle interval. `hessian_factor: <number>`
 overrides it (`1` = plain UFO). It is an approximation at the start of a
-cold run, when early obs have been in fewer windows. Effect: each window's
-data weight on beta, H / (H + 1/V), is ~0.96 instead of UFO's steady-state
-~0.52 (= 1.1 / 2.1); neighbouring windows share ~95% of their obs, so beta
-converges to about the same value either way. The correction mainly keeps
-the carried variance honest (and lets beta follow a real change a cycle or
-two sooner).
+cold run, when early obs have been in fewer windows.
 
-The factor applies only to the analysis-variance update A. Each window's
-minimization still weights every aircraft t ob fully against J_beta: Jo
-has no factor, and J_beta's prior variance V comes from the carried A
-(inflated as in UFO), not from f. So within one window beta is fitted to
-all of its obs at full weight; f only keeps the variance carried to the
-next window from counting the same obs again.
+The factor applies to both the analysis-variance update and the
+minimization. A = 1 / (1/V + f H), and J_beta is divided by f
+(`aircraft_bias.prior_penalty`), so the minimization's precision for
+beta is 1/(f V) + H = (1/V + f H) / f: the same minimizer as the
+bookkeeping's, and the analysis variance written to the state file
+describes the beta saved with it. (Before, J_beta had no factor, so
+within a window beta fitted its obs ~1/f = 20 times more tightly than the
+prior intends -- J. Whitaker's review of #49.) In steady state (V = 1.1 A)
+the data's weight on beta per window, f H / (f H + 1/V), is
+1 - 1/1.1 ~ 0.09, so a tail's memory is ~11 cycles (~2.75 days at 6 h).
 
 **Config keys** (`observations.aircraft.bias_correction`; validated by
 `aircraft_bias.validate_config`, unknown keys rejected):

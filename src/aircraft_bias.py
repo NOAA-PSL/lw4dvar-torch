@@ -17,7 +17,9 @@ coefficients are extra control variables of the minimization
 (`compute_optimal`) with a diagonal prior around the previous cycle's
 values:
 
-  J_beta = sum over updated tails and predictors (beta - beta_prior)^2 / V
+  J_beta = sum over updated tails and predictors (beta - beta_prior)^2 / (f V)
+
+with f = `hessian_factor` (below; 1 = plain UFO).
 
 The prior variance V is UFO's `ObsBiasCovariance`, per tail and predictor:
   - carried: the previous analysis variance A and obs count n of the tail;
@@ -53,7 +55,14 @@ docs/integrate_multiple_parquetobs.md):
     (e.g. 6 h cycle / 120 h window = 0.05), resolved by load_config. This
     solver's windows overlap, so A from one window and the next window's
     data are mostly the same obs; plain UFO (factor 1) would count each ob
-    ~20 times. Set `hessian_factor: 1` for plain UFO.
+    ~20 times. Set `hessian_factor: 1` for plain UFO. J_beta is divided
+    by f to match (`prior_penalty`): the minimization's precision for
+    beta, 1/(f V) + H, is then the bookkeeping's 1/V + f H divided by f,
+    so beta is fitted with the weight the carried variance assumes
+    (same minimizer);
+  - with observations.aircraft.density_control on t, each ob's term in H
+    carries its Jo weight min(1, cap/n), as Jo does (`refresh_window`'s
+    `weight_t`).
 
 The coefficient state is a plain dict {tail: {'coef': [...],
 'analysis_variance': [...], 'n_obs': int, 'n_updates': int,
@@ -302,7 +311,7 @@ def build_window(state, cfg, tail, rate, usable_t, error_t):
     return window
 
 
-def refresh_window(window, cfg, usable_t, error_t):
+def refresh_window(window, cfg, usable_t, error_t, weight_t=None):
     """(Re)compute a window's `n_obs`, `hessian`, `update` and
     `analysis_variance` in place from the t obs usable NOW (`usable_t`) and
     their errors (`error_t`), keeping its tails, indices and priors.
@@ -311,7 +320,9 @@ def refresh_window(window, cfg, usable_t, error_t):
     has rejected and inflated obs (UFO's VarBC counts only the obs that
     pass the filters, with their final errors). A tail left with no usable
     obs gets n_obs 0: not updated, and `update_state` leaves its entry as
-    it was, as for a tail absent from the window."""
+    it was, as for a tail absent from the window. `weight_t` (same shape,
+    None = 1): each ob's Jo weight (observations.aircraft.density_control),
+    applied to its term in H; n_obs still counts obs."""
     tail_idx = window['tail_idx']
     pred = window['predictors']
     usable_t = np.asarray(usable_t, dtype=bool)
@@ -319,8 +330,9 @@ def refresh_window(window, cfg, usable_t, error_t):
     used = (tail_idx >= 0) & usable_t
     n_obs = np.bincount(tail_idx[used], minlength=n_tail)
     err = np.asarray(error_t, dtype=np.float64)[used]
+    w = 1.0 if weight_t is None else np.asarray(weight_t, dtype=np.float64)[used]
     hessian = np.zeros((n_tail, n_pred))
-    np.add.at(hessian, tail_idx[used], pred[used] ** 2 / (err ** 2)[:, None])
+    np.add.at(hessian, tail_idx[used], pred[used] ** 2 * (w / err ** 2)[:, None])
     # None only where load_config did not resolve it (direct callers/tests)
     hessian *= 1.0 if cfg['hessian_factor'] is None else cfg['hessian_factor']
     V = window['prior_variance']
@@ -331,6 +343,17 @@ def refresh_window(window, cfg, usable_t, error_t):
     A[update] = A_new[update]
     window.update({'n_obs': n_obs, 'update': update, 'analysis_variance': A, 'hessian': hessian})
     return window
+
+
+def prior_penalty(beta, beta_prior, prior_variance, update, hessian_factor):
+    """J_beta = sum over updated tails and predictors (beta - beta_prior)^2 /
+    (f V), f = `hessian_factor` (None = 1). Dividing by f gives the
+    minimization the precision 1/(f V) + H, i.e. (1/V + f H) / f: the same
+    minimizer as the bookkeeping's 1/V + f H (refresh_window), so each
+    window's obs pull beta only as hard as the carried variance assumes.
+    Arrays or tensors (any units, as long as V matches beta's)."""
+    f = 1.0 if hessian_factor is None else float(hessian_factor)
+    return ((beta - beta_prior) ** 2 / (f * prior_variance) * update).sum()
 
 
 def update_state(state, window, beta, date):
