@@ -250,8 +250,14 @@ scene (`by_scene`) and channel, constant over the window.
 
 *When it is on.* A decoder trained on raw brightness temperatures needs it, and its bundle says so (`target: raw`, written
 by radianced's `export_operator.py`). With such a bundle `varbc` is on, with the defaults, unless the config says
-`varbc: False`, which logs a warning. With any other bundle it is off unless the config sets `varbc: True` or a block. A `monitor_only` sensor
-never has it: nothing would estimate its bias.
+`varbc: False`, which logs a warning. With any other bundle it is off unless the config sets `varbc: True` or a block.
+
+*Held-out sensors.* A `monitor_only` sensor has `varbc` only if the config asks for it. It is not in the cost, so its β
+is fitted once per cycle to y − H(x\_a), after the minimization, and used from the next cycle on: a cycle's departures
+are never corrected with their own fit, and the analysis never sees the sensor. The background check is made around the
+fitted bias, starting from the median, since a raw decoder can be off by more than the check allows; `withheld` obs
+are left out. After correction, the sensor checks the pattern and scatter of the analysis, not its mean: a mean error
+of the analysis goes into β.
 
 *Predictors* p\_k:
 

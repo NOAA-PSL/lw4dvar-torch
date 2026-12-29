@@ -256,6 +256,40 @@ def test_cycling_restart_and_diagnostics(tmp_path, monkeypatch):
     assert radiance_bias.load_state({**again, 'atms_varbc': None}, nxt, LOG) is None
 
 
+def test_held_out_sensor_gets_a_bias_but_never_touches_the_analysis(tmp_path, monkeypatch):
+    """A monitor_only sensor with a bias beyond the background check: beta is fitted after the analysis and starts the
+    next cycle; the cost has no radiance term, this cycle's departures are not corrected, and the withheld obs are out."""
+    monkeypatch.setattr(utils, 'save_xr_trajectory', lambda *a, **k: None)
+    p = _problem(tmp_path, cycle_h=6, noise=0.3, bg_check=4.0, huber_c=1.5, monitor_only=True)
+    _plant(p, offset=-6.0, scan=1.0)
+    t, vb = p.traj, p.traj['varbc']
+    t['y'][t['withheld']] += 50.0
+    exp, analysis, _ = _solve(p, tmp_path, max_epoch=3)
+    assert vb.beta.abs().max() == 0 and exp['varbc_state']['sensors']['atms']['vec'].abs().max() == 0
+    other = tmp_path / 'other'
+    other.mkdir()
+    q = _problem(other, cycle_h=6, noise=0.3, bg_check=4.0, huber_c=1.5, monitor_only=True, varbc=False)
+    _, reference, _ = _solve(q, other, max_epoch=3)
+    torch.testing.assert_close(analysis.latent, reference.latent, rtol=0, atol=0)
+
+    def diagnostics(e):
+        utils.save_trajectory_diagnostics(e, p.model, p.state, analysis, p.verif_ic, p.psobs_traj, 'all',
+                                          p.grid_interp, LOG, rad_trajs=p.rad_trajs)
+        with xr.open_dataset(f"{tmp_path}/{e['date']}_atms_diagnostics_1h_3it.nc") as ds:
+            return ds.load()
+    ds = diagnostics(exp)
+    v = ds['latitude'].notnull().values
+    assert np.all(ds['bias_analysis'].values[v] == 0) and not ds['used'].values.any()
+    got = exp['varbc_state']['sensors']['atms']['beta'] / _sigma(p)[None, :, None]
+    seen = exp['varbc_state']['sensors']['atms']['info'][:, 0, 0, 0] > 0
+    assert seen.any()
+    np.testing.assert_allclose(got[seen][:, :, 0].numpy(), -6.0, atol=0.5)
+    on_disk = torch.load(radiance_bias.state_file(exp, exp['date']), weights_only=False)
+    torch.testing.assert_close(on_disk['sensors']['atms']['beta'], exp['varbc_state']['sensors']['atms']['beta'])
+    radiance_bias.start_cycle({**exp, 'date': utils.add_hours(exp['date'], 6)}, p.rad_trajs, LOG)
+    assert vb.beta_background.abs().max() > 0
+
+
 def test_driver_restart_loads_the_bias_state():
     """The driver reads the state before it moves `date` on to the next cycle."""
     with open(Path(utils.__file__).parent / 'long_window_4dvar.py') as f:
@@ -273,7 +307,6 @@ def test_driver_restart_loads_the_bias_state():
     ({'anchor_channels': [3, 4, 5]}, {}, 'corrects no channel'),
     ({'timescale_days': 0}, {}, 'must be > 0'),
     ({'predictors': ['1', 'si']}, {}, 'channels 16 and 17'),
-    ({}, {'monitor_only': True}, 'monitor_only'),
 ])
 def test_bad_settings_are_errors(tmp_path, varbc, extra, match):
     with pytest.raises(ValueError, match=match):
@@ -307,7 +340,7 @@ def _mark_raw(path):
 
 @pytest.mark.parametrize('raw, varbc, monitor_only, on', [
     (True, None, False, True), (True, False, False, False), (True, True, False, True), (True, None, True, False),
-    (False, None, False, False), (False, True, False, True), (False, {'ridge_obs': 5.0}, False, True),
+    (False, None, False, False), (False, True, False, True), (True, True, True, True), (False, {'ridge_obs': 5.0}, False, True),
 ])
 def test_varbc_follows_the_bundle_unless_the_config_sets_it(tmp_path, caplog, monkeypatch, raw, varbc, monitor_only, on):
     import rad_problem

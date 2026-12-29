@@ -25,6 +25,10 @@ estimated together with the state:
   beta and dropped (never subtracted): error that grows with lead is the
   model's, not the instrument's.
 - **Anchors.** `anchor_channels` are never corrected.
+- **Held-out sensors.** A `monitor_only` sensor is not in the cost, so its beta
+  is fitted once per cycle, after the minimization, to y - H(x_a)
+  (`fit_held_out`). It is applied from the next cycle on and never acts on
+  the analysis, which stays independent of the sensor.
 
 A broad, steady model bias looks the same as an obs bias. Only the anchors and
 the other observations can tell the two apart.
@@ -110,9 +114,7 @@ class RadianceBias:
         unknown = set(cfg) - set(KEYS)
         if unknown:
             raise ValueError(f"observations.{sensor}.varbc has unknown keys {sorted(unknown)}")
-        if traj['monitor_only']:
-            raise ValueError(f"observations.{sensor}.varbc: a monitor_only sensor is not in the cost, "
-                             f"so nothing would estimate its bias")
+        self.held_out = bool(traj['monitor_only'])   # fitted after the analysis, not by the cost
         self.sensor, self.op = sensor, traj['op']
         self.predictors = list(cfg.get('predictors', default_predictors(sensor, traj['y'].shape[-1])))
         known_predictors = OBS_PREDICTORS + tuple(THICKNESS)
@@ -285,6 +287,42 @@ class RadianceBias:
         (for the analysis diagnostics) and the information it gives (carried)."""
         self.best = (self.beta.clone(), *self._posterior())
 
+    @torch.no_grad()
+    def fit_held_out(self, traj, analysis, sigma_at, n_iter=3):
+        """The estimate of a sensor that is not in the cost, from its
+        departures at the analysis (`analysis`: its `model_equivalent` and
+        `screened`, numpy, all slots). beta itself stays the background's: a
+        cycle's departures are never corrected with their own fit.
+
+        A raw decoder can be off by more than the background check allows, so
+        the check is made around the bias: first around the median departure
+        of each group and channel, then around the last fit."""
+        device = traj['y'].device
+        d = traj['y'].double() - torch.as_tensor(analysis['model_equivalent'], device=device).double()
+        ok = torch.as_tensor(analysis['screened'], device=device).bool() & ~traj['withheld'] & (self.group >= 0)
+        ok = ok[..., None] & torch.isfinite(d)
+        if traj.get('screen_ok') is not None:
+            ok = ok & traj['screen_ok']
+        first = torch.zeros((self.n_groups, self.nch), dtype=torch.float64, device=device)
+        for g in torch.unique(self.group[self.group >= 0]).tolist():
+            m = self.group == g
+            dg = torch.where(ok[m], d[m], torch.full_like(d[m], float('nan')))
+            first[g] = torch.nan_to_num(dg.nanmedian(dim=0).values, nan=0.0)
+        for it in range(n_iter):
+            for j in range(len(d)):
+                sigma = sigma_at(traj, j).double()
+                now = self.bias(j, torch.float64)
+                centre = now if it else first[self.group[j].clamp(min=0)]
+                used = ok[j] & ((d[j] - centre).abs() <= traj['bg_check'] * sigma)
+                # the Huber weight in `accumulate` is about the current beta: leave it out until beta has been fitted
+                self.accumulate(j, d[j] - now, used, sigma, traj['huber_c'] if it else None)
+            self.update()
+        self.mark_best()
+        state = self.state()
+        self.beta = self.beta_background
+        self._A, self._b = None, None
+        return state
+
     def finish(self):
         """After the minimization: beta is the best epoch's (the
         background's if no epoch improved on it)."""
@@ -315,7 +353,7 @@ class RadianceBias:
             self.beta = self._solve(self.info, self.vec)
         self.beta_background = self.beta
 
-    def summary(self):
+    def summary(self, beta=None):
         """Offset range over the groups that have obs, per channel (K)."""
         if '1' not in self.predictors:
             return 'no offset predictor'
@@ -324,7 +362,7 @@ class RadianceBias:
         seen = info[:, 0, k, k] > 0
         if not seen.any():
             return 'no obs yet'
-        o = self.beta[seen][:, :, k]
+        o = (self.beta if beta is None else beta)[seen][:, :, k]
         lo, hi = o.amin(0).tolist(), o.amax(0).tolist()
         return ', '.join(f'ch {c} {a:+.2f}..{b:+.2f}' for c, a, b in zip(self.channels, lo, hi))
 
@@ -401,9 +439,31 @@ def end_cycle(exp, rad_trajs, logger):
     if not terms:
         return
     for vb in terms:
+        if vb.held_out:
+            continue          # the state below is the carried one, until `fit_held_out`
         vb.finish()
         logger.info(f'{vb.sensor} varbc offsets (K, range over satellites and scenes): {vb.summary()}')
     exp['varbc_state'] = {'date': exp['date'], 'sensors': {vb.sensor: vb.state() for vb in terms}}
+    _save_state(exp, logger)
+
+
+def _save_state(exp, logger):
     f = state_file(exp, exp['date'])
-    torch.save(exp['varbc_state'], f)
+    torch.save(exp['varbc_state'], f + '.tmp')
+    os.replace(f + '.tmp', f)
     logger.info(f'saved the radiance bias state to {f}')
+
+
+def end_diagnostics(exp, rad_trajs, rad_analysis, sigma_at, logger):
+    """After the analysis departures are saved: fit the bias of the held-out
+    sensors to them and add it to the saved state."""
+    held_out = [(t, a) for t, a in zip(rad_trajs or [], rad_analysis or [])
+                if t.get('varbc') is not None and t['varbc'].held_out]
+    if not held_out:
+        return
+    for traj, analysis in held_out:
+        vb = traj['varbc']
+        exp['varbc_state']['sensors'][vb.sensor] = state = vb.fit_held_out(traj, analysis, sigma_at)
+        logger.info(f'{vb.sensor} varbc offsets, held out (K, range over satellites and scenes): '
+                    f"{vb.summary(state['beta'].to(vb.beta))}")
+    _save_state(exp, logger)

@@ -3613,7 +3613,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     else:
         logger.warning('no epoch improved on the background -- returning an UNCORRECTED forecast advance')
         lsave = lsave or [float('nan')]
-    radiance_bias.end_cycle(exp, rad_loss, logger)
+    radiance_bias.end_cycle(exp, rad_trajs, logger)
     for rad_traj in rad_loss or []:
         sensor = rad_traj['sensor']
         if sensor not in zeta:
@@ -3851,6 +3851,8 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
             + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
         )
         radiance_obs.save_diagnostics(exp, rad_traj, rad_b, rad_a, valid_times, lead_hours, ofile_rad, logger)
+    # varbc of the monitor_only sensors: fitted to these departures, for the next cycle
+    radiance_bias.end_diagnostics(exp, rad_trajs, rad_analysis, radiance_obs.sigma_at, logger)
 
     ofile2 = exp['path_output'] + exp['date'] + '_control_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
     ofile3 = exp['path_output'] + exp['date'] + '_optimal_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
