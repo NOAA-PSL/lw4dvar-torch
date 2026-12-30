@@ -259,6 +259,11 @@ def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
 REF_OVERRIDES = {'n_init': REF_CYCLES, 'print_every': 10}   # ref: print_every 10 keeps a month's log small
 
 
+# the candidate config, configs/candidate.yml (docs/candidate.md): this variant of this case's `ref` run
+CANDIDATE = ('rad_varbc', 'jan2015')
+CANDIDATE_PATH = os.path.join(REPO_ROOT, 'configs', 'candidate.yml')
+
+
 def tracked_config_path(variant):
     return os.path.join(REPO_ROOT, 'configs', f'config_golden_aifs_t1tend2z_{variant}.yml')
 
@@ -281,7 +286,17 @@ _TRACKED_HEADER = """\
 """
 
 
-def tracked_config(variant):
+_CANDIDATE_HEADER = """\
+# The candidate: the configuration we stand behind, which every experiment starts from. What it is, why, its
+# baseline scores and how to change it: docs/candidate.md.
+# Written by `python tests/gpu/aifs_t1tend2z_golden.py configs` (variant `{variant}` of case {case}); a CPU test in
+# `make check` fails if the two differ, so change the harness and rewrite this file, never edit it by hand.
+#
+# January 2015, {n} 6-h cycles. To run an experiment, copy it and give the copy its own exp_name and rpath.
+"""
+
+
+def tracked_config(variant, case='dec2025'):
     """The `ref` run's config as a standalone, user-runnable config:
     outputs under ./output/, machine paths at their defaults (not the
     LW4DVAR_* overrides). Returns (exp, windows)."""
@@ -289,7 +304,7 @@ def tracked_config(variant):
              if k in os.environ}
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            _, exp, windows = config(tmp, variant, CHECKPOINT['path'], {'exp': dict(REF_OVERRIDES)})
+            _, exp, windows = config(tmp, variant, CHECKPOINT['path'], {'exp': dict(REF_OVERRIDES)}, case)
     finally:
         os.environ.update(saved)
     exp.update({'exp_name': f'golden_aifs_t1tend2z_{variant}_ref', 'path_output': './output/',
@@ -297,7 +312,18 @@ def tracked_config(variant):
     return exp, windows
 
 
+def candidate_config():
+    exp, windows = tracked_config(*CANDIDATE)
+    exp.update({'exp_name': 'candidate', 'rpath': './output/candidate/'})
+    return exp, windows
+
+
 def write_tracked_configs():
+    exp, windows = candidate_config()
+    with open(CANDIDATE_PATH, 'w') as f:
+        f.write(_CANDIDATE_HEADER.format(variant=CANDIDATE[0], case=CANDIDATE[1], n=REF_CYCLES))
+        yaml.safe_dump({'exp': exp, 'windows': windows}, f, sort_keys=False)
+    print(f'wrote {CANDIDATE_PATH}')
     for variant in VARIANTS:
         exp, windows = tracked_config(variant)
         zp = exp['aifs_zarr_paths']
@@ -564,8 +590,8 @@ def main(argv=None):
     run:   run each variant (2 cycles, any GPU) and write DIR/VARIANT/summary.json, no comparison.
     compare: DIR/VARIANT/summary.json of two `run`s (--workdir NEW --base BASE) at the golden tolerance;
            exit 1 on a mismatch. Meaningful only between runs on the same GPU type; no GPU needed.
-    configs: rewrite configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml (the ref run's configs, the
-           starting point for experiments); no GPU needed.
+    configs: rewrite configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml (the ref run's configs) and
+           configs/candidate.yml (docs/candidate.md); no GPU needed.
     --case jan2015 / may2015 (run, compare, ref): the same variants plus `rad` (all + radiances) and
            `rad_varbc` (raw radiances, online bias correction) from the 1st of that month of 2015.
     acft, acft_varbc (every case; run, compare, ref): `all` + aircraft, without and with its VarBC. They have

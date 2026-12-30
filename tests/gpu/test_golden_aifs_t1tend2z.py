@@ -174,6 +174,23 @@ def test_aircraft_summaries(tmp_path):
     assert b['coef_mean'] == [-1., 0., 0.] and b['coef_rms'] == [np.sqrt(5.), 0., 0.]
 
 
+def test_candidate_config_matches_harness():
+    """configs/candidate.yml (docs/candidate.md) is what the harness builds, so
+    `run` and `ref` test the candidate itself; and it loads."""
+    import yaml
+    import long_window_4dvar_utils as utils
+    with open(golden.CANDIDATE_PATH) as f:
+        tracked = yaml.safe_load(f)
+    exp, windows = golden.candidate_config()
+    assert tracked == {'exp': exp, 'windows': windows}, (
+        'configs/candidate.yml differs from the harness; rewrite it: python tests/gpu/aifs_t1tend2z_golden.py configs')
+    loaded, loaded_windows = utils.load_config(golden.CANDIDATE_PATH)
+    for name in loaded_windows:
+        utils.get_window(dict(loaded), name, loaded_windows)
+    assert loaded['raobs_enabled'] and loaded['atms_enabled'] and loaded['iasi_enabled']
+    assert loaded['amsua_monitor_only'] and not loaded['aircraft_enabled'] and loaded['weak_constraint'] is None
+
+
 @pytest.mark.parametrize('variant', golden.VARIANTS)
 def test_tracked_configs_match_harness(variant):
     """configs/config_golden_aifs_t1tend2z_*.yml are the `ref` run's configs as
