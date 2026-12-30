@@ -273,23 +273,23 @@ All of January 2015 (124 cycles from a fresh start) confirms it:
 
 The cost is in the stratosphere outside the tropics: the 120 h fit to radiosonde temperatures above 100 hPa is 1.8% worse globally than with the H2iRZ settings (2.7% in the NH). The configuration was chosen on the first 10 days of the same month; 11–31 January alone gives the same picture, but no other season has been run. Record: `frolovsa/pr41-golden-2015` in lw4dvar-torch-experiments.
 
-**The same channels with their bias corrected online** (golden variant `rad_varbc`, `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). ATMS and IASI enter as raw brightness temperatures, through decoders and error tables trained on raw brightness temperatures (radianced release `lw4dvar-raw-2026-12`, NOAA-PSL/radianced#2). The surface labels are the obs files' own, which call some open water near the poles bare ice. `varbc` starts from 0 and replaces both GSI's bias correction and `scene_bc`. AMSU-A is unchanged: held out, GSI-corrected. All of January 2015, 124 cycles, RMSE vs ERA5; brackets are 95% block-bootstrap intervals. This run did not have the air-mass predictors (`scan3` and the four thicknesses), which became the default later:
+**The same channels with their bias corrected online** (golden variant `rad_varbc`, `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). ATMS and IASI enter as raw brightness temperatures, through decoders and error tables trained on raw brightness temperatures (radianced release `lw4dvar-raw-2026-12`, NOAA-PSL/radianced#2). The surface labels are the obs files' own, which call some open water near the poles bare ice. `varbc` starts from 0 and replaces both GSI's bias correction and `scene_bc`. AMSU-A is unchanged: held out, GSI-corrected. All of January 2015, 124 cycles, RMSE vs ERA5; brackets are 95% block-bootstrap intervals. The predictors are the defaults, air mass included:
 
 | 2015-01-01 to 01-31 | `rad`, change from no radiances | `rad_varbc`, change from no radiances | `rad_varbc`, change from `rad` |
 | --- | --- | --- | --- |
-| z500, global | −28.1% | −27.8% | +0.4% [+0.1, +0.8] |
-| z500, SH | −41.2% | −40.1% | +2.0% [+1.2, +2.8] |
-| z500, tropics | −15.5% | −17.1% | −1.9% [−2.7, −1.0] |
-| t850, global | −17.9% | −17.2% | +1.0% [+0.7, +1.3] |
-| t250, global | −12.6% | −13.8% | −1.4% [−2.0, −0.6] |
-| t250, SH | −20.9% | −24.2% | −4.2% [−5.3, −2.9] |
-| t50, global | +5.6% | +6.7% | +1.1% [+0.2, +2.0] |
-| t50, tropics | +9.7% | +11.7% | +1.8% [+0.3, +3.4] |
-| q850, global | −26.0% | −26.1% | 0.0% [−0.2, +0.1] |
+| z500, global | −28.1% | −28.4% | −0.4% [−0.7, −0.1] |
+| z500, SH | −41.2% | −41.1% | +0.3% [−0.1, +0.7] |
+| z500, tropics | −15.5% | −17.9% | −2.9% [−3.7, −1.9] |
+| t850, global | −17.9% | −17.3% | +0.8% [+0.4, +1.2] |
+| t250, global | −12.6% | −14.3% | −2.0% [−2.6, −1.2] |
+| t250, SH | −20.9% | −24.4% | −4.5% [−5.5, −3.2] |
+| t50, global | +5.6% | +6.9% | +1.3% [+0.4, +2.1] |
+| t50, tropics | +9.7% | +11.8% | +2.0% [+0.7, +3.2] |
+| q850, global | −26.0% | −26.2% | −0.2% [−0.3, −0.1] |
 
-So the online correction does about as well as GSI's correction plus a table fitted against ERA5, and needs neither. It is slightly worse for SH z500, where the mean error doubles (−1.24 against −0.63 m), t850 and tropical t50. At 120 h, on obs not yet assimilated, the fit to surface pressure and radiosondes is within about 1% of `rad`; surface pressure is 2.9% worse than without radiances. What this does not show: it is one month, GSI's QC still selects the obs, and ERA5 is both the decoders' training state and the reference here. The stratospheric channels stay monitored only.
+So the online correction does about as well as GSI's correction plus a table fitted against ERA5, and needs neither. It is slightly better for z500 and t250 and slightly worse for t850, t50 and surface pressure (+0.5%). SH z500 has the same RMSE but a larger mean error (−1.02 against −0.63 m). At 120 h, on obs not yet assimilated, the fit to surface pressure and radiosondes is within about 1% of `rad`; surface pressure is 2.8% worse than without radiances. What this does not show: it is one month, GSI's QC still selects the obs, and ERA5 is both the decoders' training state and the reference here. The stratospheric channels stay monitored only.
 
-*Air mass.* With and without the air-mass predictors, the same month was run on another set of decoders and obs, still being tested (ERA5 surface labels). They helped a little against ERA5 (z500 −1.0% globally, t250 −2.7% in the tropics; SH surface pressure +0.5%) and left the global fit at 120 h, on obs not yet assimilated, the same within 0.3%.
+*Air mass.* The same month without the air-mass predictors (`scan3` and the four thicknesses) shows what they add. With them z500 is 0.9% better globally [−1.2, −0.5] and 1.6% better in the SH [−2.3, −1.0], and tropical t250 is 2.1% better [−2.4, −1.9]. NH t50 is 0.7% worse [+0.3, +1.1] and SH surface pressure 0.3% worse [+0.1, +0.5]. The global fit at 120 h, on obs not yet assimilated, stays within 0.7%, so the gain shows against ERA5 more than against independent obs.
 
 ### How H2iRZ was built
 
