@@ -113,6 +113,8 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | `clw_max` | 0.05 kg/m² | Clear vs cloudy ocean, by the obs's own cloud-liquid-water retrieval. |
 | `lsm_max` | 0.01 | Ocean scenes: all 4 interpolation neighbours must have lsm ≤ this. |
 | `bg_check` | 4.0 | Reject a channel where \|O−B\| > bg\_check × σ, re-evaluated at every iteration of the minimization. |
+| `surface_check` | off | Drop obs whose surface label the background's sea ice or the window channels contradict, and obs near coasts and ice edges (see "Obs without a GSI run"). |
+| `cloud_check` | off | IASI: drop the channels that see cloud, found from the background departures. |
 | `channel_scenes` | — | `{channel: [scenes]}`: those channels enter Jo only in the listed scenes and are monitored elsewhere. |
 
 **Cost and gradient**
@@ -177,6 +179,54 @@ A slot at time t\_j keeps the obs whose time is within the time tolerance of t\_
 
 The manifest of a release adds what the bundle does not carry: sha256, training period and held-out months, Jacobian fine-tuning, and the tables fitted to it.
 
+## Obs without a GSI run
+
+From mid-2025 the obs files come straight from the NNJA archive (radianced `scripts/build_nnja_obs.py`): raw brightness
+temperatures without GSI's QC. Two screens (`src/radiance_screen.py`) take its place. Both are set from the background
+at the first evaluation of a window and then held fixed.
+
+**`surface_check`.** The file's surface labels come from ERA5's ice, which can differ from the real ice and from the
+model's. An ob is used only if all agree:
+
+- the background at the 4 interpolation neighbours: ocean obs need siconc ≤ `siconc_max`, land obs lsm ≥ 1 − `edge_max`,
+  ice obs siconc ≥ 1 − `edge_max`. On the 1° grid this also drops obs within about a grid length of a coast or an ice edge;
+- the ob: poleward of `lat_min`, an ocean ob whose 23.8 GHz departure exceeds `ice_omb_max` sees ice, and an ice ob
+  whose index 2.85 + 0.020 Tb(23.8) − 0.028 Tb(50.3) is below `ice_index_min` sees water. IASI and MetOp-B AMSU-A lack
+  these channels and rely on the background.
+
+**`cloud_check`** (IASI, open sea only), after McNally and Watts (2003). Channels are sorted by how low they see and
+the departures, in units of σ_o, averaged over `width` neighbours. From the lowest channel up, channels are cloudy until
+the average falls below `threshold`; every channel that sees at least as low is dropped.
+Scored on 143,592 MetOp-B ocean obs of 2022, with ERA5 as the background and the assimilated channels:
+
+| | channel-obs kept | rms / σ | below −3σ |
+| --- | --- | --- | --- |
+| GSI's screening | 43% | 1.15 | 0.67% |
+| only `bg_check` 4 | 76% | 1.41 | 4.3% |
+| `cloud_check` (0.75, 5) | 55% | 1.04 | 0.41% |
+
+It keeps 91% of what GSI kept. The test selects on the departure itself, so part of the smaller rms is by construction,
+and a cycled background is less accurate than ERA5.
+
+**New satellites.** `varbc` keeps one bias per real satellite, also for a satellite that `sat_alias` maps to another.
+On 2022 pairs, with the 2015-2016 raw decoders and such a bias fitted on half of the cycles, NOAA-20 (read as S-NPP) and
+AMSU-A MetOp-C (read as MetOp-B) fit the other half as well as their twins, channel by channel. With one bias for both
+twins, up to 0.16 K (ATMS 7) and 0.24 K (AMSU-A 12) stay in the departures.
+
+*Keys to change for 2026* in `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`, with the 2015-2016 raw decoders:
+
+```yaml
+    atms:
+      path: '/scratch4/BMC/gsienkf/Sergey.Frolov/obs/atms_2026_screened'
+      sat_alias: {1: 0}
+      surface_check: True
+    amsua:       # the config's decoder expects GSI-corrected Tb; these files hold raw Tb
+      path: '/scratch4/BMC/gsienkf/Sergey.Frolov/obs/amsua_2026_screened'
+      bundle: '/scratch4/BMC/gsienkf/Sergey.Frolov/atms/outputs/amsua_a1q70raw_1516_s1_jacall10/amsua_twohead_t1rawjac_s1.pt'
+      sat_alias: {5: 4}
+      surface_check: True
+```
+
 ## Error model and bias correction
 
 Each sensor adds one term to the cost. For ob i and channel c, with the departure d = y − H(x) in K and the error σ:
@@ -200,8 +250,14 @@ scene (`by_scene`) and channel, constant over the window.
 
 *When it is on.* A decoder trained on raw brightness temperatures needs it, and its bundle says so (`target: raw`, written
 by radianced's `export_operator.py`). With such a bundle `varbc` is on, with the defaults, unless the config says
-`varbc: False`, which logs a warning. With any other bundle it is off unless the config sets `varbc: True` or a block. A `monitor_only` sensor
-never has it: nothing would estimate its bias.
+`varbc: False`, which logs a warning. With any other bundle it is off unless the config sets `varbc: True` or a block.
+
+*Held-out sensors.* A `monitor_only` sensor has `varbc` only if the config asks for it. It is not in the cost, so its β
+is fitted once per cycle to y − H(x\_a), after the minimization, and used from the next cycle on: a cycle's departures
+are never corrected with their own fit, and the analysis never sees the sensor. The background check is made around the
+fitted bias, starting from the median, since a raw decoder can be off by more than the check allows; `withheld` obs
+are left out. After correction, the sensor checks the pattern and scatter of the analysis, not its mean: a mean error
+of the analysis goes into β.
 
 *Predictors* p\_k:
 
@@ -383,7 +439,7 @@ The loss history (`<date>_loss_latent_<window>h<suffix>_<iterations>it.json`) ha
 - **Learned Jacobians.** The decoder's q sensitivity is too large in places (ATMS 6–7: 2–8× CRTM's), hence the q detaching. Jacobian fine-tuning against torch-CRTM (the `jac` decoders) reduces this. Users should always use a `jac` decoder (Jacobian-tuned). What is left: K comes from clear-sky ocean only, so over land, snow and sea ice the Jacobian is not constrained.
 - **Land, snow and sea ice.** The Jacobian over these surfaces is not constrained, because torch-CRTM has no microwave land, snow or ice emissivity. How the candidate handles these scenes is under Design choices.
 - **Training period and test period.** A decoder must not be scored on months it was trained on. The 2015–16 IASI and AMSU-A decoders exclude only Jan–Feb 2015, so runs from March to June 2015 overlap their training data. The release manifest lists each decoder's training and held-out months. Before choosing a test period, always check the manifest and pick months outside the decoder's training data.
-- **New satellites.** A satellite the decoder never saw can only be mapped to a similar one with `sat_alias`. How much accuracy that costs has not been measured yet (open question).
+- **New satellites.** A satellite the decoder never saw can only be mapped to a similar one with `sat_alias`. For NOAA-20 and MetOp-C this costs nothing once `varbc` has their bias (see "Obs without a GSI run"); NOAA-21 and IASI MetOp-C have not been checked.
 - **Bias tables are tied to one decoder and one model.** `extra_bc`, `scene_bc`, `oberr_table` and `corr_r` are fitted for one decoder against ERA5 (the release's against T1's training zarr, i.e. ERA5 on the 37 levels T1 and T2 share). They have not been refit for T2; changing the decoder, or a model whose state differs from ERA5 by more than T1's, means refitting them (radianced `scripts/lw4dvar_tables/`).
 - **`varbc` can absorb model bias.** No channel is an anchor in the `rad_varbc` configuration, so a broad, steady model bias can go into β. No drift was seen in one month; longer runs have not been done.
 - **Stratosphere.** With the channels above left out, radiances add little there, and t50 in the tropics and the NH is still worse than without radiances. Using them again needs a bias estimate that follows their bias in space and time.
