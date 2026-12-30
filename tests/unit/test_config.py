@@ -226,7 +226,7 @@ def test_observations_raobs_disabled_by_default(tmp_path):
     assert exp['raobs_enabled'] is False
 
 
-@pytest.mark.parametrize('backend', ['aurora', 'ace2', 'ngcm', 'neuralgcm', 'graphcast'])
+@pytest.mark.parametrize('backend', ['aurora', 'ace2', 'ngcm', 'neuralgcm', 'graphcast', 'jcm'])
 def test_raobs_enabled_backends_accepted(tmp_path, backend):
     extra = {}
     if backend == 'ngcm':
@@ -235,6 +235,8 @@ def test_raobs_enabled_backends_accepted(tmp_path, backend):
         extra = {'neuralgcm_checkpoint': 'x', 'neuralgcm_input_dir': 'y'}
     elif backend == 'graphcast':
         extra = {'graphcast_checkpoint': 'x', 'graphcast_stats_dir': 'y', 'graphcast_input_dir': 'z'}
+    elif backend == 'jcm':
+        extra = {'jcm_era5_levels': 'x', 'jcm_era5_surface': 'y'}
     exp, _ = utils.load_config(write_config(
         tmp_path, model_backend=backend,
         observations={'psobs': {'path': './psobs'}, 'raobs': {'enabled': True}},

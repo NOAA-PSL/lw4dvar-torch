@@ -13,7 +13,7 @@ interchangeable ML forecast-model backends selected by `exp.model_backend`
 in the config: `aifs` (AIFS-single 2.0 / 1.1), `fcn3` (FourCastNet3),
 `aurora` (Aurora v1.5), `ace2` (ACE2-ERA5), `sfno` (SFNO-73ch-small),
 `ngcm` (ngcm-train's JAX NeuralGCM-style model), `neuralgcm` (official
-NeuralGCM checkpoints) and `graphcast` (GraphCast_small), all via the
+NeuralGCM checkpoints), `graphcast` (GraphCast_small) and `jcm` (jax-gcm), all via the
 torch/JAX bridge `backends/jax_bridge.py`. Shared driver/solver:
 `src/long_window_4dvar.py`, `src/long_window_4dvar_utils.py`; backend interface:
 `src/forecast_model.py`; backends: `backends/<name>/`; all config keys are
@@ -81,7 +81,7 @@ another backend's dependencies.
 | `docs/radiances.md` | satellite radiances (ATMS, AMSU-A, IASI) through radianced's two-head decoders: `src/radiance_obs.py` (reader, QC, error model, cost term, diagnostics), the copied operator `src/obs_radiance_operator.py` / `src/scene_bc.py` (change them in radianced, never here), the `exp.observations.atms|amsua|iasi` keys, the emissivity control, the radianced release the decoders come from, and the experiments behind the recommended settings |
 | `docs/structure_reorg.md` | where a file should live in this repo (`src/`/`configs/`/`envs/`/`docs/`/`slurm/` vs `backends/`/`diagnostics/`/`tests/`), why `_ensure_backend_on_path`/`diagnostics/*.py`/backend probe scripts compute two different "root" paths, or anything that looks like a stale reference to a file that used to live at the repo root |
 | `docs/golden_t1tend2z.md` | the GPU golden test on T1-TEND2Z (`tests/gpu/`, `slurm/run_golden_aifs_t1tend2z.sh`): running `check`/`regen` on an H100, GH200 or MI300X (which has its own golden files), its tolerance, the 2025 stand-in zarrs and obs archive, and the December 2025 reference run (`diagnostics/score_cycling.py`) that science PRs report against |
-| `docs/integrate_jax_backend.md` | the torch/JAX bridge (`backends/jax_bridge.py`), the `ngcm`, `neuralgcm` and `graphcast` backends, the `ngcm-torch` and `graphcast-torch` envs, `backends/hybrid_levels.py` |
+| `docs/integrate_jax_backend.md` | the torch/JAX bridge (`backends/jax_bridge.py`), the `ngcm`, `neuralgcm`, `graphcast` and `jcm` (jax-gcm) backends, the `ngcm-torch` and `graphcast-torch` envs, `backends/hybrid_levels.py` |
 
 Add new task documents (e.g. `adding_new_observations.md`) to this table,
 with one line saying when to read them.
