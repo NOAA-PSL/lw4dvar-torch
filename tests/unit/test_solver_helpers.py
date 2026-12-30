@@ -71,6 +71,22 @@ def test_level_density_weights_keep_the_input_shape_and_ignore_padding():
     assert float(w.sum()) == pytest.approx(3.0, rel=1e-6)
 
 
+@pytest.mark.parametrize('scheme', ['ps', 'level'])
+def test_density_weights_clip_the_last_box_at_the_pole(scheme):
+    # 80-degree boxes: bands [-90, -10), [-10, 70) and [70, 90] (clipped). The
+    # obs at 0 and 80 sit in bands centred at 30 and 80 -- not 110, whose
+    # cosine is negative and gave the second ob a weight of -1.31.
+    lats, lons, used = [0.0, 80.0], [0.0, 0.0], [True, True]
+    if scheme == 'ps':
+        w = density_weights(lats, lons, used, box_deg=80.0)
+    else:
+        w = level_weights(lats, lons, [0, 0], used, box_deg=80.0)
+    assert bool((w > 0).all())
+    assert float(w.sum()) == pytest.approx(2.0, rel=1e-6)
+    ratio = math.cos(math.radians(80.0)) / math.cos(math.radians(30.0))
+    assert float(w[1] / w[0]) == pytest.approx(ratio, rel=1e-5)
+
+
 def test_control_mask_channels_first():
     state = torch.ones(1, 3, 2, 2)
     ref = torch.zeros(1, 3, 2, 2)

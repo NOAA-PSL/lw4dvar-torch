@@ -137,6 +137,9 @@ import torch
 import xarray
 import yaml
 
+import radiance_bias
+import radiance_obs
+
 GRAV = 9.80665  # m/s^2
 RD = 287.05  # J/(kg K), dry air gas constant
 RV = 461.5  # J/(kg K), water vapor gas constant
@@ -535,6 +538,12 @@ _AIRCRAFT_CONFIG_KEYS = {
 }
 
 
+def _is_nonempty_path(value):
+    """An archive path from the config: a non-blank string. A missing key,
+    an explicit null (or a bare `path:`) and an empty string are not."""
+    return isinstance(value, str) and value.strip() != ''
+
+
 def _resolve_observations_config(exp):
     """Parse `exp['observations']` (the `psobs:`/`raobs:` blocks) into the
     flat `obspath`/`nobs_max`/`psobs_*`/`raobs_*`/`surface_pressure_error_std_hpa`
@@ -557,19 +566,20 @@ def _resolve_observations_config(exp):
     flat `exp[...]` keys that type's own reader function expects.
     """
     observations = exp.get('observations', {}) or {}
-    unknown = set(observations) - {'psobs', 'raobs', 'aircraft', 'gpsro'}
+    unknown = set(observations) - {'psobs', 'raobs', 'aircraft', 'gpsro'} - set(radiance_obs.SENSORS)
     if unknown:
         raise ValueError(
-            f"exp.observations has unknown keys {sorted(unknown)} "
-            "(expected 'psobs', 'raobs', 'aircraft' and/or 'gpsro')"
+            f"exp.observations has unknown keys {sorted(unknown)} (expected 'psobs', 'raobs', "
+            f"'aircraft', 'gpsro' or one of the radiance sensors {list(radiance_obs.SENSORS)})"
         )
 
     psobs = observations.get('psobs', {}) or {}
     unknown_psobs = set(psobs) - set(_PSOBS_CONFIG_KEYS)
     if unknown_psobs:
         raise ValueError(f"exp.observations.psobs has unknown keys {sorted(unknown_psobs)}")
-    if 'path' not in psobs:
-        raise ValueError("exp.observations.psobs.path is required (the parquet archive root)")
+    if not _is_nonempty_path(psobs.get('path')):
+        raise ValueError("exp.observations.psobs.path is required (the parquet archive root), "
+                         f"got {psobs.get('path')!r}")
     for src_key, dst_key in _PSOBS_CONFIG_KEYS.items():
         if src_key in psobs:
             exp[dst_key] = psobs[src_key]
@@ -599,10 +609,10 @@ def _resolve_observations_config(exp):
         raise ValueError(f"exp.observations.aircraft has unknown keys {sorted(unknown_aircraft)}")
     exp['aircraft_enabled'] = bool(aircraft.get('enabled', False))
     if exp['aircraft_enabled']:
-        if 'path' not in aircraft:
+        if not _is_nonempty_path(aircraft.get('path')):
             raise ValueError(
                 "exp.observations.aircraft.path is required (the acft_profiles parquet archive root -- "
-                "not the psobs/raobs archive)")
+                f"not the psobs/raobs archive), got {aircraft.get('path')!r}")
         for src_key, dst_key in _AIRCRAFT_CONFIG_KEYS.items():
             if src_key in aircraft:
                 exp[dst_key] = aircraft[src_key]
@@ -610,6 +620,9 @@ def _resolve_observations_config(exp):
             'aircraft_variables',
             ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
         )
+    # satellite radiances: one `observations.<sensor>` block per sensor
+    # (radiance_obs.CONFIG_KEYS), flattened to `<sensor>_<key>`
+    radiance_obs.resolve_config(exp, observations)
 
     # gpsro: optional; its own archive (`path` required, no fallback)
     gpsro = observations.get('gpsro', {}) or {}
@@ -1193,6 +1206,12 @@ def load_config(config_path='config.yml'):
     # (above) already applied the `raobs_variables` default and the
     # `raobs_path` fallback to `obspath`; this just enforces the
     # backend/variable support guard.
+    sensors = radiance_obs.enabled_sensors(exp)
+    if sensors and backend not in radiance_obs.SUPPORTED_BACKENDS:
+        raise ValueError(
+            f"observations.{sensors[0]} (radiances) is only supported for model_backend in "
+            f"{radiance_obs.SUPPORTED_BACKENDS}, got {backend!r} -- the decoders read AIFS variables"
+        )
     if exp.get('raobs_enabled', False):
         if backend not in RAOBS_SUPPORTED_BACKENDS:
             raise ValueError(
@@ -1435,6 +1454,9 @@ def log_window(exp, logger):
         logger.info(f"   gpsro bg_check (RONBAM): {exp['gpsro_bg_check']}, error_inflation (RONBAMErrInflate): "
                     f"{exp['gpsro_error_inflation']}, frozen_qc: {exp['gpsro_frozen_qc']}, checkpoint: "
                     f"{exp['gpsro_checkpoint']}")
+    logger.info('   radiances: ' + (', '.join(
+        f"{s} (bundle {exp[s + '_bundle']}{', monitor only' if exp.get(s + '_monitor_only') else ''})"
+        for s in radiance_obs.enabled_sensors(exp)) or '(off)'))
     if exp['model_backend'] == 'aifs':
         pdry = _dry_mass_fixer_hpa(exp)
         logger.info('   dry_mass_fixer: ' + (f'{pdry} hPa (global-mean sp - g*tcw)' if pdry is not None else '(off)'))
@@ -2901,6 +2923,41 @@ def _setup_aircraft_bias(exp, traj, bias_cfg, tail, rate, logger):
                     f"({bias_cfg.get('hessian_factor_source', 'unresolved: 1')})")
 
 
+def _refresh_aircraft_bias(exp, aircraft_traj, logger):
+    """Recount the VarBC window (`aircraft_traj['bias_t']`) after the first
+    background pass: `_setup_aircraft_bias` ran at read time, before the
+    below-surface check rejected obs (`mask_t`) and inflated their errors
+    (`error_t`), so its obs counts, Hessian and update flags included obs
+    that are never assimilated, with their pre-inflation errors. With
+    observations.aircraft.density_control on t, H also takes each usable
+    ob's Jo weight min(1, cap/n) (_aircraft_density_weights over each
+    slot's usable t obs), as Jo does. The tails, their indices and priors
+    stay as they are (the background pass already used them for the
+    corrected innovation)."""
+    bias_t = aircraft_traj.get('bias_t')
+    if bias_t is None:
+        return
+    import aircraft_bias
+    window = bias_t['window']
+    n_before, update_before = int(window['n_obs'].sum()), int(window['update'].sum())
+    mask_t = aircraft_traj['mask_t']
+    weight_t = None
+    density = aircraft_traj.get('density_control')
+    if density is not None and 't' in density['variables']:
+        weight_t = torch.stack([_aircraft_density_weights(aircraft_traj, j, 't', mask_t[j])
+                                for j in range(mask_t.shape[0])]).detach().cpu().numpy()
+    aircraft_bias.refresh_window(window, exp.get('aircraft_bias_correction') or {},
+                                 mask_t.detach().cpu().numpy(),
+                                 aircraft_traj['error_t'].detach().cpu().numpy(), weight_t)
+    bias_t['update'] = torch.as_tensor(window['update'], device=bias_t['update'].device)
+    if logger is not None:
+        logger.info(f"aircraft bias correction after the below-surface check"
+                    f"{' and with the density_control weights' if weight_t is not None else ''}: "
+                    f"{int(window['n_obs'].sum())} "
+                    f"t obs on a tail (was {n_before}), {int(window['update'].sum())} tails to update "
+                    f"(was {update_before})")
+
+
 # ---------------------------------------------------------------------------
 # forward operator (station-elevation surface pressure) + QC
 # ---------------------------------------------------------------------------
@@ -3371,7 +3428,10 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
       - winds: WindsSPDBCheck (`wind_gross_check`, per-point
         `wind_gross_cgross_<base>`, NaN = type not checked): reject u where
         |u_o - u_b| > cgross * clamp(error_u, error_min, error_max) *
-        |u_o - u_b| / |V_o - V_b|, and likewise v.
+        |u_o - u_b| / |V_o - V_b|, and likewise v. Only where both
+        components are present and interpolated (a missing component is
+        stored as 0, which would make up a departure); the verdicts of the
+        background check above don't enter this.
     `frozen_qc`: use `aircraft_traj['bg_used'][base][oind]` (all checks
     resolved once against the background in `compute_optimal`) instead of
     recomputing them. `used` always also requires a finite H(x) and a
@@ -3386,6 +3446,7 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
     idx = aircraft_traj['interp_idx'][oind][None]   # (1, capacity, k)
     wts = aircraft_traj['interp_wts'][oind][None]
     results = {}
+    valid = {}
     for base in aircraft_traj['variables']:
         field = decoded[base]
         level = aircraft_traj['level_idx_'+base][oind][None]
@@ -3397,6 +3458,7 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
         observation = aircraft_traj['values_'+base][oind]
         interpolation_failed = ~torch.isfinite(model_obspace)
         used = aircraft_traj['mask_'+base][oind] & ~interpolation_failed
+        valid[base] = used
         safe_model_obspace = torch.where(interpolation_failed, torch.zeros_like(model_obspace), model_obspace)
         innovation = observation - safe_model_obspace
         if base == 't':
@@ -3424,13 +3486,14 @@ def _compute_aircraft_observation_diagnostics_at_time(model, decoded, aircraft_t
         du = results['u'][0].detach()
         dv = results['v'][0].detach()
         residual = torch.sqrt(du * du + dv * dv)
+        pair = valid['u'] & valid['v']
         for base, own in (('u', du), ('v', dv)):
             cgross = aircraft_traj['wind_gross_cgross_'+base][oind].to(own.dtype)
             error = torch.clamp(results[base][2].to(own.dtype), min=gross['error_min'], max=gross['error_max'])
             # UFO: |own| > cgross * error * |own| / residual (no check where
             # cgross is NaN; never rejected where own == 0)
             limit = cgross * error * own.abs() / torch.where(residual > 0, residual, torch.ones_like(residual))
-            fails = torch.isfinite(cgross) & (own.abs() > limit)
+            fails = pair & torch.isfinite(cgross) & (own.abs() > limit)
             results[base][3] = results[base][3] & ~fails
 
     for base, entry in results.items():
@@ -3603,6 +3666,9 @@ def _resolve_loss_interp_specs(model, exp):
     # surface pressure for its model-surface checks
     if exp.get('gpsro_enabled', False):
         names |= {'t', 'q', 'z', 'sp'}
+    # the radiance operators' fields (t, q and the surface fields this model
+    # has; get_radobs checks that every field a decoder reads is there)
+    names |= {f for f in radiance_obs.model_fields(exp) if model.is_known_variable(f)}
     specs = []
     for base in sorted(names):
         if not model.is_known_variable(base):
@@ -3678,16 +3744,18 @@ def _resolve_control_mask(model, exp, n_vars, device):
 
 @torch.no_grad()
 def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, grid_interp,
-                              interp_specs, step_start=0, raobs_traj=None, aircraft_traj=None, wc_state=None,
-                              gpsro_traj=None):
+                              interp_specs, step_start=0, raobs_traj=None, aircraft_traj=None, rad_trajs=None,
+                              wc_state=None, gpsro_traj=None):
     """Evaluate a trajectory at every surface-pressure observation slot.
-    `wc_state` (an analysis under weak constraint, `exp['wc_state']`): the
-    model-error corrections added along the way (see `_wc_step`).
+    `wc_state` (under weak constraint: `exp['wc_state']` for an analysis, the
+    carried first guess for a background): the model-error corrections added
+    along the way (see `_wc_step`).
     Post-optimization diagnostics only -- no gradients anywhere here.
 
-    Returns five values: `obs_trajectory`, `model_trajectory`,
-    `raobs_trajectory`, `aircraft_trajectory` and `gpsro_trajectory` (the
-    last three `None` when the matching traj is None).
+    Returns `(obs_trajectory, model_trajectory, raobs_trajectory,
+    aircraft_trajectory, gpsro_trajectory, rad_trajectories)`; the last four
+    are None when `raobs_traj` / `aircraft_traj` / `gpsro_traj` / `rad_trajs`
+    is None.
       - `model_trajectory`: the decoded model state at every 6h step, from
         `step_start` to `n_steps` inclusive (native rollout cadence).
       - `obs_trajectory`: H(x)/QC at every obs slot `j` with
@@ -3701,6 +3769,10 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
       - `aircraft_trajectory`: the same for `aircraft_traj` (`{base: {name:
         (slot, capacity) array}}`), from
         `_compute_aircraft_observation_diagnostics_at_time`.
+      - `rad_trajectories`: per radiance sensor, in `rad_trajs` order,
+        `model_equivalent` `(slot, capacity, nch)` and `screened` / `used`
+        from `radiance_obs.hx_at_time` (with each sensor's `zeta_eval`
+        emissivity control, None = 0).
       - `gpsro_trajectory`: `{name: (slot, capacity) array}` from
         `_compute_gpsro_observation_diagnostics_at_time` (model_equivalent,
         effective_error, used, assimilated, qc_flag, layer, inflation), QC
@@ -3741,6 +3813,13 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     aircraft_diagnostics = {base: {} for base in aircraft_traj['variables']} if aircraft_traj is not None else None
     gpsro_diagnostics = {}
     gpsro_fields = ('model_equivalent', 'effective_error', 'used', 'assimilated', 'qc_flag', 'layer', 'inflation')
+    rad_diagnostics = [{} for _ in rad_trajs] if rad_trajs is not None else None
+
+    def _record_rad(j, decoded_j):
+        for rad_traj, rad_diag in zip(rad_trajs, rad_diagnostics):
+            _, model_equivalent, screened, used = radiance_obs.hx_at_time(model, decoded_j, rad_traj, grid_interp, j)
+            for name, value in {'model_equivalent': model_equivalent, 'screened': screened, 'used': used}.items():
+                rad_diag.setdefault(name, []).append(value.detach().cpu().numpy())
 
     def _record_obs(j, decoded_j):
         innovation, model_equivalent, effective_error, available, used, qc_flag = \
@@ -3812,6 +3891,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
                 _record_aircraft(j, decoded_j)
             if gpsro_traj is not None:
                 _record_gpsro(j, decoded_j)
+            if rad_trajs is not None:
+                _record_rad(j, decoded_j)
         decoded_prev = decoded_cur
     if resolve_below_surface:
         aircraft_traj['below_surface_resolved'] = True
@@ -3861,6 +3942,15 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
             }
             for base, fields in aircraft_diagnostics.items()
         }
+    rad_trajectories = None
+    if rad_trajs is not None:
+        rad_trajectories = []
+        for rad_traj, d in zip(rad_trajs, rad_diagnostics):
+            cap, nch = rad_traj['y'].shape[1:]
+            empty = {'model_equivalent': np.empty((0, cap, nch), np.float32),
+                     'screened': np.empty((0, cap), bool), 'used': np.empty((0, cap, nch), bool)}
+            rad_trajectories.append({name: (np.stack(d[name], axis=0) if d.get(name) else empty[name])
+                                     for name in empty})
     gpsro_trajectory = None
     if gpsro_traj is not None:
         capacity = gpsro_traj['values'].shape[-1]
@@ -3870,7 +3960,7 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
                    np.empty((0, capacity), dtype=dtypes.get(name, np.float32)))
             for name in gpsro_fields
         }
-    return obs_trajectory, model_trajectory, raobs_trajectory, aircraft_trajectory, gpsro_trajectory
+    return obs_trajectory, model_trajectory, raobs_trajectory, aircraft_trajectory, gpsro_trajectory, rad_trajectories
 
 
 # ---------------------------------------------------------------------------
@@ -3893,6 +3983,16 @@ def _apply_control_mask(state, keep_mask, ref_state, state_layout):
     elif state_layout == 'channels_last':
         return torch.where(keep_mask, state, ref_state)
     raise ValueError(f"unknown state_layout {state_layout!r} (expected 'channels_first' or 'channels_last')")
+
+
+def _box_centre_cos(ilat, box_deg):
+    """cos(latitude) at the centre of latitude band `ilat` of `box_deg`-degree
+    boxes counted from 90S, with the band clipped at 90N: when box_deg does
+    not divide 180 the last band would run past the pole, and its unclipped
+    centre (110 for 80-degree boxes) has a negative cosine."""
+    south = -90.0 + ilat.to(torch.float32) * box_deg
+    north = torch.clamp(south + box_deg, max=90.0)
+    return torch.cos(torch.deg2rad(0.5 * (south + north)))
 
 
 def _obs_density_weights(used, lat, lon, box_deg):
@@ -3921,7 +4021,7 @@ def _obs_density_weights(used, lat, lon, box_deg):
     ilon = torch.clamp(torch.floor(torch.remainder(lon, 360.0) / box_deg), 0, nlon_b - 1).to(torch.int64)
     box = ilat * nlon_b + ilon
     counts = torch.zeros(nlat_b * nlon_b, dtype=torch.float32, device=m.device).scatter_add_(0, box, m)
-    area = torch.cos(torch.deg2rad(-90.0 + (ilat.to(torch.float32) + 0.5) * box_deg))
+    area = _box_centre_cos(ilat, box_deg)
     w = m * area / torch.clamp(counts[box], min=1.0)
     return w * m.sum() / torch.clamp(w.sum(), min=1e-30)
 
@@ -3954,7 +4054,7 @@ def _level_density_weights(used, lat, lon, level, n_levels, box_deg):
     ilon = torch.clamp(torch.floor(torch.remainder(lon, 360.0) / box_deg), 0, nlon_b - 1).to(torch.int64)
     box = (ilat * nlon_b + ilon) * n_levels + level
     counts = torch.zeros(nlat_b * nlon_b * n_levels, dtype=torch.float32, device=m.device).scatter_add_(0, box, m)
-    area = torch.cos(torch.deg2rad(-90.0 + (ilat.to(torch.float32) + 0.5) * box_deg))
+    area = _box_centre_cos(ilat, box_deg)
     w = m * area / torch.clamp(counts[box], min=1.0)
     w = w * m.sum() / torch.clamp(w.sum(), min=1e-30)
     return w.reshape(shape)
@@ -4229,18 +4329,19 @@ def save_window_end_state(exp, model, input_encoded, analysis_state, logger):
 def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif_ic,
                        psobs_traj, epoch, exp, grid_interp, print_every, interp_specs,
                        keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None,
-                       aircraft_traj=None, wc=None, gpsro_traj=None):
+                       aircraft_traj=None, rad_trajs=None, wc=None, gpsro_traj=None):
     """Latent-space 4D-Var cost function, with sub-6h observations.
 
-    Returns `(J, Jol_np, Jraobs_np, Jaircraft_np, Jgpsro_np)`: the scalar
-    total, and the per-obs-slot ps, raobs, aircraft and GPSRO Jo (the last
-    three None when that observation type is off). Aircraft Jo
-    (`_aircraft_term`) is, like raobs's, a sum of (innovation / error)^2
-    over every used (variable, point), weighted only with
-    observations.aircraft.density_control or obs_density_box_deg. GPSRO Jo
-    (`_gpsro_term`) is the same sum over the assimilated bending angles,
-    with each error inflated by RONBAMErrInflate's sqrt(N); each slot's
-    operator is checkpointed (observations.gpsro.checkpoint).
+    Returns `(J, Jol_np, Jraobs_np, Jaircraft_np, Jgpsro_np, Jrad_np)`: the
+    scalar total, the per-obs-slot ps, raobs, aircraft and GPSRO Jo (None when
+    that observation type is off), and per radiance sensor its per-slot Jo
+    (None without radiances). Aircraft Jo (`_aircraft_term`) is, like
+    raobs's, a sum of (innovation / error)^2 over every used (variable,
+    point), weighted only with observations.aircraft.density_control or
+    obs_density_box_deg. GPSRO Jo (`_gpsro_term`) is the same sum over the
+    assimilated bending angles, with each error inflated by
+    RONBAMErrInflate's sqrt(N); each slot's operator is checkpointed
+    (observations.gpsro.checkpoint).
 
     `wc` (weak constraint, from `compute_optimal`): the model-error corrections,
     latent increments injected on later window steps the way
@@ -4354,6 +4455,10 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     Jgpsro = [None] * n_obs if gpsro_traj is not None else None
     gpsro_frozen_qc = gpsro_traj is not None and gpsro_traj.get('bg_used') is not None
     aircraft_frozen_qc = aircraft_traj is not None and aircraft_traj.get('bg_used') is not None
+    # rad_trajs (radiance_obs.get_radobs, the sensors in J): per sensor and
+    # slot, radiance_obs.cost_at_time on the same decoded_j; plus each
+    # sensor's emissivity-control penalty Jz (radiance_obs.zeta_penalty)
+    Jrad = [[None] * n_obs for _ in rad_trajs] if rad_trajs is not None else None
     obs_density_box_deg = float(exp.get('obs_density_box_deg', 0.0))
     raobs_density_box_deg = float(exp.get('raobs_obs_density_box_deg') or 0.0) if raobs_traj is not None else 0.0
     aircraft_density_box_deg = (
@@ -4553,6 +4658,10 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
                 Jaircraft[j] = _aircraft_term(j, decoded_j)
             if gpsro_traj is not None:
                 Jgpsro[j] = _gpsro_term(j, decoded_j)
+            for k, rad_traj in enumerate(rad_trajs or []):
+                Jrad[k][j] = radiance_obs.cost_at_time(
+                    model, decoded_j, rad_traj, grid_interp, j,
+                    log_prefix=f"epoch {epoch}, oind {j} (t+{j * dt_obs}h)" if do_print else None)
         decoded_prev = decoded_cur
 
     J = sum(Jol)
@@ -4562,6 +4671,13 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
         J = J + sum(Jaircraft)
     if gpsro_traj is not None:
         J = J + sum(Jgpsro)
+    for k, rad_traj in enumerate(rad_trajs or []):
+        J = J + sum(Jrad[k])
+        Jz = radiance_obs.zeta_penalty(rad_traj)
+        if Jz is not None:
+            J = J + Jz
+            if do_print:
+                print(f"epoch {epoch}, {rad_traj['sensor']} Jz = {Jz.item()} (emissivity control)")
     if jc_ref is not None:
         jc_field, bg1, bg2, jc_w, jc_factor = jc_ref   # background at jc_steps
         delta = ((jc_sp[jc_steps[1]] - bg2) - (jc_sp[jc_steps[0]] - bg1)) / 100.0   # hPa
@@ -4590,9 +4706,13 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     # values are unaffected.
     Jraobs_np = np.array([j.item() for j in Jraobs]) if raobs_traj is not None else None
     Jaircraft_np = np.array([float(j) for j in Jaircraft]) if aircraft_traj is not None else None
+    # Per sensor in J, its per-slot Jo (the emissivity-control penalty Jz is
+    # not a slot term and is left out); None without radiances.
+    Jrad_np = None if rad_trajs is None else {
+        rad_traj['sensor']: np.array([float(j) for j in Jrad[k]]) for k, rad_traj in enumerate(rad_trajs)}
     Jgpsro_np = np.array([float(j.detach()) if torch.is_tensor(j) else float(j) for j in Jgpsro]) \
         if gpsro_traj is not None else None
-    return J, Jol_np, Jraobs_np, Jaircraft_np, Jgpsro_np
+    return J, Jol_np, Jraobs_np, Jaircraft_np, Jgpsro_np, Jrad_np
 
 
 _JB_CACHE = {}
@@ -4693,7 +4813,7 @@ def _lr_scheduler(optimizer, exp):
 
 
 def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj=None,
-                    aircraft_traj=None, gpsro_traj=None):
+                    aircraft_traj=None, rad_trajs=None, gpsro_traj=None):
     """Optimize a latent-space increment against the ps obs.
 
     No backend's encoder/decoder is used to produce a corrected t=0
@@ -4727,6 +4847,14 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     with horizontal localization), and the loss gains Jb = jb_weight *
     ||v||^2 (no 1/2, matching Jo = sum (d/sigma_o)^2). AdamW's weight decay
     is then turned off (Jb is the regularizer) and latent_scale is unused.
+
+    `rad_trajs` (radiance_obs.get_radobs): satellite radiances. Sensors with
+    `monitor_only` are left out of the cost (scored in the diagnostics only).
+    A sensor with `emis_control: per_obs` adds a per-ob emissivity control
+    zeta (prior-std units, a fresh zero each window) as its own AdamW group
+    (lr `z_learn_rate`, held constant: not on the warmup / cosine schedule;
+    no weight decay: Jz = sum zeta^2 is its prior);
+    the best epoch's zeta is kept as `traj['zeta_best']` for the diagnostics.
     """
     logger.info('starting optimization (latent control space)...')
     lr = exp['learn_rate']
@@ -4744,7 +4872,44 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
 
     device = input_encoded.state.device
 
-    # Background (uncorrected) H(x), evaluated ONCE here against
+    # control_variables mask, needed by the background pass below under weak constraint.
+    # n_vars's position in the packed state depends on model.state_layout
+    # (dim 1 for FCN3's 'channels_first', the trailing dim for AIFS's and
+    # Aurora's shared 'channels_last').
+    n_vars = (input_encoded.state.shape[1] if model.state_layout == 'channels_first'
+              else input_encoded.state.shape[-1])
+    keep_mask = _resolve_control_mask(model, exp, n_vars, device)
+
+    # weak constraint (exp.weak_constraint): one latent model-error correction
+    # per correction hour, injected like the window-start increment (see
+    # _resolve_weak_constraint). When cycling, the first guess is the previous
+    # cycle's corrections moved to the same valid times. Built before the
+    # background pass, which carries it: the background is the trajectory the
+    # minimization starts from.
+    timestep_h = int(round(model.timestep.total_seconds() / 3600))
+    wc_hours = _resolve_weak_constraint(exp, exp['n_verif'] * exp['dt_verif'] // timestep_h, timestep_h)
+    wc_steps = _wc_steps(wc_hours, timestep_h)
+    prev_wc = exp.get('wc_state')
+    exp['wc_state'] = None
+    eta = eta_best = eta_first_guess = background_wc = None
+    if wc_hours:
+        if model.increment_at_start:
+            raise ValueError('weak_constraint is not supported for backends with increment_at_start')
+        eta = torch.zeros((len(wc_hours),) + tuple(model.latent_shape), device=device, requires_grad=True)
+        prev = _previous_wc_controls(exp, prev_wc, logger) if exp.get('cycle', False) else None
+        if prev is not None:
+            with torch.no_grad():
+                eta.copy_(_shift_wc_controls(prev[0].to(device=device, dtype=eta.dtype), list(prev[1]),
+                                             wc_hours, int(exp['dt_init'])))
+            logger.info('weak_constraint: first guess = previous cycle\'s corrections shifted '
+                        f"{exp['dt_init']} h, rms " + ', '.join(
+                            f'{h} h {eta[k].pow(2).mean().sqrt().item():.4g}' for k, h in enumerate(wc_hours)))
+        eta_first_guess = eta.detach().clone()
+        if prev is not None:       # else the first guess is zero: a plain advance
+            background_wc = _wc_state(wc_hours, wc_steps, eta_first_guess, latent_scale, keep_mask, exp['date'])
+
+    # Background H(x) -- no window-start increment, but under weak constraint
+    # WITH the carried corrections -- evaluated ONCE here against
     # input_encoded -- always needed, regardless of frozen_qc below,
     # since save_trajectory_diagnostics reuses it (via 'background_hx')
     # instead of recomputing this same no-grad pass a second time, for its
@@ -4785,11 +4950,21 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     # Set observations.psobs.frozen_qc / observations.raobs.frozen_qc:
     # True (independently) to close it off for a given run.
     model._prime_noise()  # no-op for AIFS
-    background_hx, background_model_trajectory, raobs_background_hx, aircraft_background_hx, gpsro_background_hx = \
+    # radiances: the background pass below is each slot's first evaluation,
+    # so it also fixes the 'scene_cloud' per-ob errors at x_b
+    for rad_traj in rad_trajs or []:
+        rad_traj['zeta'] = rad_traj['zeta_eval'] = rad_traj['zeta_best'] = None
+    # online radiance bias (varbc): the previous cycle's estimate
+    radiance_bias.start_cycle(exp, rad_trajs, logger)
+    background_hx, background_model_trajectory, raobs_background_hx, aircraft_background_hx, gpsro_background_hx, \
+        rad_background_hx = \
         compute_ps_observation_hx(
             model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, gpsro_traj=gpsro_traj,
+            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_trajs, wc_state=background_wc,
+            gpsro_traj=gpsro_traj,
         )
+    for rad_traj, rad_bg in zip(rad_trajs or [], rad_background_hx or []):
+        rad_traj['background_hx'] = rad_bg
     psobs_traj['background_hx'] = background_hx
     psobs_traj['background_model_trajectory'] = background_model_trajectory
     if exp.get('psobs_frozen_qc', False):
@@ -4818,6 +4993,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             }
         if aircraft_traj.get('below_surface') is not None:
             _log_aircraft_below_surface(aircraft_traj, logger)
+        density = aircraft_traj.get('density_control')
+        if aircraft_traj.get('below_surface') is not None or (density is not None and 't' in density['variables']):
+            _refresh_aircraft_bias(exp, aircraft_traj, logger)
     if gpsro_traj is not None:
         gpsro_traj['background_hx'] = gpsro_background_hx
         if exp.get('gpsro_frozen_qc', False):
@@ -4839,14 +5017,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
 
     # control_variables: restrict which packed-state columns the increment may
     # modify at the injection step (see _resolve_control_mask /
-    # compute_loss_4dvar). `ref_state1` -- the detached uncorrected first-step
-    # forecast the masked-out columns revert to -- is built once here.
-    # n_vars's position in the packed state depends on model.state_layout
-    # (dim 1 for FCN3's 'channels_first', the trailing dim for AIFS's and
-    # Aurora's shared 'channels_last').
-    n_vars = (input_encoded.state.shape[1] if model.state_layout == 'channels_first'
-              else input_encoded.state.shape[-1])
-    keep_mask = _resolve_control_mask(model, exp, n_vars, device)
+    # compute_loss_4dvar; resolved above, for the background pass). `ref_state1`
+    # -- the detached uncorrected first-step forecast the masked-out columns
+    # revert to -- is built once here.
     ref_state1 = None
     if keep_mask is not None:
         n_ctl = int(keep_mask.sum())
@@ -4918,31 +5091,10 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
                     f"tendency penalty (per-level std normalized, area grid mean)")
         jcz_ref = (areaw / areaw.sum(), jcz_factor)
 
-    # weak constraint (exp.weak_constraint): one latent model-error correction
-    # per correction hour, injected like the window-start increment (see
-    # _resolve_weak_constraint). When cycling, the first guess is the previous
-    # cycle's corrections moved to the same valid times. Their penalty is their own
-    # AdamW weight decay, as the increment's is without jb_samples.
-    timestep_h = int(round(model.timestep.total_seconds() / 3600))
-    wc_hours = _resolve_weak_constraint(exp, exp['n_verif'] * exp['dt_verif'] // timestep_h, timestep_h)
-    wc_steps = _wc_steps(wc_hours, timestep_h)
-    prev_wc = exp.get('wc_state')
-    exp['wc_state'] = None
-    eta = eta_best = eta_first_guess = None
+    # weak constraint: the corrections are their own parameter group; their penalty
+    # is its AdamW weight decay, as the increment's is without jb_samples.
     param_groups = [{'params': [control]}]
     if wc_hours:
-        if model.increment_at_start:
-            raise ValueError('weak_constraint is not supported for backends with increment_at_start')
-        eta = torch.zeros((len(wc_hours),) + tuple(model.latent_shape), device=device, requires_grad=True)
-        prev = _previous_wc_controls(exp, prev_wc, logger) if exp.get('cycle', False) else None
-        if prev is not None:
-            with torch.no_grad():
-                eta.copy_(_shift_wc_controls(prev[0].to(device=device, dtype=eta.dtype), list(prev[1]),
-                                             wc_hours, int(exp['dt_init'])))
-            logger.info('weak_constraint: first guess = previous cycle\'s corrections shifted '
-                        f"{exp['dt_init']} h, rms " + ', '.join(
-                            f'{h} h {eta[k].pow(2).mean().sqrt().item():.4g}' for k, h in enumerate(wc_hours)))
-        eta_first_guess = eta.detach().clone()
         wc_cfg = exp['weak_constraint']
         param_groups.append({'params': [eta], 'lr': lr * float(wc_cfg.get('learn_rate_factor', 1.0)),
                              'weight_decay': float(wc_cfg.get('weight_decay', exp['weight_decay']))})
@@ -4961,12 +5113,25 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     bias_t = aircraft_traj.get('bias_t') if aircraft_traj is not None else None
     beta = None
     if bias_t is not None:
+        import aircraft_bias
         bias_lr = float(exp['aircraft_bias_correction']['learn_rate'])
         beta = bias_t['beta_prior'].clone().requires_grad_(True)
         param_groups.append({'params': [beta], 'lr': bias_lr, 'weight_decay': 0.0})
         bias_update = bias_t['update'][:, None]
         logger.info(f"aircraft bias correction: {beta.shape[0]} tails, {int(bias_t['update'].sum())} updated, "
                     f"learn_rate {bias_lr}, per-tail prior variance (UFO ObsBiasCovariance)")
+    # radiances: the per-ob emissivity controls, one group per sensor
+    rad_loss = [t for t in (rad_trajs or []) if not t['monitor_only']] or None
+    zeta = {}   # sensor -> per-ob emissivity control
+    for rad_traj in rad_loss or []:
+        z = radiance_obs.init_zeta(rad_traj, device, dtype=control.dtype)
+        if z is None:
+            continue
+        zeta[rad_traj['sensor']] = z
+        param_groups.append({'params': [z], 'lr': rad_traj['z_learn_rate'], 'weight_decay': 0.0, 'zeta': True})
+        logger.info(f"{rad_traj['sensor']} emissivity control: per-ob zeta ({z.shape[-1]} PCs) on "
+                    f"{int(rad_traj['z_active'].sum())} land/snow/sea-ice obs, lr {rad_traj['z_learn_rate']}, "
+                    f"window channels {rad_traj['emis_channels']}")
 
     optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=wd, betas=(beta1,beta2))
 
@@ -4978,6 +5143,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     increment_best = None
     control_best = None
     beta_best = None
+    zeta_best = {sensor: None for sensor in zeta}
 
     # '_loss_latent_' kept (not '_loss_') for continuity with existing
     # loss-history file naming.
@@ -5010,9 +5176,10 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             bias_t['beta'] = beta_eff
         wc = None if eta is None else {'step_index': {s: k for k, s in enumerate(wc_steps)},
                                        'scaled': eta / latent_scale, 'keep_mask': keep_mask}
-        loss, all_loss, all_loss_raobs, all_loss_aircraft, all_loss_gpsro = compute_loss_4dvar(
+        loss, all_loss, all_loss_raobs, all_loss_aircraft, all_loss_gpsro, all_loss_rad = compute_loss_4dvar(
             model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp,
-            print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref, raobs_traj, aircraft_traj, wc=wc,
+            print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref,
+            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_loss, wc=wc,
             gpsro_traj=gpsro_traj)
         if jb_op is not None:
             Jb = jb_weight * control.pow(2).sum()
@@ -5021,7 +5188,9 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             loss = loss + Jb
         Jbeta = None
         if beta is not None:
-            Jbeta = ((beta_eff - bias_t['beta_prior']) ** 2 / bias_t['prior_variance'] * bias_update).sum()
+            # divided by hessian_factor, as the carried variance counts H (aircraft_bias.prior_penalty)
+            Jbeta = aircraft_bias.prior_penalty(beta_eff, bias_t['beta_prior'], bias_t['prior_variance'],
+                                                bias_update, exp['aircraft_bias_correction'].get('hessian_factor'))
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
                 print(f"epoch {epoch}, J_aircraft_bias = {Jbeta.item()}")
             loss = loss + Jbeta
@@ -5057,8 +5226,8 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         # there is no known case where skip-and-continue actually helped.
         # Raising here makes that failure visible (nonzero exit, full
         # traceback) instead of silently masking a stalled optimization.
-        if (not torch.isfinite(control.grad).all() or (eta is not None and not torch.isfinite(eta.grad).all())
-                or (beta is not None and not torch.isfinite(beta.grad).all())):
+        if not all(torch.isfinite(p.grad).all() for p in [
+                control, *([] if eta is None else [eta]), *([] if beta is None else [beta]), *zeta.values()]):
             raise RuntimeError(
                 f'epoch={epoch}: non-finite gradient in the control -- stopping. '
                 f'This indicates a real numerical instability (e.g. an overly '
@@ -5075,11 +5244,13 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             'all_loss_aircraft': all_loss_aircraft.tolist() if all_loss_aircraft is not None else None,
             'all_loss_gpsro': all_loss_gpsro.tolist() if all_loss_gpsro is not None else None,
             **({'J_aircraft_bias': float(Jbeta.item())} if Jbeta is not None else {}),
+            'all_loss_rad': {k: v.tolist() for k, v in all_loss_rad.items()} if all_loss_rad is not None else None,
         })
         with open(json_file, 'w') as f:
             json.dump(history, f, indent=4)
 
-        if loss.item() < loss_min:
+        is_best = loss.item() < loss_min
+        if is_best:
             logger.info('new best optimal...')
             lsave.append(loss.item())
             loss_min = loss.item()
@@ -5088,13 +5259,22 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             control_best = control.detach().clone() if jb_op is not None else None
             beta_best = beta_eff.detach().clone() if beta is not None else None
             eta_best = eta.detach().clone() if eta is not None else None
+            for sensor, z in zeta.items():
+                zeta_best[sensor] = z.detach().clone()
         else:
             lsave.append(lsave[-1])
+        radiance_bias.end_epoch(rad_loss, is_best)
 
         torch.nn.utils.clip_grad_norm_([control], max_norm=1.0)
         if eta is not None:
             torch.nn.utils.clip_grad_norm_([eta], max_norm=1.0)
 
+        # the emissivity control keeps a constant rate: its per-ob problem is
+        # small and is re-fit from zero every window. Set before every step:
+        # building the warmup scheduler already scaled it by start_factor
+        for group in optimizer.param_groups:
+            if group.get('zeta'):
+                group['lr'] = group['initial_lr']
         optimizer.step()
         scheduler.step()
         logger.info(f'epoch={epoch}, lr={scheduler.get_last_lr()[0]}, loss={loss.item()}')
@@ -5107,6 +5287,17 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
     else:
         logger.warning('no epoch improved on the background -- returning an UNCORRECTED forecast advance')
         lsave = lsave or [float('nan')]
+    radiance_bias.end_cycle(exp, rad_loss, logger)
+    for rad_traj in rad_loss or []:
+        sensor = rad_traj['sensor']
+        if sensor not in zeta:
+            continue
+        # the analysis diagnostics evaluate H with the best zeta; the live one is retired
+        rad_traj['zeta_best'], rad_traj['zeta'] = zeta_best[sensor], None
+        if zeta_best[sensor] is not None:
+            za = zeta_best[sensor][rad_traj['z_active']]
+            logger.info(f'{sensor} zeta at the analysis: rms {za.pow(2).mean().sqrt().item():.3f}, '
+                        f'|zeta| > 2 for {(za.abs() > 2).float().mean().item() * 100:.1f}% of components')
 
     if bias_t is not None:
         _finish_aircraft_bias(exp, bias_t, beta_best, max_epoch, logger)
@@ -5233,7 +5424,7 @@ def _pad_leading(arr, n_lead, fill):
 
 
 def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif_ic, psobs_traj, save_levs, grid_interp, logger, raobs_traj=None,
-                                aircraft_traj=None, gpsro_traj=None):
+                                aircraft_traj=None, rad_trajs=None, gpsro_traj=None):
     interp_specs = _resolve_loss_interp_specs(model, exp)
     timestep_h = int(round(model.timestep.total_seconds() / 3600))
     dt_obs = exp['dt_obs']
@@ -5254,12 +5445,17 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         raobs_background = raobs_traj.get('background_hx') if raobs_traj is not None else None
         aircraft_background = aircraft_traj.get('background_hx') if aircraft_traj is not None else None
         gpsro_background = gpsro_traj.get('background_hx') if gpsro_traj is not None else None
+        rad_background = [t['background_hx'] for t in rad_trajs] if rad_trajs is not None else None
     else:
-        background, initial_traj, raobs_background, aircraft_background, gpsro_background = \
+        for rad_traj in rad_trajs or []:
+            rad_traj['zeta_eval'] = None   # background: z = 0
+        background, initial_traj, raobs_background, aircraft_background, gpsro_background, rad_background = \
             compute_ps_observation_hx(
                 model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-                raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, gpsro_traj=gpsro_traj,
+                raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_trajs, gpsro_traj=gpsro_traj,
             )
+    for rad_traj in rad_trajs or []:
+        rad_traj['zeta_eval'] = rad_traj.get('zeta_best')   # analysis: the fitted z (None without control)
 
     # The latent analysis_state is valid at input_encoded.date + dt_verif
     # (see compute_optimal). compute_ps_observation_hx starts its trajectory
@@ -5269,9 +5465,10 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
     shift_hours = (analysis_state.date - input_encoded.date).total_seconds() / 3600.0
     step_start = int(round(shift_hours / timestep_h))
     j_start = sum(1 for s in step_lo if s < step_start)
-    analysis, final_traj, raobs_analysis, aircraft_analysis, gpsro_analysis = compute_ps_observation_hx(
+    analysis, final_traj, raobs_analysis, aircraft_analysis, gpsro_analysis, rad_analysis = compute_ps_observation_hx(
         model, analysis_state, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=step_start,
-        raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, wc_state=exp.get('wc_state'), gpsro_traj=gpsro_traj,
+        raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_trajs, wc_state=exp.get('wc_state'),
+        gpsro_traj=gpsro_traj,
     )
     analysis['model_equivalent'] = _pad_leading(analysis['model_equivalent'], j_start, np.nan)
     analysis['used'] = _pad_leading(analysis['used'], j_start, False)
@@ -5290,6 +5487,10 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         for name, fill in (('model_equivalent', np.nan), ('effective_error', np.nan), ('used', False),
                            ('assimilated', False), ('qc_flag', 0), ('layer', 0), ('inflation', np.nan)):
             gpsro_analysis[name] = _pad_leading(gpsro_analysis[name], j_start, fill)
+    for rad_a in rad_analysis or []:
+        rad_a['model_equivalent'] = _pad_leading(rad_a['model_equivalent'], j_start, np.nan)
+        rad_a['screened'] = _pad_leading(rad_a['screened'], j_start, False)
+        rad_a['used'] = _pad_leading(rad_a['used'], j_start, False)
 
     available = background['available'].astype(bool)
     used = background['used'].astype(bool)
@@ -5391,6 +5592,13 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         )
         save_gpsro_diagnostics(exp, gpsro_traj, gpsro_background, gpsro_analysis, valid_times, lead_hours,
                                ofile_gpsro, logger)
+
+    for rad_traj, rad_b, rad_a in zip(rad_trajs or [], rad_background or [], rad_analysis or []):
+        ofile_rad = (
+            exp['path_output'] + exp['date'] + f"_{rad_traj['sensor']}_diagnostics_" + exp['window_name'] + 'h'
+            + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
+        )
+        radiance_obs.save_diagnostics(exp, rad_traj, rad_b, rad_a, valid_times, lead_hours, ofile_rad, logger)
 
     ofile2 = exp['path_output'] + exp['date'] + '_control_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'
     ofile3 = exp['path_output'] + exp['date'] + '_optimal_forecast_' + exp['window_name'] + 'h' + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc'

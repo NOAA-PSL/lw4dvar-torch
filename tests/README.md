@@ -31,6 +31,11 @@ network access, in a few seconds. `make check` runs:
   spherical areas, an isothermal atmosphere, weights computed by hand, a
   known-by-construction parquet table), not a copy of the code under test.
 
+- `tests/radiance/`: satellite radiances (`src/radiance_obs.py`) on a synthetic decoder bundle, synthetic obs
+  files and the toy model with surface fields: the operator (forward vs a written-out reference, gradient,
+  adjoint dot product, the copied files' hashes), the reader and QC, and the radiance cost's gradient gates
+  with a planted bug, through `compute_loss_4dvar` and `compute_optimal`. See docs/radiances.md (Tests).
+
 - `tests/math/`: the math gates, in float64 on a toy model
   (`toy_model.py`: a `LatentForecastModel` on an 8 x 16 grid, nonlinear in
   the latent increment, with a pressure-level geopotential the logpinterp
@@ -160,9 +165,9 @@ comparator and the mini-ACE2 tolerance routing have their own unit tests
 
 - `tests/data/golden/aifs_t1tend2z_{ps,all}.json` (marker `gpu`, never in
   `make check` or CI): two 6-h cycles of the full solver with the real
-  T1-TEND2Z AIFS on an Ursa H100, for surface pressure alone and for every
+  T1-TEND2Z AIFS on an Ursa H100 (MI300X has its own `..._mi300x.json`), for surface pressure alone and for every
   obs type. Run with `sbatch slurm/run_golden_aifs_t1tend2z.sh check`;
-  bitwise reproducible on the H100s, so compared to 1e-6. It also has a
+  bitwise reproducible on each GPU type, so compared to 1e-6. It also has a
   December 2025 reference cycling run, the score baseline for science PRs.
   Its reference run's configs are tracked as
   `configs/config_golden_aifs_t1tend2z_{ps,all}.yml`, the starting point for

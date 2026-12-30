@@ -236,6 +236,29 @@ def test_cycle_window_is_half_open(tmp_path):
     assert out['lat'][0].size == 1 and out['lat'][1].size == 0
 
 
+def test_window_ending_on_a_cycle_boundary_reads_the_next_file(tmp_path):
+    # 00Z slot, 3h tolerance: its window ends at 03Z, the 00Z/06Z boundary. A
+    # 03Z observation is kept only from the 06Z file (offset -3h), so that
+    # file must be opened too, although the slot's own cycle is 00Z.
+    write_cycle(tmp_path, T0, [report(1)], [level(1, level_time=3.0)])          # dropped: [-3h, +3h)
+    write_cycle(tmp_path, datetime(2015, 1, 1, 6), [report(1), report(2)],
+                [level(1, level_time=-3.0), level(2, level_time=-2.0)])       # 03Z kept, 04Z outside
+    out = load(tmp_path, times=('2015-01-01T00',), tol=3.)
+    assert out['lat'][0].size == 1
+    assert out['time_offset_hours'][0].tolist() == [3.0]
+
+
+def test_missing_next_file_at_the_closing_boundary_is_skipped(tmp_path):
+    # The extra file may be missing (the archive's end): a warning, not an
+    # error -- but the slot's own cycle file is still required.
+    write_cycle(tmp_path, T0, [report(1)], [level(1, level_time=1.0)])
+    logger = utils.get_logger()
+    out = load(tmp_path, times=('2015-01-01T00',), tol=3., logger=logger)
+    assert out['lat'][0].size == 1
+    with pytest.raises(FileNotFoundError):
+        load(tmp_path, times=('2015-01-01T06',), tol=3.)
+
+
 def test_time_tolerance_and_report_type_filter(tmp_path):
     write_cycle(tmp_path, T0, [report(1, 333), report(2, 433), report(3, 333)],
                 [level(1, level_time=0.4), level(2, level_time=0.0), level(3, level_time=0.6)])

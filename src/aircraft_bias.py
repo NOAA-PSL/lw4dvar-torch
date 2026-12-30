@@ -17,7 +17,9 @@ coefficients are extra control variables of the minimization
 (`compute_optimal`) with a diagonal prior around the previous cycle's
 values:
 
-  J_beta = sum over updated tails and predictors (beta - beta_prior)^2 / V
+  J_beta = sum over updated tails and predictors (beta - beta_prior)^2 / (f V)
+
+with f = `hessian_factor` (below; 1 = plain UFO).
 
 The prior variance V is UFO's `ObsBiasCovariance`, per tail and predictor:
   - carried: the previous analysis variance A and obs count n of the tail;
@@ -53,7 +55,14 @@ docs/integrate_multiple_parquetobs.md):
     (e.g. 6 h cycle / 120 h window = 0.05), resolved by load_config. This
     solver's windows overlap, so A from one window and the next window's
     data are mostly the same obs; plain UFO (factor 1) would count each ob
-    ~20 times. Set `hessian_factor: 1` for plain UFO.
+    ~20 times. Set `hessian_factor: 1` for plain UFO. J_beta is divided
+    by f to match (`prior_penalty`): the minimization's precision for
+    beta, 1/(f V) + H, is then the bookkeeping's 1/V + f H divided by f,
+    so beta is fitted with the weight the carried variance assumes
+    (same minimizer);
+  - with observations.aircraft.density_control on t, each ob's term in H
+    carries its Jo weight min(1, cap/n), as Jo does (`refresh_window`'s
+    `weight_t`).
 
 The coefficient state is a plain dict {tail: {'coef': [...],
 'analysis_variance': [...], 'n_obs': int, 'n_updates': int,
@@ -215,21 +224,23 @@ def save_state(path, state, cfg, date):
 
 
 def initial_state(cfg, restart_file=None, logger=None):
-    """Coefficients for the first cycle of a run: the previous run's file on
-    a restart (if it exists), else `init_file`, else none (cold start)."""
+    """Coefficients for the first cycle of a run: on a restart the previous
+    run's file, which must exist (as the weak-constraint corrections file
+    must, `load_wc_state`): a missing one would silently restart the bias
+    from scratch; else `init_file`; else none (cold start)."""
     for path, what in ((restart_file, 'restart'), (cfg.get('init_file'), 'init_file')):
         if not path:
             continue
-        if os.path.exists(path):
-            state = load_state(path, cfg)
-            if logger is not None:
-                logger.info(f'aircraft bias correction: {len(state)} tails from {what} {path}')
-            return state
-        if what == 'init_file':
+        if not os.path.exists(path):
+            if what == 'restart':
+                raise FileNotFoundError(
+                    f'aircraft bias correction restart: no coefficients file {path} (the restart date\'s '
+                    '<date>_aircraft_bias_<ic_suffix>.json in rpath)')
             raise FileNotFoundError(f"observations.aircraft.bias_correction.init_file {path} not found")
+        state = load_state(path, cfg)
         if logger is not None:
-            logger.warning(f'aircraft bias correction: restart file {path} not found -- '
-                           f'starting from init_file or zero coefficients')
+            logger.info(f'aircraft bias correction: {len(state)} tails from {what} {path}')
+        return state
     if logger is not None:
         logger.info('aircraft bias correction: cold start (zero coefficients)')
     return empty_state()
@@ -282,44 +293,77 @@ def build_window(state, cfg, tail, rate, usable_t, error_t):
         tail_idx[pos] = index.get(tail[pos], -1)
     pred = predictors(rate, cfg)
     n_pred = pred.shape[-1]
-    used = (tail_idx >= 0) & usable_t
-    n_obs = np.bincount(tail_idx[used], minlength=len(tails))
-    err = np.asarray(error_t, dtype=np.float64)[used]
-    hessian = np.zeros((len(tails), n_pred))
-    np.add.at(hessian, tail_idx[used], pred[used] ** 2 / (err ** 2)[:, None])
-    # None only where load_config did not resolve it (direct callers/tests)
-    hessian *= 1.0 if cfg['hessian_factor'] is None else cfg['hessian_factor']
     beta_prior = np.zeros((len(tails), n_pred))
     for t, i in index.items():
         entry = state.get(t)
         if entry is not None:
             beta_prior[i] = entry['coef']
     V, A_carried = prior_variances(state, tails, cfg)
-    update = n_obs > cfg['minimal_required_obs_number']
-    A = A_carried.copy()
-    with np.errstate(divide='ignore'):
-        A_new = np.where(hessian > 0, 1.0 / (1.0 / V + hessian), cfg['largest_analysis_variance'])
-    A[update] = A_new[update]
-    return {
+    window = {
         'tails': tails,
         'tail_idx': tail_idx,
         'predictors': pred,
-        'n_obs': n_obs,
-        'update': update,
         'beta_prior': beta_prior,
         'prior_variance': V,
         'carried_variance': A_carried,
-        'analysis_variance': A,
-        'hessian': hessian,
     }
+    refresh_window(window, cfg, usable_t, error_t)
+    return window
+
+
+def refresh_window(window, cfg, usable_t, error_t, weight_t=None):
+    """(Re)compute a window's `n_obs`, `hessian`, `update` and
+    `analysis_variance` in place from the t obs usable NOW (`usable_t`) and
+    their errors (`error_t`), keeping its tails, indices and priors.
+    build_window calls it with the read-time usable obs; the solver calls it
+    again after the first background pass, once the below-surface check
+    has rejected and inflated obs (UFO's VarBC counts only the obs that
+    pass the filters, with their final errors). A tail left with no usable
+    obs gets n_obs 0: not updated, and `update_state` leaves its entry as
+    it was, as for a tail absent from the window. `weight_t` (same shape,
+    None = 1): each ob's Jo weight (observations.aircraft.density_control),
+    applied to its term in H; n_obs still counts obs."""
+    tail_idx = window['tail_idx']
+    pred = window['predictors']
+    usable_t = np.asarray(usable_t, dtype=bool)
+    n_tail, n_pred = len(window['tails']), pred.shape[-1]
+    used = (tail_idx >= 0) & usable_t
+    n_obs = np.bincount(tail_idx[used], minlength=n_tail)
+    err = np.asarray(error_t, dtype=np.float64)[used]
+    w = 1.0 if weight_t is None else np.asarray(weight_t, dtype=np.float64)[used]
+    hessian = np.zeros((n_tail, n_pred))
+    np.add.at(hessian, tail_idx[used], pred[used] ** 2 * (w / err ** 2)[:, None])
+    # None only where load_config did not resolve it (direct callers/tests)
+    hessian *= 1.0 if cfg['hessian_factor'] is None else cfg['hessian_factor']
+    V = window['prior_variance']
+    update = n_obs > cfg['minimal_required_obs_number']
+    A = window['carried_variance'].copy()
+    with np.errstate(divide='ignore'):
+        A_new = np.where(hessian > 0, 1.0 / (1.0 / V + hessian), cfg['largest_analysis_variance'])
+    A[update] = A_new[update]
+    window.update({'n_obs': n_obs, 'update': update, 'analysis_variance': A, 'hessian': hessian})
+    return window
+
+
+def prior_penalty(beta, beta_prior, prior_variance, update, hessian_factor):
+    """J_beta = sum over updated tails and predictors (beta - beta_prior)^2 /
+    (f V), f = `hessian_factor` (None = 1). Dividing by f gives the
+    minimization the precision 1/(f V) + H, i.e. (1/V + f H) / f: the same
+    minimizer as the bookkeeping's 1/V + f H (refresh_window), so each
+    window's obs pull beta only as hard as the carried variance assumes.
+    Arrays or tensors (any units, as long as V matches beta's)."""
+    f = 1.0 if hessian_factor is None else float(hessian_factor)
+    return ((beta - beta_prior) ** 2 / (f * prior_variance) * update).sum()
 
 
 def update_state(state, window, beta, date):
-    """New state after one window: every tail seen takes its analysis
-    variance and this window's n_obs; updated tails also take `beta`
+    """New state after one window: every tail seen (n_obs > 0) takes its
+    analysis variance and this window's n_obs; updated tails also take `beta`
     (n_tail, n_pred, raw units), the rest keep their coefficients."""
     out = {t: dict(entry) for t, entry in state.items()}
     for i, t in enumerate(window['tails']):
+        if window['n_obs'][i] == 0:      # no usable obs left (refresh_window): not seen
+            continue
         entry = out.get(t, {'coef': [0.0] * beta.shape[1], 'n_updates': 0, 'last_update': None})
         entry['n_obs'] = int(window['n_obs'][i])
         entry['analysis_variance'] = [float(v) for v in window['analysis_variance'][i]]

@@ -1,0 +1,90 @@
+# T1-TEND2Z with aircraft: the golden `all` reference config (configs/config_golden_aifs_t1tend2z_all.yml,
+# December 2025, 124 6-h cycles) plus observations.aircraft with every setting at its default (GDASApp QC
+# and errors, the below-surface check on, density_control and VarBC off; docs/integrate_multiple_parquetobs.md).
+# The golden harness's `acft` variant takes its aircraft block from this file, and `acft_varbc` adds
+#   bias_correction: {enabled: True}     # hessian_factor from the overlap: 0.05 for 120 h / 6 h
+# (tests/gpu/aifs_t1tend2z_golden.py, docs/golden_t1tend2z.md). A CPU test in `make check` checks that the
+# rest of this file still equals the `all` reference config. Run it as an experiment with
+#   AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \
+#       sbatch -t 15:00:00 slurm/run_aifs3.sh configs/config_test_aifs_t1tend2z_aircraft.yml
+exp:
+  model_backend: aifs
+  nhrs_back: 48
+  restart: false
+  rpath: ./output/test_aifs_t1tend2z_aircraft/
+  observations:
+    psobs:
+      path: /scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_parquet
+      nobs_max: 15000
+      use_source_error: true
+    raobs:
+      enabled: true
+      variables:
+      - temperature
+      - u_component_of_wind
+      - v_component_of_wind
+      - specific_humidity
+      time_tolerance_hours: 3.0
+    aircraft:
+      enabled: true
+      path: /scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_acft_profiles_parquet
+  ic_suffix: 120h_50it
+  sdate: 2025-12-01T00
+  n_init: 124
+  dt_init: 6
+  save_levs:
+  - 1000
+  - 850
+  - 500
+  - 250
+  - 50
+  cycle: true
+  hydrostatic_rebuild_z: true
+  reset_sp_from_z: true
+  exp_name: test_aifs_t1tend2z_aircraft
+  model_name: t1-tend2z-step100000-inference.ckpt
+  path_model: /scratch4/BMC/gsienkf/whitaker/golden/
+  aifs_config: backends/aifs/aifs_inference_aifs37.yaml
+  aifs_ic_source: training_zarr
+  aifs_zarr_paths:
+    era5-o96-1979-2023-6h-v8.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr
+    era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr
+    era5-o96-stl1-1979-01-01T00-2023-12-31T18.zarr: /scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-stl1-2024-01-01T00-2026-12-05T18.zarr
+  device: cuda
+  path_output: ./output/
+  print_every: 10
+  oberrstart: -1
+  oberrdeltaperday: 0
+  control_variables:
+  - u
+  - v
+  - t
+  - z
+  - q
+  - sp
+  - msl
+  - 2t
+  - 2d
+  - 10u
+  - 10v
+  - tcw
+  checkpoint_stride: 0
+  obs_density_box_deg: 10.0
+  jc_ps_weight: 25
+  reset_skt_ocean: true
+  skt_ocean_lsm_threshold: 0.5
+windows:
+  '5':
+    n_verif: 20
+    dt_verif: 6
+    dt_obs: 6
+    learn_rate: 0.002
+    weight_decay: 0.001
+    max_epoch: 50
+    warmup_steps: 10
+    start_factor: 0.1
+    end_factor: 1.0
+    bg_check: 4.0
+    zthresh: 500.0
+    zconst: 0.003
+    suffix: ''

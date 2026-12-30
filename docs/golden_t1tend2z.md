@@ -14,9 +14,10 @@ Files:
 |---|---|
 | `tests/gpu/aifs_t1tend2z_golden.py` | configs, run, summary, tolerance; CLI `check` / `regen` / `ref` |
 | `tests/gpu/test_golden_aifs_t1tend2z.py` | the pytest wrapper (marker `gpu`); its CPU config test is in `make check` |
-| `tests/data/golden/aifs_t1tend2z_{ps,all,wc,wc_ps}.json` | the golden summaries |
+| `tests/data/golden/aifs_t1tend2z_{ps,all,wc,wc_ps}.json` | the golden summaries from H100 (GH200 reproduces them) |
+| `tests/data/golden/aifs_t1tend2z_{ps,all,wc,wc_ps}_mi300x.json` | the golden summaries from MI300X |
 | `configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml` | the reference run's configs, the starting point for experiments (written by the harness) |
-| `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa H100 |
+| `slurm/run_golden_aifs_t1tend2z.sh` | runs the CLI on one Ursa GPU (H100 by default) |
 | `diagnostics/score_cycling.py` | scores a cycled run against ERA5 and the obs |
 | `diagnostics/compare_scores.py` | an experiment's scores vs its baseline (tables, intervals, figures); two golden summaries side by side |
 
@@ -61,14 +62,16 @@ The summary holds:
 
 ## Running it
 
-Run `check` and `regen` on an Ursa H100 or GH200: the golden files come
-from `u1-h100`, GH200 reproduces them, and an MI300x does not (see "Other
-GPUs").
+Run `check` and `regen` on an Ursa H100, GH200 or MI300X. There are two sets
+of golden files, and both modes use the set of the GPU they run on: the H100
+files (GH200 reproduces them) or the `_mi300x` files.
 
 ```
 sbatch slurm/run_golden_aifs_t1tend2z.sh check          # all variants, ~55 min
 sbatch slurm/run_golden_aifs_t1tend2z.sh check ps       # one variant
 sbatch slurm/run_golden_aifs_t1tend2z.sh regen [ps|all|wc|wc_ps] # an intended change: rewrite the golden file(s)
+# on an MI300X, any mode:
+sbatch -p u1-mi300x --gres=gpu:mi300x:1 -c 12 --mem=240g -A gsienkf -q gpuwf slurm/run_golden_aifs_t1tend2z.sh check
 ```
 
 It runs in the `aifs3-r2t1` venv, because T1-family checkpoints pickle
@@ -78,16 +81,24 @@ moved, with its golden and new values.
 **When to run it.** Run `check` on any PR that can change the numbers: the
 solver, the obs readers or QC, the AIFS backend, or the hydrostatic reset.
 If the change is intended, run `regen` and say in the PR what moved and
-why. The `ref` run below shows whether the change helps.
+why. The `ref` run below shows whether the change helps. An intended change
+moves both sets: `regen` once on H100 or GH200 and once on MI300X. If a PR
+rewrites only one set, say so in the PR; the other is stale until it is
+rewritten.
 
 ## Other GPUs: MI300X and GH200
 
-The golden files come from `u1-h100`. GH200 reproduces them bit for bit
-(`check all`, job 29171990), so `check` and `regen` run on `u1-h100` and
-`u1-gh` and refuse to run on any other GPU. `check --any-gpu` runs anyway,
-to measure the difference. On MI300X, 2127 values of `all` differ (job
-29171968): area means by ~1e-4 relative, and the analysis z500 rms error by
-at most 0.08 m in a region and 0.03 m globally.
+GH200 reproduces the H100 golden files bit for bit (`check all`, job
+29171990). MI300X does not, but it reproduces itself, so it has its own files,
+`aifs_t1tend2z_<variant>_mi300x.json`, compared to the same rtol 1e-6. Each
+carries a `generated_on` stamp (GPU, commit, Slurm job) that is not compared.
+They were made with main at 8c6e62e.
+
+`check --any-gpu` compares with the H100 files on any GPU, to measure the
+difference. On MI300X, 2127 values of `all` differ (job 29171968): area means
+by ~1e-4 relative, and the analysis z500 rms error by at most 0.08 m in a
+region and 0.03 m globally.
+
 The reference run and experiments can run on any of Ursa's GPU
 partitions. Override the launcher's `#SBATCH` lines, and
 `slurm/aifs3_env.sh` picks that partition's env:
@@ -115,6 +126,51 @@ so compare an MI300X experiment with a baseline run on MI300X. The December
 2025 baseline in this document comes from `u1-h100`; a GH200 run is
 directly comparable with it. Two cycles take about 13 min on both GH200
 and MI300X.
+
+## The 2015 cases and radiances
+
+`--case jan2015` and `--case may2015` run the same variants from
+2015-01-01T00 and 2015-05-01T00 (the 2015 prepbufr archive; ICs, verification and forcings straight from the training zarrs) and
+adds **`rad`**: `all` with ATMS and IASI radiances in the cost and AMSU-A held
+out (the sensor blocks of `configs/config_test_aifs_t1tend2z_radiances.yml`,
+`docs/radiances.md`). They also add **`rad_varbc`**: `rad` on raw brightness
+temperatures, whose bias lw4dvar corrects online
+(`configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). Radiance obs files exist for 2015 but not for December
+2025, so radiances are not in `all` or `wc` and have no golden file.
+
+## Aircraft
+
+Every case (`dec2025`, `jan2015`, `may2015`) has two aircraft variants:
+
+- **`acft`**: `all` plus aircraft t, u, v and q (AIRCAR/AIRCFT from the
+  acft_profiles parquet archive) with every aircraft setting at its default:
+  GDASApp QC and errors, the below-surface check on, `density_control` and
+  VarBC off. The block comes from
+  `configs/config_test_aifs_t1tend2z_aircraft.yml`, which is also a runnable
+  December 2025 experiment config (the `all` reference config plus that
+  block; a CPU test keeps the two in step).
+- **`acft_varbc`**: `acft` with `bias_correction.enabled: True`, everything
+  else at its defaults (`hessian_factor` from the overlap: 0.05 for 120 h /
+  6 h).
+
+They have no golden files: `check` and `regen` run `ps`, `all`, `wc` and
+`wc_ps`. Test a change to aircraft with `run` and `compare` (below). Their
+summaries add the aircraft Jo per slot, the aircraft O-B and O-A per variable
+and slot (for t with VarBC also bias-corrected), and the VarBC tails carried
+and updated with their coefficients' mean and rms. `ref acft_varbc --case
+jan2015` gives a month's record of the VarBC (per-tail coefficients in
+`<date>_aircraft_bias_*.json`).
+
+To test a branch, run its code and main's on the same GPU type, then compare:
+
+```
+sbatch ... slurm/run_golden_aifs_t1tend2z.sh run [VARIANT] --case jan2015 --workdir DIR
+python tests/gpu/aifs_t1tend2z_golden.py compare ps all wc wc_ps --workdir DIR --base DIR_MAIN
+sbatch ... slurm/run_golden_aifs_t1tend2z.sh ref [all|rad|rad_varbc|acft|acft_varbc] --case jan2015 --workdir DIR   # January 2015, 124 cycles (may2015: May)
+```
+
+`run` works on any GPU. `compare` uses the golden tolerance, so it means
+something only if the GPU type reproduces itself: run main twice to check.
 
 ## Tolerance
 
@@ -146,6 +202,10 @@ environment variable:
 - **Observations** (`LW4DVAR_PREPBUFR_PARQUET`): Bo Huang's 2025-26
   normalized PREPBUFR parquet archive,
   `/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_parquet`.
+- **Aircraft** (`LW4DVAR_ACFT_PARQUET`, `acft` and `acft_varbc` only): the
+  acft_profiles parquet archive (January-October 2015 and December 2025 on),
+  `/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_acft_profiles_parquet`.
+  `load_config` requires it and rejects the psobs archive there.
 - **ICs, verification and forcings** (`LW4DVAR_T1TEND2Z_ZARRS`): these are
   read as from the checkpoint's training zarrs (`aifs_ic_source:
   training_zarr`). Those zarrs end in 2023, so `exp.aifs_zarr_paths` swaps in
@@ -172,7 +232,7 @@ environment variable:
 ## The reference run (score baseline)
 
 ```
-sbatch -t 15:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all|wc|wc_ps] --workdir DIR
+sbatch -t 15:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all|wc|wc_ps|acft|acft_varbc] --workdir DIR
 ```
 
 This cycles the variant through December 2025 (124 cycles; about 3.5 min per cycle for `ps` and 4.8 min for `all` on an H100, so 7 and 10 h) and scores it

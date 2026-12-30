@@ -613,7 +613,10 @@ JEDI UFO's VarBC as GDASApp configures it for aircraft
 `ObsBias.cc`, `ObsBiasCovariance.cc`, `ObsBiasOperator.cc`, read
 2026-12-07). An earlier GSI-style version (`aircraft_t_bc`) was replaced
 before any run; GSI is described under "Remaining work" item 3 for
-comparison. Not validated in a real run yet.
+comparison. Used in real runs in the January 2015 AIFS 37-level T1
+cycling (120 h window, 6 h cycles, 2015-01-01 to 01-12): t, u, v, q with
+exact and with log-linear vertical interpolation, each with and without
+`density_control` (run 9 in the results posted on PR #49).
 
 **Switch.** Off by default. With it off nothing is called and the cost,
 outputs and files are unchanged. To turn it on, temperature must be among
@@ -631,7 +634,9 @@ observations:
     bias_i = sum_k beta_jk p_ik,  p_i = [1, r_i, r_i^2]
     innovation_i = O_i - bias_i - H(x)_i
     J = Jo(innovations) + ... + J_beta,
-    J_beta = sum over updated tails j, predictors k (beta_jk - beta_prior_jk)^2 / V_jk
+    J_beta = sum over updated tails j, predictors k (beta_jk - beta_prior_jk)^2 / (f V_jk)
+
+with f the overlap correction (`hessian_factor`, below; 1 = plain UFO).
 
 - **Record** = `stationIdentification`, i.e. the raw PREPBUFR SID (UFO
   `bc by record: true`). Not the reader's `station_id`, which prefers
@@ -667,6 +672,19 @@ observations:
   A = 1 / (1/V + f H), H = sum over its obs of p_k^2 / error^2 (the
   diagonal of H^T R^-1 H); A = 1e4 where H = 0 (e.g. the rate terms of a
   tail with only 3xx reports). f is the overlap correction below.
+- **Which obs count.** The usable t obs and their errors after the
+  below-surface check (`below_surface`), as UFO's VarBC counts only obs
+  that pass the filters, with their final errors. The tables are built at
+  read time (`get_aircraft`) and recounted after the first background pass
+  (`_refresh_aircraft_bias` -> `aircraft_bias.refresh_window`): n, H, the
+  update flags and A, keeping the tails and priors. A tail left with no
+  usable obs is not updated and its state entry stays as it was. The log
+  shows `aircraft bias correction after the below-surface check: ...`.
+  The live background check is not part of the count (it can change every
+  epoch). With `density_control` on t, each ob's term in H carries its Jo
+  weight min(1, cap/n), computed over each slot's usable t obs, as Jo
+  weights it (the recount then also runs without `below_surface`); n
+  still counts obs.
 
 **Overlap correction (`hessian_factor`).** This solver's windows overlap
 (120 h windows cycled every 6 h: each ob is in ~20 windows), so the
@@ -683,12 +701,18 @@ with window length = `n_verif * dt_verif` of every window run per cycle
 0.167; 6 h / 6 h -> 1; 24 h + 120 h windows every 6 h -> 1/24. It follows
 any change of window length or cycle interval. `hessian_factor: <number>`
 overrides it (`1` = plain UFO). It is an approximation at the start of a
-cold run, when early obs have been in fewer windows. Effect: each window's
-data weight on beta, H / (H + 1/V), is ~0.96 instead of UFO's steady-state
-~0.52 (= 1.1 / 2.1); neighbouring windows share ~95% of their obs, so beta
-converges to about the same value either way. The correction mainly keeps
-the carried variance honest (and lets beta follow a real change a cycle or
-two sooner).
+cold run, when early obs have been in fewer windows.
+
+The factor applies to both the analysis-variance update and the
+minimization. A = 1 / (1/V + f H), and J_beta is divided by f
+(`aircraft_bias.prior_penalty`), so the minimization's precision for
+beta is 1/(f V) + H = (1/V + f H) / f: the same minimizer as the
+bookkeeping's, and the analysis variance written to the state file
+describes the beta saved with it. (Before, J_beta had no factor, so
+within a window beta fitted its obs ~1/f = 20 times more tightly than the
+prior intends -- J. Whitaker's review of #49.) In steady state (V = 1.1 A)
+the data's weight on beta per window, f H / (f H + 1/V), is
+1 - 1/1.1 ~ 0.09, so a tail's memory is ~11 cycles (~2.75 days at 6 h).
 
 **Config keys** (`observations.aircraft.bias_correction`; validated by
 `aircraft_bias.validate_config`, unknown keys rejected):
@@ -718,7 +742,7 @@ variances squared), so the variance keys mean the same as in GDASApp.
 | config | `_validate_aircraft_config`, `_resolve_aircraft_bias_hessian_factor` | `aircraft_bias.validate_config`; requires temperature; resolves `hessian_factor` and `hessian_factor_source` |
 | restart | `get_input` | on a restart sets `exp['aircraft_bias_restart_file'] = rpath + <date>_aircraft_bias_<ic_suffix>.json` |
 | read | `src/aircraft_parquet.py` `load_aircraft_parquet` | per point `altitude_rate` (NaN where none) and `bias_tail` (`aircraft_bias.tail_keys`: stripped SID, '' = none) |
-| tables | `get_aircraft` -> `_setup_aircraft_bias` | first window of the run: `aircraft_bias.initial_state` (restart file, else `init_file`, else zeros) into `exp['_aircraft_bias_state']`; every window: `aircraft_bias.build_window` (tails, predictors, prior beta, V, A, H, update flags), the x1.5 applied to `error_t`, tables installed as `traj['bias_t']` |
+| tables | `get_aircraft` -> `_setup_aircraft_bias` | first window of the run: `aircraft_bias.initial_state` (restart file, which must exist, else `init_file`, else zeros) into `exp['_aircraft_bias_state']`; every window: `aircraft_bias.build_window` (tails, predictors, prior beta, V, A, H, update flags), the x1.5 applied to `error_t`, tables installed as `traj['bias_t']`; after the first background pass `_refresh_aircraft_bias` recounts n, H, the update flags and A without the obs the below-surface check rejected, with its inflated errors |
 | operator | `_aircraft_t_bias`, `_compute_aircraft_observation_diagnostics_at_time` | bias per point, subtracted from the t innovation before the background check and Jo; recorded as `bias` for the diagnostics |
 | minimize | `compute_optimal` | beta = a second AdamW parameter group (`learn_rate`, no weight decay, not gradient-clipped); frozen tails held at the prior with `torch.where`; J_beta added to the loss and logged per epoch as `J_aircraft_bias` in `<date>_loss_latent_*.json`; the best epoch's beta kept with the best increment |
 | finish | `_finish_aircraft_bias` | best beta -> analysis coefficients; `aircraft_bias.update_state` (coefficients of updated tails, A and n of every tail seen); `aircraft_bias.save_state`; one-line log summary. No improving epoch: the state is left unchanged |
@@ -748,7 +772,9 @@ its entry unchanged). `load_state` rejects a file of another format or
 predictor set. Within one job the state is carried in memory; a restarted
 job reads the file of its restart date from `rpath` (the name matches when
 `ic_suffix` is `<window>h_<n>it`, e.g. `120h_100it`). A missing restart file
-is a warning, not an error: the run continues from `init_file` or zeros.
+is an error (`FileNotFoundError`), as a missing weak-constraint corrections
+file is: continuing from `init_file` or zeros would silently restart the
+bias from scratch.
 
 **Diagnostics** (`<date>_aircraft_diagnostics_*.nc`, only with the switch
 on): `t_bias_background` / `t_bias_analysis` (bias with the prior /
@@ -788,8 +814,8 @@ is ~0.52 on nearly every tail (the UFO steady state).
   To start from earlier coefficients, set `init_file` to a previous run's
   `<date>_aircraft_bias_*.json` with the same predictors.
 - A restarted job (`restart: True`) picks up the coefficients from `rpath`
-  automatically; check the log for `tails from restart` rather than the
-  "restart file ... not found" warning.
+  automatically (log: `tails from restart`); it stops if that file is
+  missing.
 - Per cycle, the log shows `aircraft bias correction: N tails in window,
   M to update ..., hessian_factor 0.05 (overlap: 6 h cycle / 120 h window)`
   at setup and a summary line (constant mean/std over updated tails, prior
