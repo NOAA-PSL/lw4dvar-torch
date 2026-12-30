@@ -64,6 +64,8 @@ def test_missing_file_returns_none(tmp_path):
     ({'observations': {'bogus': {}}}, "unknown keys \\['bogus'\\]"),
     ({'observations': {'psobs': {'bogus': 1}}}, 'observations.psobs has unknown keys'),
     ({'observations': {}}, 'observations.psobs.path is required'),
+    ({'observations': {'psobs': {'path': None}}}, 'observations.psobs.path is required'),
+    ({'observations': {'psobs': {'path': '  '}}}, 'observations.psobs.path is required'),
     ({'observations': {'psobs': {'path': './psobs'}, 'raobs': {'enabled': True, 'bogus': 1}}},
      'observations.raobs has unknown keys'),
     ({'model_backend': 'fcn3', 'observations': {'psobs': {'path': './psobs'}, 'raobs': {'enabled': True}}},
@@ -418,6 +420,216 @@ def test_get_window_rejects_bad_dt_obs(tmp_path, dt_obs):
         utils.get_window(exp, '1', windows)
 
 
+def _aircraft_config(tmp_path, backend='aifs', **aircraft):
+    return write_config(tmp_path, model_backend=backend, observations={
+        'psobs': {'path': './psobs'},
+        'aircraft': {'enabled': True, 'path': './acft_profiles', **aircraft},
+    })
+
+
+def test_observations_aircraft_resolved_to_flat_keys(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(
+        tmp_path, quality_mark_max={'q': 9}, report_types=[333], frozen_qc=True))
+    assert exp['aircraft_enabled'] is True
+    assert exp['aircraft_path'] == './acft_profiles'
+    assert exp['aircraft_variables'] == [
+        'temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity']
+    assert exp['aircraft_quality_mark_max'] == {'t': 3, 'u': 3, 'v': 3, 'q': 9}
+    assert exp['aircraft_report_types'] == [333]
+    assert exp['aircraft_frozen_qc'] is True
+    # GDASApp defaults resolved in full
+    assert exp['aircraft_error_std']['t'][130][800.] == 1.7 and exp['aircraft_error_std']['u'][235] == 3.0
+    assert exp['aircraft_error_inflation']['t_climb'] == {'min_rate_ms': 30., 'factor': 1.5}
+    assert exp['aircraft_wind_gross_check']['cgross'][233] == 7.5
+
+
+def test_observations_aircraft_scalar_and_null_quality_mark(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, quality_mark_max=None))
+    assert exp['aircraft_quality_mark_max'] == {'t': None, 'u': None, 'v': None, 'q': None}
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, quality_mark_max=5))
+    assert exp['aircraft_quality_mark_max'] == {'t': 5, 'u': 5, 'v': 5, 'q': 5}
+
+
+def test_observations_aircraft_disabled_by_default(tmp_path):
+    exp, _ = utils.load_config(write_config(tmp_path))
+    assert exp['aircraft_enabled'] is False
+
+
+@pytest.mark.parametrize('aircraft, backend, match', [
+    ({'path': None}, 'aifs', 'aircraft.path is required'),     # explicit null (or a bare `path:`)
+    ({'path': ''}, 'aifs', 'aircraft.path is required'),
+    ({}, 'fcn3', 'only supported for model_backend'),
+    ({'path': './psobs'}, 'aifs', 'acft_profiles parquet archive, not the psobs'),
+    ({'variables': ['pressure']}, 'aifs', 'subset of'),
+    ({'variables': []}, 'aifs', 'non-empty'),
+    # removed 2026-12-09 with UFO aircraft_gfs_qc.yaml's QC: now unknown keys
+    ({'qc_reference': 'gdasapp'}, 'aifs', 'unknown keys'),
+    ({'wind_direction_check': None}, 'aifs', 'unknown keys'),
+    ({'quality_mark_max': {'w': 3}}, 'aifs', 'quality_mark_max keys'),
+    ({'quality_mark_max': -1}, 'aifs', 'non-negative integer'),
+    ({'bg_check': {'t': {'absolute': 5.}}}, 'aifs', "'threshold' key"),
+    ({'bg_check': {'u': {'threshold': 6., 'limit': 1.}}}, 'aifs', 'unknown keys'),
+    ({'physical_bounds': {'t': [195., 327.]}}, 'aifs', 'unknown keys'),
+    ({'error_std': {'t': {230: 1.0}}}, 'aifs', 'ObsType integer in 100-199'),
+    ({'error_std': {'w': {230: 1.0}}}, 'aifs', 'error_std keys'),
+    ({'error_inflation': {'t_climb': {'min_rate_ms': 30.}}}, 'aifs', 'exactly the keys'),
+    ({'error_inflation': {'quality_mark': {'marks': [3], 'factor': 0.}}}, 'aifs', 'factor must be a positive'),
+    ({'bg_check': {'t': {'threshold': 7., 'quality_marks': 3}}}, 'aifs', 'list of integer quality marks'),
+    ({'wind_gross_check': {'cgross': {130: 6.}}}, 'aifs', 'wind ObsTypes'),
+    ({'wind_gross_check': {'error_min': 7.}}, 'aifs', 'error_min must not exceed error_max'),
+    ({'wind_gross_check': {'bogus': 1}}, 'aifs', 'wind_gross_check has unknown keys'),
+    ({'time_tolerance_hours': -1.}, 'aifs', 'positive and finite'),
+    ({'bogus': 1}, 'aifs', 'unknown keys'),
+    ({'vertical_interpolation': 'linear'}, 'aifs', "'exact', 'nearest', or 'log-linear'"),
+    ({'pressure_match_tolerance_hpa': 0.}, 'aifs', 'pressure_match_tolerance_hpa must be positive'),
+    ({'obs_density_box_deg': -5.}, 'aifs', r'aircraft.obs_density_box_deg must be >= 0'),
+    ({'obs_density_box_deg': 200.}, 'aifs', 'at most 180'),
+    ({'bias_correction': {'enabled': True, 'bogus': 1}}, 'aifs', 'bias_correction has unknown keys'),
+    ({'bias_correction': {'enabled': True, 'predictors': ['rate3']}}, 'aifs', 'predictors must be'),
+    ({'bias_correction': {'enabled': True, 'prior_std': 1.}}, 'aifs', 'bias_correction has unknown keys'),
+    ({'bias_correction': {'enabled': True, 'learn_rate': -1.}}, 'aifs', 'learn_rate must be a number > 0'),
+    ({'bias_correction': {'enabled': True, 'minimal_required_obs_number': -1}}, 'aifs',
+     'minimal_required_obs_number'),
+    ({'bias_correction': {'enabled': True, 'inflation_ratio': 0.5}}, 'aifs', 'must be a number >= 1'),
+    ({'bias_correction': {'enabled': True, 'variance_range': [10., 1.]}}, 'aifs', 'variance_range'),
+    ({'bias_correction': {'enabled': True}, 'variables': ['u_component_of_wind', 'v_component_of_wind']},
+     'aifs', "needs 'temperature'"),
+])
+def test_observations_aircraft_invalid_rejected(tmp_path, aircraft, backend, match):
+    with pytest.raises(ValueError, match=match):
+        utils.load_config(_aircraft_config(tmp_path, backend=backend, **aircraft))
+
+
+def test_observations_aircraft_path_key_required(tmp_path):
+    path = write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'aircraft': {'enabled': True}})
+    with pytest.raises(ValueError, match='aircraft.path is required'):
+        utils.load_config(path)
+
+
+def test_observations_aircraft_bias_correction_off_by_default(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path))
+    assert exp['aircraft_bias_correction']['enabled'] is False
+
+
+def test_observations_aircraft_bias_correction_resolved(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, bias_correction={
+        'enabled': True, 'predictors': ['rate', 'constant']}))
+    bc = exp['aircraft_bias_correction']
+    assert bc['enabled'] is True
+    assert bc['predictors'] == ['constant', 'rate']  # canonical order
+    # GDASApp aircraft.yaml.j2 values
+    assert bc['minimal_required_obs_number'] == 20 and bc['variance_range'] == [1.0e-6, 10.0]
+    assert bc['inflation_ratio'] == 1.1 and bc['inflation_ratio_small'] == 2.0
+    assert bc['largest_analysis_variance'] == 1.0e4 and bc['new_record_variance'] == 1.0e4
+    assert 'rate_error_threshold_ms' not in bc  # moved to error_inflation.t_climb
+    assert bc['learn_rate'] == 0.01
+    # one 24 h window (n_verif 4 x 6 h), no cycling: each ob in one window
+    assert bc['hessian_factor'] == 1.0 and bc['hessian_factor_source'].startswith('overlap: no cycling')
+
+
+@pytest.mark.parametrize('n_verif, dt_init, expected', [(20, 6, 0.05), (12, 6, 1 / 12), (12, 12, 1 / 6), (1, 6, 1.)])
+def test_observations_aircraft_bias_hessian_factor_follows_windows(tmp_path, n_verif, dt_init, expected):
+    path = write_config(tmp_path, windows={'5': {**WINDOW, 'n_verif': n_verif}}, cycle=True, n_init=10,
+                        dt_init=dt_init, observations={
+                            'psobs': {'path': './psobs'},
+                            'aircraft': {'enabled': True, 'path': './acft_profiles',
+                                         'bias_correction': {'enabled': True}}})
+    bc = utils.load_config(path)[0]['aircraft_bias_correction']
+    assert bc['hessian_factor'] == pytest.approx(expected)
+    assert bc['hessian_factor_source'] == f'overlap: {dt_init:g} h cycle / {n_verif * 6:g} h window'
+
+
+def test_observations_aircraft_bias_hessian_factor_override(tmp_path):
+    path = write_config(tmp_path, windows={'5': {**WINDOW, 'n_verif': 20}}, cycle=True, n_init=10, dt_init=6,
+                        observations={'psobs': {'path': './psobs'},
+                                      'aircraft': {'enabled': True, 'path': './acft_profiles',
+                                                   'bias_correction': {'enabled': True, 'hessian_factor': 1}}})
+    bc = utils.load_config(path)[0]['aircraft_bias_correction']
+    assert bc['hessian_factor'] == 1.0 and bc['hessian_factor_source'] == 'configured'
+
+
+def test_observations_aircraft_vertical_and_density_defaults(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path))
+    assert exp['aircraft_vertical_interpolation'] == 'log-linear'
+    assert exp['aircraft_pressure_match_tolerance_hpa'] == utils.AIRCRAFT_DEFAULT_PRESSURE_MATCH_TOLERANCE_HPA
+    assert exp['aircraft_obs_density_box_deg'] == 0.0
+
+
+def test_observations_aircraft_vertical_and_density_resolved(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(
+        tmp_path, vertical_interpolation='exact', pressure_match_tolerance_hpa=5, obs_density_box_deg=5))
+    assert exp['aircraft_vertical_interpolation'] == 'exact'
+    assert exp['aircraft_pressure_match_tolerance_hpa'] == 5.0
+    assert exp['aircraft_obs_density_box_deg'] == 5.0
+    # the ps setting is a separate, top-level key and stays untouched
+    assert 'obs_density_box_deg' not in exp
+
+
+BELOW_SURFACE_DEFAULTS = {
+    'level_dlnp': 0.002553,
+    'inflation_per_level': {'t': 8.0, 'u': 4.0, 'v': 4.0, 'q': 8.0},
+    'max_depth_hpa': 10.0,
+}
+
+
+def test_observations_aircraft_below_surface_on_by_default(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path))
+    assert exp['aircraft_below_surface'] == BELOW_SURFACE_DEFAULTS
+
+
+@pytest.mark.parametrize('value', [None, False])
+def test_observations_aircraft_below_surface_can_be_turned_off(tmp_path, value):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path, below_surface=value))
+    assert exp['aircraft_below_surface'] is None
+
+
+def test_observations_aircraft_below_surface_defaults_and_overrides(tmp_path):
+    for value in ({}, True):
+        exp, _ = utils.load_config(_aircraft_config(tmp_path, below_surface=value))
+        assert exp['aircraft_below_surface'] == BELOW_SURFACE_DEFAULTS
+    exp, _ = utils.load_config(_aircraft_config(
+        tmp_path, below_surface={'inflation_per_level': {'t': 2, 'q': None}, 'max_depth_hpa': None}))
+    below = exp['aircraft_below_surface']
+    assert below['inflation_per_level'] == {'t': 2.0, 'u': 4.0, 'v': 4.0, 'q': 0.0}
+    assert below['max_depth_hpa'] is None and below['level_dlnp'] == 0.002553
+
+
+@pytest.mark.parametrize('below_surface, match', [
+    ('on', 'must be true, false, null or a dict'),
+    ({'max_depth': 10.}, 'below_surface has unknown keys'),
+    ({'level_dlnp': 0.}, 'level_dlnp must be positive'),
+    ({'inflation_per_level': {'w': 1.}}, 'inflation_per_level keys'),
+    ({'inflation_per_level': {'t': -1.}}, r"inflation_per_level\['t'\] must be >= 0"),
+    ({'inflation_per_level': [8.]}, 'inflation_per_level must be a'),
+    ({'max_depth_hpa': -1.}, 'max_depth_hpa must be >= 0'),
+])
+def test_observations_aircraft_below_surface_invalid(tmp_path, below_surface, match):
+    with pytest.raises(ValueError, match=match):
+        utils.load_config(_aircraft_config(tmp_path, below_surface=below_surface))
+
+
+def test_observations_aircraft_below_surface_needs_surface_pressure():
+    # set explicitly on a backend without surface pressure: an error ...
+    with pytest.raises(ValueError, match="does not provide"):
+        utils._resolve_aircraft_below_surface_config({}, 'graphcast')
+    # ... while the default is simply off there
+    assert utils._resolve_aircraft_below_surface_config(True, 'graphcast', explicit=False) is None
+    assert utils._resolve_aircraft_below_surface_config(True, 'aifs', explicit=False) == BELOW_SURFACE_DEFAULTS
+
+
+def test_observations_raobs_obs_density_box_deg(tmp_path):
+    raobs = {'enabled': True}
+    exp, _ = utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))
+    assert exp['raobs_obs_density_box_deg'] == 0.0
+    raobs['obs_density_box_deg'] = 5
+    exp, _ = utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))
+    assert exp['raobs_obs_density_box_deg'] == 5.0
+    assert 'obs_density_box_deg' not in exp
+    raobs['obs_density_box_deg'] = -1
+    with pytest.raises(ValueError, match=r'raobs.obs_density_box_deg must be >= 0'):
+        utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))
+
+
 @pytest.mark.parametrize('extra, match', [
     ({'aifs_ic_source': 'zarr'}, "'grib' or 'training_zarr'"),
     ({'aifs_zarr_paths': {'a.zarr': '/b/a.zarr'}}, 'only read with'),
@@ -445,3 +657,46 @@ def test_aifs_ic_reader_prefers_the_models_own_reader():
 
     assert utils._aifs_ic_reader(WithReader()) is WithReader.ic_reader
     assert utils._aifs_ic_reader(WithModule()).__name__ == 'json'
+
+
+DENSITY_CONTROL_DEFAULTS = {'box_deg': 1.0, 'cap': 2.0, 'variables': ['t', 'u', 'v', 'q'], 'time_hours': None}
+
+
+def test_observations_aircraft_density_control_off_by_default(tmp_path):
+    exp, _ = utils.load_config(_aircraft_config(tmp_path))
+    assert exp['aircraft_density_control'] is None
+    for value in (None, False):
+        exp, _ = utils.load_config(_aircraft_config(tmp_path, density_control=value))
+        assert exp['aircraft_density_control'] is None
+
+
+def test_observations_aircraft_density_control_defaults_and_overrides(tmp_path):
+    for value in (True, {}):
+        exp, _ = utils.load_config(_aircraft_config(tmp_path, density_control=value))
+        assert exp['aircraft_density_control'] == DENSITY_CONTROL_DEFAULTS
+    exp, _ = utils.load_config(_aircraft_config(
+        tmp_path, density_control={'box_deg': 2, 'cap': 1, 'variables': ['u', 'v'], 'time_hours': 1}))
+    assert exp['aircraft_density_control'] == {'box_deg': 2.0, 'cap': 1.0, 'variables': ['u', 'v'],
+                                               'time_hours': 1.0}
+
+
+@pytest.mark.parametrize('density_control, match', [
+    ('on', 'must be true, false, null or a dict'),
+    ({'box': 1.}, 'density_control has unknown keys'),
+    ({'box_deg': 0.}, r'box_deg must be in \(0, 180\]'),
+    ({'box_deg': 200.}, r'box_deg must be in \(0, 180\]'),
+    ({'cap': 0}, 'cap must be positive'),
+    ({'cap': True}, 'cap must be positive'),
+    ({'variables': []}, 'variables must be a non-empty list'),
+    ({'variables': ['w']}, 'variables must be a non-empty list'),
+    ({'variables': ['t', 't']}, 'variables must be a non-empty list'),
+    ({'time_hours': -1.}, 'time_hours must be positive'),
+])
+def test_observations_aircraft_density_control_invalid(tmp_path, density_control, match):
+    with pytest.raises(ValueError, match=match):
+        utils.load_config(_aircraft_config(tmp_path, density_control=density_control))
+
+
+def test_observations_aircraft_density_control_excludes_obs_density_box_deg(tmp_path):
+    with pytest.raises(ValueError, match='set only one'):
+        utils.load_config(_aircraft_config(tmp_path, density_control={}, obs_density_box_deg=5.))

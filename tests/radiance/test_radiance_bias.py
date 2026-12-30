@@ -86,7 +86,7 @@ def test_solve_matches_written_out_least_squares(tmp_path, huber_c):
     _evaluate(p)
     vb.update()
     with torch.no_grad():
-        _, _, _, rad = utils.compute_ps_observation_hx(
+        *_, rad = utils.compute_ps_observation_hx(
             p.model, p.state, p.verif_ic, p.psobs_traj, p.exp, p.grid_interp, p.interp_specs, rad_trajs=p.rad_trajs)
     hx = rad[0]['model_equivalent']
     used = t['valid'].numpy() & ~t['withheld'].numpy() & rad[0]['screened'].astype(bool)
@@ -112,7 +112,7 @@ def _misfit(p, state, step_start, y_unbiased):
     """rms of H(state's trajectory) minus the unbiased obs, in sigma_o."""
     with torch.no_grad():
         rad = utils.compute_ps_observation_hx(p.model, state, p.verif_ic, p.psobs_traj, p.exp, p.grid_interp,
-                                              p.interp_specs, step_start=step_start, rad_trajs=p.rad_trajs)[3]
+                                              p.interp_specs, step_start=step_start, rad_trajs=p.rad_trajs)[-1]
     h = rad[0]['model_equivalent']
     n = len(h)
     e = ((h - y_unbiased[-n:]) / p.traj['sigma_o'].double().numpy())[..., 2:][p.traj['valid'].numpy()[-n:]]
