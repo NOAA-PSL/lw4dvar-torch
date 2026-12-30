@@ -68,6 +68,10 @@ another backend's dependencies.
 - **`make check` must pass before a PR** (CPU only, a few seconds; CI runs
   the same target). Setup and scope are in `tests/README.md`. Never skip or
   loosen a test to get it green.
+- **Config defaults live in `src/resolved_config.py`** -- add every new key's
+  default there. A PR that changes one regenerates
+  `tests/data/golden/resolved_defaults.yml` and shows
+  `make config-diff CONFIG=<config>`.
 
 ## Task documents
 

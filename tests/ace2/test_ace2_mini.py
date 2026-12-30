@@ -23,6 +23,7 @@ import sys
 
 import pytest
 import xarray as xr
+import yaml
 
 pytest.importorskip('fme')
 
@@ -55,6 +56,12 @@ def test_ace2_mini_window(tmp_path, checkpoint):
     assert all(math.isfinite(v) for v in losses.values()), losses
     assert losses[epochs] <= MAX_FINAL_TO_FIRST * losses[1], (
         f'cost fell only {losses[1]:.0f} -> {losses[epochs]:.0f} in {epochs} epochs')
+
+    # the driver writes the config it ran with, defaults included (src/resolved_config.py)
+    resolved = [f for f in os.listdir(out) if f.startswith(f"{exp['exp_name']}_resolved_config.")]
+    assert len(resolved) == 1, sorted(os.listdir(out))
+    with open(os.path.join(out, resolved[0])) as f:
+        assert yaml.safe_load(f)['exp']['ps_operator'] == 'ps_native'
 
     stem = f"{exp['sdate']}_"
     raobs_hits = None

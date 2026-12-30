@@ -136,7 +136,7 @@ def test_observations_psobs_resolved_to_flat_keys(tmp_path):
     assert exp['nobs_max'] == 1234
     assert exp['psobs_use_source_error'] is True
     assert exp['psobs_quality_mark_max'] == 2
-    assert 'psobs_time_tolerance_hours' not in exp  # left unset -> get_psobs's own default applies
+    assert exp['psobs_time_tolerance_hours'] == 0.5  # left unset -> the default (resolved_config.py)
 
 
 def test_observations_raobs_resolved_to_flat_keys(tmp_path):
@@ -154,22 +154,24 @@ def test_observations_raobs_resolved_to_flat_keys(tmp_path):
     assert exp['raobs_enabled'] is True
     assert exp['raobs_variables'] == ['temperature', 'u_component_of_wind']
     assert exp['raobs_quality_mark_max'] == 2
-    assert exp['raobs_bg_check'] == {'q': None, 't': {'threshold': 3.5}}
-    assert exp['raobs_physical_bounds'] == {'t': [100., 400.]}
+    # variables left out keep their default entry
+    assert exp['raobs_bg_check'] == {**utils.RAOBS_BG_CHECK, 'q': None, 't': {'threshold': 3.5}}
+    assert exp['raobs_physical_bounds'].pop('t') == [100., 400.]
+    assert set(exp['raobs_physical_bounds']) == {'q', 'u', 'v'}
     assert exp['raobs_use_drift_time'] is True
     assert exp['raobs_use_drift_position'] is True
     assert exp['raobs_path'] == exp['obspath']  # defaults to psobs's resolved path
     assert exp['raobs_vertical_interpolation'] == 'exact'  # left unset -> defaults to today's behavior
 
 
-def test_observations_raobs_use_drift_position_left_unset_by_default(tmp_path):
+def test_observations_raobs_use_drift_position_on_by_default(tmp_path):
     exp, _ = utils.load_config(write_config(
         tmp_path, observations={
             'psobs': {'path': './psobs'},
             'raobs': {'enabled': True},
         },
     ))
-    assert 'raobs_use_drift_position' not in exp  # left unset -> get_raobs's own False default applies
+    assert exp['raobs_use_drift_position'] is True
 
 
 @pytest.mark.parametrize('vertical_interpolation', ['exact', 'nearest', 'log-linear'])
@@ -194,7 +196,7 @@ def test_observations_raobs_error_std_table_accepted(tmp_path):
             'raobs': {'enabled': True, 'error_std': {'t': table, 'u': 2.0}},
         },
     ))
-    assert exp['raobs_error_std'] == {'t': table, 'u': 2.0}
+    assert exp['raobs_error_std'] == {'t': table, 'u': 2.0, 'v': utils.RAOBS_TUV_ERROR_STD['v']}
 
 
 def test_observations_raobs_q_error_rh_percent_table_accepted(tmp_path):
@@ -220,7 +222,7 @@ def test_observations_raobs_bg_check_accepted(tmp_path):
     exp, _ = utils.load_config(write_config(
         tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': {'enabled': True, 'bg_check': cfg}},
     ))
-    assert exp['raobs_bg_check'] == cfg
+    assert exp['raobs_bg_check'] == {**cfg, 'v': utils.RAOBS_BG_CHECK['v']}
 
 
 def test_observations_raobs_disabled_by_default(tmp_path):
@@ -562,7 +564,7 @@ def test_observations_aircraft_vertical_and_density_resolved(tmp_path):
     assert exp['aircraft_pressure_match_tolerance_hpa'] == 5.0
     assert exp['aircraft_obs_density_box_deg'] == 5.0
     # the ps setting is a separate, top-level key and stays untouched
-    assert 'obs_density_box_deg' not in exp
+    assert exp['obs_density_box_deg'] == 0.0
 
 
 BELOW_SURFACE_DEFAULTS = {
@@ -624,7 +626,7 @@ def test_observations_raobs_obs_density_box_deg(tmp_path):
     raobs['obs_density_box_deg'] = 5
     exp, _ = utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))
     assert exp['raobs_obs_density_box_deg'] == 5.0
-    assert 'obs_density_box_deg' not in exp
+    assert exp['obs_density_box_deg'] == 0.0
     raobs['obs_density_box_deg'] = -1
     with pytest.raises(ValueError, match=r'raobs.obs_density_box_deg must be >= 0'):
         utils.load_config(write_config(tmp_path, observations={'psobs': {'path': './psobs'}, 'raobs': raobs}))

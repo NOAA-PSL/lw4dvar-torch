@@ -44,6 +44,8 @@ golden -- the golden outputs (layer 4; tests/golden/, tests/ace2/):
       tests/golden/toy_golden.py (float64; anywhere, in the CI env)
   data/golden/toy_obs.json  the toy runs' frozen obs values: written only
       with --toy-obs (or if missing), never to absorb a solver change
+  data/golden/resolved_defaults.yml  every backend's config defaults
+      (tests/golden/resolved_golden.py)
   data/golden/mini_ace2.json  with --ace2: the mini-ACE2 run's summary
                               (mini_ace2_intel.json on an Intel CPU)
       (tests/ace2/mini_ace2.py; needs fme and the checkpoint, as
@@ -52,6 +54,7 @@ Regenerating is a deliberate change: run it in the CI env
 (envs/requirements-ci.txt, plus envs/requirements-ci-ace2.txt for --ace2), look at the
 diff, and say in the PR what moved and why.
   python tests/make_fixtures.py golden [--ace2] [--toy-obs]
+Only the config defaults: python tests/golden/resolved_golden.py
 """
 
 import argparse
@@ -371,6 +374,8 @@ def golden(args):
         print(f'wrote {toy_golden.write_obs()}')
     for name in toy_golden.CONFIGS:
         print(f'wrote {toy_golden.write(name)}')
+    import resolved_golden
+    print(f'wrote {resolved_golden.write()}')
     if args.ace2:
         import tempfile
         import mini_ace2

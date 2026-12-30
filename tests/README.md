@@ -142,6 +142,15 @@ comparator and the mini-ACE2 tolerance routing have their own unit tests
   must a 0.5 hPa bias in the forward operator
   (`test_planted_operator_bias_is_caught`), and a one-point longitude
   shift of the returned analysis (`test_planted_analysis_permutation_is_caught`).
+- `tests/data/golden/resolved_defaults.yml` (in `make check`): the resolved
+  config (`src/resolved_config.py`) of a minimal config for every backend, with
+  every observation type it supports on: AIFS's in full, for the others what
+  differs. A changed default fails the test until the file is regenerated
+  (`python tests/golden/resolved_golden.py`), so it shows in the PR.
+  `tests/unit/test_resolved_config.py` keeps the table complete: it scans `src/`
+  for config reads and fails on a key that is not in the table or a fallback
+  that differs from it. `make config-diff CONFIG=... BASE=...` compares the
+  resolved configs of two commits.
 - `tests/data/golden/mini_ace2.json` (in `make check-ace2`): the mini-ACE2
   run's cost history, Jo per slot, obs diagnostics per slot (counts, QC
   flag counts, mean and rms O-B and O-A) and mean and std of h500,

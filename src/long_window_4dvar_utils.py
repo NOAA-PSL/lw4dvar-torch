@@ -874,7 +874,8 @@ def _validate_aircraft_config(exp, backend):
 
 
 def load_config(config_path='config.yml'):
-    """Loads configuration from a YAML file and returns exp and windows dictionaries."""
+    """Loads configuration from a YAML file and returns exp and windows
+    dictionaries, checked and with every default filled in (resolved_config.py)."""
     try:
         with open(config_path, 'r') as f:
             config = yaml.safe_load(f)
@@ -1199,6 +1200,9 @@ def load_config(config_path='config.yml'):
     if exp.get('aircraft_enabled', False):
         _validate_aircraft_config(exp, backend)
         _resolve_aircraft_bias_hessian_factor(exp, windows)
+    # last: the checks above need to see what the config itself sets
+    import resolved_config
+    resolved_config.fill(exp)
     return exp, windows
 
 

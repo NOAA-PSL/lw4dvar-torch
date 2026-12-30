@@ -53,6 +53,8 @@ OBS_PREDICTORS = ('1', 'scan', 'scan2', 'scan3', 'clw', 'si')
 R_OVER_G = 287.05 / 9.80665
 TARGETS = ('obsbc', 'raw')   # what a decoder was trained on: y_o - BC (GSI's correction), or y_o
 KEYS = ('anchor_channels', 'channels', 'predictors', 'by_scene', 'timescale_days', 'ridge_obs', 'lead_term', 'init')
+DEFAULTS = {'anchor_channels': [], 'by_scene': True, 'timescale_days': 20.0, 'ridge_obs': 1000.0,
+            'lead_term': False, 'init': None}      # `channels`, `predictors`: see RadianceBias
 N_SCENES = 5                 # radiance_obs.SCENES
 OCEAN_SCENES = (0, 4)
 _DATE_FMT = '%Y-%m-%dT%H'
@@ -109,7 +111,7 @@ class RadianceBias:
         `lead_hours`: hours from the window start per obs slot; `overlap`: how
         many windows read each ob; `dt_init`: hours between cycles."""
         sensor = traj['sensor']
-        cfg = dict(cfg or {})
+        cfg = {**DEFAULTS, **(cfg or {})}
         unknown = set(cfg) - set(KEYS)
         if unknown:
             raise ValueError(f"observations.{sensor}.varbc has unknown keys {sorted(unknown)}")
@@ -131,7 +133,7 @@ class RadianceBias:
             raise ValueError(f"observations.{sensor}.varbc.predictors {absent}: the decoder's temperature levels "
                              f"do not include the layer's bottom and top")
         known = traj['assimilate_channels'] + traj['monitor_channels'] + traj['emis_channels']
-        anchors = list(cfg.get('anchor_channels', []) or [])
+        anchors = list(cfg['anchor_channels'] or [])
         channels = cfg.get('channels')
         if channels is None:
             channels = [c for c in traj['assimilate_channels'] + traj['monitor_channels'] if c not in anchors]
@@ -146,13 +148,13 @@ class RadianceBias:
         if not channels:
             raise ValueError(f"observations.{sensor}.varbc corrects no channel")
         self.channels, self.anchors = channels, sorted(anchors)
-        self.by_scene = bool(cfg.get('by_scene', True))
-        self.timescale_days = float(cfg.get('timescale_days', 20.0))
-        self.ridge_obs = float(cfg.get('ridge_obs', 1000.0))
+        self.by_scene = bool(cfg['by_scene'])
+        self.timescale_days = float(cfg['timescale_days'])
+        self.ridge_obs = float(cfg['ridge_obs'])
         if self.timescale_days <= 0 or self.ridge_obs <= 0:
             raise ValueError(f"observations.{sensor}.varbc: timescale_days and ridge_obs must be > 0")
-        self.lead_term = bool(cfg.get('lead_term', False))
-        self.init = cfg.get('init')
+        self.lead_term = bool(cfg['lead_term'])
+        self.init = cfg['init']
         self.weight = 1.0 / max(float(overlap), 1.0)
         self.fade = math.exp(-float(dt_init) / 24.0 / self.timescale_days)
 
