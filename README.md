@@ -7,7 +7,9 @@ Compute optimal initial conditions for torch-based AI forecast models.
 Options include AIFS-single-1.1, AIFS-single-2.0, ACE2-ERA5, SFNO (FourCastNet2), FourCastNet3 and Aurora.
 (via the `model_backend={aifs,fcn3,sfno,ace2,aurora}` yaml config parameter).
 
-Currently only surface pressure observations are assimilated.
+The configuration we stand behind is `configs/candidate.yml` (`docs/candidate.md`): surface pressure, radiosondes
+and ATMS and IASI radiances with a 37-level AIFS. `CAPABILITIES.md` lists the other backends, observations and
+options.
 
 ## Getting the code
 
