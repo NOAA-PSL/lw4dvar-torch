@@ -82,7 +82,7 @@ class RadProblem(Problem):
             truth = self.model.wrap_state(self.state.state + truth_shift * (other.state - self.state.state),
                                           self.state.date)
         with torch.no_grad():
-            _, _, _, rad = utils.compute_ps_observation_hx(
+            *_, rad = utils.compute_ps_observation_hx(
                 self.model, truth, self.verif_ic, self.psobs_traj, self.exp, self.grid_interp,
                 self.interp_specs, rad_trajs=self.rad_trajs)
         hb = torch.as_tensor(rad[0]['model_equivalent'], dtype=torch.float32)
