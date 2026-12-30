@@ -1,0 +1,419 @@
+# config defaults per backend; written by tests/golden/resolved_golden.py
+ace2:
+  amsua_enabled: false
+  atms_enabled: false
+  forcing_dir: <path_model>/forcing_data/
+  iasi_enabled: false
+  jb_inflation: 1.0
+  jb_loc_km: 1500.0
+  jb_samples: samples.pt
+  jb_weight: 1.0
+  model_backend: ace2
+  model_name: ace2_era5_ckpt.tar
+  only_in_aifs: [aifs_attention, aifs_config, aifs_ic_source, aifs_zarr_paths, autocast_dtype, compile_wrapper,
+    dry_mass_fixer, dry_mass_target_hpa]
+  ps_operator: ps_native
+  weak_constraint: null
+aifs:
+  aifs_attention: <the checkpoint's; flex_sliding_window on ROCm>
+  aifs_config: aifs_inference.yaml
+  aifs_ic_source: grib
+  aifs_zarr_paths: null
+  aircraft_below_surface:
+    inflation_per_level:
+      q: 8.0
+      t: 8.0
+      u: 4.0
+      v: 4.0
+    level_dlnp: 0.002553
+    max_depth_hpa: 10.0
+  aircraft_bg_check:
+    q:
+      quality_mark_factor: 0.7
+      quality_marks: [3, 7]
+      threshold: 8.0
+    t:
+      quality_mark_factor: 0.7
+      quality_marks: [3]
+      threshold: 7.0
+    u: null
+    v: null
+  aircraft_bias_correction:
+    enabled: true
+    hessian_factor: 1.0
+    hessian_factor_source: 'overlap: no cycling, 1 window(s)'
+    inflation_ratio: 1.1
+    inflation_ratio_small: 2.0
+    init_file: null
+    largest_analysis_variance: 10000.0
+    learn_rate: 0.01
+    minimal_required_obs_number: 20
+    new_record_variance: 10000.0
+    predictors: [constant, rate, rate2]
+    rate_scale_ms: 10.0
+    variance_range: [1.0e-06, 10.0]
+  aircraft_capacity: <the largest obs count of a slot>
+  aircraft_density_control: null
+  aircraft_enabled: true
+  aircraft_error_inflation:
+    quality_mark:
+      factor: 1.2
+      marks: [3, 7]
+    t_climb:
+      factor: 1.5
+      min_rate_ms: 30.0
+    t_low_level_types:
+      factor: 10.0
+      min_pressure_hpa: 500.0
+      obs_types: [130]
+    t_upper:
+      factor: 1.2
+      max_pressure_hpa: 100.0
+    wind_upper:
+      factor: 1.2
+      max_pressure_hpa: 50.0
+  aircraft_error_std:
+    q: {133: {30.0: 0.2, 40.0: 0.19999, 50.0: 0.19994, 75.0: 0.19979, 100.0: 0.19941, 150.0: 0.19866, 200.0: 0.19748,
+        250.0: 0.19597, 300.0: 0.19447, 350.0: 0.19294, 400.0: 0.18996, 450.0: 0.18492, 500.0: 0.17791, 550.0: 0.17086,
+        600.0: 0.16637, 650.0: 0.16522, 700.0: 0.16605, 750.0: 0.16696, 800.0: 0.16777, 850.0: 0.16976, 900.0: 0.17342,
+        950.0: 0.17877, 1000.0: 0.18488, 1050.0: 0.19062, 1100.0: 0.19455}}
+    t: {130: {800.0: 1.7, 850.0: 1.9, 900.0: 2.1, 950.0: 2.3, 1000.0: 2.5}, 131: {800.0: 1.0, 850.0: 1.1176, 900.0: 1.2353,
+        950.0: 1.3529, 1000.0: 1.4706}, 132: {10.0: 1.5, 20.0: 1.25, 30.0: 1.0, 40.0: 0.95, 50.0: 0.9, 75.0: 0.8,
+        100.0: 0.8, 150.0: 1.0, 200.0: 1.2, 250.0: 1.2, 300.0: 0.9, 350.0: 0.8, 850.0: 0.8, 900.0: 0.9, 950.0: 1.1,
+        1000.0: 1.2, 1100.0: 1.2}, 133: {800.0: 1.0, 850.0: 1.1176, 900.0: 1.2353, 950.0: 1.3529, 1000.0: 1.4706},
+      134: {75.0: 1000000000.0, 400.0: 1.7, 600.0: 1.3, 800.0: 1.0, 850.0: 1.1, 900.0: 1.25, 950.0: 1.35, 1000.0: 1.5},
+      135: {800.0: 1.0, 850.0: 1.1176, 900.0: 1.2353, 950.0: 1.3529, 1000.0: 1.4706}}
+    u: {230: 3.6, 231: 3.0, 232: {50.0: 2.7, 75.0: 2.6, 100.0: 2.5, 150.0: 2.725, 200.0: 2.95, 250.0: 3.175, 300.0: 3.4,
+        350.0: 3.25, 400.0: 3.1, 450.0: 2.95, 500.0: 2.8, 550.0: 2.7, 600.0: 2.6, 650.0: 2.5, 700.0: 2.4, 1100.0: 2.4},
+      233: 2.5, 234: 3.0, 235: 3.0}
+    v: {230: 3.6, 231: 3.0, 232: {50.0: 2.7, 75.0: 2.6, 100.0: 2.5, 150.0: 2.725, 200.0: 2.95, 250.0: 3.175, 300.0: 3.4,
+        350.0: 3.25, 400.0: 3.1, 450.0: 2.95, 500.0: 2.8, 550.0: 2.7, 600.0: 2.6, 650.0: 2.5, 700.0: 2.4, 1100.0: 2.4},
+      233: 2.5, 234: 3.0, 235: 3.0}
+  aircraft_frozen_qc: false
+  aircraft_obs_density_box_deg: 0.0
+  aircraft_path: aircraft
+  aircraft_prepbufr_classes: [AIRCAR, AIRCFT]
+  aircraft_pressure_match_tolerance_hpa: 0.05
+  aircraft_quality_mark_max:
+    q: 3
+    t: 3
+    u: 3
+    v: 3
+  aircraft_report_types: null
+  aircraft_time_tolerance_hours: <dt_obs / 2>
+  aircraft_variables: [temperature, u_component_of_wind, v_component_of_wind, specific_humidity]
+  aircraft_vertical_interpolation: log-linear
+  aircraft_wind_gross_check:
+    cgross: {230: 6.0, 231: 6.5, 232: 7.0, 233: 7.5, 234: 7.5, 235: 7.5}
+    error_max: 6.1
+    error_min: 1.4
+    quality_mark_factor: 0.7
+    quality_marks: [3]
+  amsua_assimilate_channels: [4, 5, 6, 7, 8]
+  amsua_bg_check: 4.0
+  amsua_bundle: amsua.pt
+  amsua_capacity: <the largest obs count of a slot>
+  amsua_channel_scenes: null
+  amsua_cloud_max: 0.5
+  amsua_clw_max: 0.05
+  amsua_corr_cond_max: 50.0
+  amsua_corr_r: null
+  amsua_corr_r_masked: false
+  amsua_corr_r_window: false
+  amsua_detach_q_above_hpa: 250.0
+  amsua_detach_q_channels: []
+  amsua_emis_channels: [1, 2, 3, 15]
+  amsua_emis_control: none
+  amsua_enabled: true
+  amsua_extra_bc: null
+  amsua_huber_c: null
+  amsua_lsm_max: 0.01
+  amsua_monitor_channels: [9, 10]
+  amsua_monitor_only: false
+  amsua_oberr_model: none
+  amsua_oberr_table: null
+  amsua_path: amsua
+  amsua_sat_alias: null
+  amsua_scene_bc: null
+  amsua_scenes: [ocean_clear]
+  amsua_sigma_o: <the bundle's>
+  amsua_sigma_o_scale: 1.0
+  amsua_time_tolerance_hours: <dt_obs / 2>
+  amsua_varbc:
+    anchor_channels: []
+    by_scene: true
+    channels: <assimilated and monitored, without the anchors>
+    enabled: <if the decoder was trained on raw brightness temperatures>
+    init: null
+    lead_term: false
+    predictors: <radiance_bias.default_predictors>
+    ridge_obs: 1000.0
+    timescale_days: 20.0
+  amsua_water_frac_min: 0.99
+  amsua_window_state_scenes: []
+  amsua_z_learn_rate: 0.1
+  atms_assimilate_channels: [5, 6, 7]
+  atms_bg_check: 4.0
+  atms_bundle: atms.pt
+  atms_capacity: <the largest obs count of a slot>
+  atms_channel_scenes: null
+  atms_cloud_max: 0.5
+  atms_clw_max: 0.05
+  atms_corr_cond_max: 50.0
+  atms_corr_r: null
+  atms_corr_r_masked: false
+  atms_corr_r_window: false
+  atms_detach_q_above_hpa: 250.0
+  atms_detach_q_channels: []
+  atms_emis_channels: [1, 2, 3, 4, 16, 17]
+  atms_emis_control: none
+  atms_enabled: true
+  atms_extra_bc: null
+  atms_huber_c: null
+  atms_lsm_max: 0.01
+  atms_monitor_channels: [8, 9, 10, 11]
+  atms_monitor_only: false
+  atms_oberr_model: none
+  atms_oberr_table: null
+  atms_path: atms
+  atms_sat_alias: null
+  atms_scene_bc: null
+  atms_scenes: [ocean_clear]
+  atms_sigma_o: <the bundle's>
+  atms_sigma_o_scale: 1.0
+  atms_time_tolerance_hours: <dt_obs / 2>
+  atms_varbc:
+    anchor_channels: []
+    by_scene: true
+    channels: <assimilated and monitored, without the anchors>
+    enabled: <if the decoder was trained on raw brightness temperatures>
+    init: null
+    lead_term: false
+    predictors: <radiance_bias.default_predictors>
+    ridge_obs: 1000.0
+    timescale_days: 20.0
+  atms_water_frac_min: 0.99
+  atms_window_state_scenes: []
+  atms_z_learn_rate: 0.1
+  autocast_dtype: bfloat16
+  beta1: 0.9
+  beta2: 0.99
+  checkpoint_stride: 1
+  compile_wrapper: false
+  control_variables: <all>
+  cycle: false
+  device: cuda
+  dry_mass_fixer: false
+  dry_mass_target_hpa: 983.2
+  exp_name: defaults
+  grid_interp: bilinear
+  hydrostatic_p_top: 100.0
+  hydrostatic_rebuild_z: false
+  iasi_assimilate_channels: []
+  iasi_bg_check: 4.0
+  iasi_bundle: iasi.pt
+  iasi_capacity: <the largest obs count of a slot>
+  iasi_channel_scenes: null
+  iasi_cloud_max: 0.5
+  iasi_clw_max: 0.05
+  iasi_corr_cond_max: 50.0
+  iasi_corr_r: null
+  iasi_corr_r_masked: false
+  iasi_corr_r_window: false
+  iasi_detach_q_above_hpa: 250.0
+  iasi_detach_q_channels: []
+  iasi_emis_channels: []
+  iasi_emis_control: none
+  iasi_enabled: true
+  iasi_extra_bc: null
+  iasi_huber_c: null
+  iasi_lsm_max: 0.01
+  iasi_monitor_channels: []
+  iasi_monitor_only: false
+  iasi_oberr_model: none
+  iasi_oberr_table: null
+  iasi_path: iasi
+  iasi_sat_alias: null
+  iasi_scene_bc: null
+  iasi_scenes: [ocean_clear]
+  iasi_sigma_o: <the bundle's>
+  iasi_sigma_o_scale: 1.0
+  iasi_time_tolerance_hours: <dt_obs / 2>
+  iasi_varbc:
+    anchor_channels: []
+    by_scene: true
+    channels: <assimilated and monitored, without the anchors>
+    enabled: <if the decoder was trained on raw brightness temperatures>
+    init: null
+    lead_term: false
+    predictors: <radiance_bias.default_predictors>
+    ridge_obs: 1000.0
+    timescale_days: 20.0
+  iasi_water_frac_min: 0.99
+  iasi_window_state_scenes: []
+  iasi_z_learn_rate: 0.1
+  ic_cache: <path_output>/ic_cache/
+  jb_samples: null
+  jc_ps_weight: null
+  jc_z_weight: null
+  latent_scale: 1.0
+  loss_variables: <what ps_operator reads>
+  model_backend: aifs
+  n_init: 1
+  nobs_max: <the largest obs count of a slot>
+  oberrdeltaperday: 0.0
+  oberrstart: 0.0
+  obs_density_box_deg: 0.0
+  obspath: psobs
+  path_output: defaults/
+  print_every: -1
+  ps_operator: logpinterp
+  psobs_frozen_qc: false
+  psobs_prepbufr_classes: [ADPSFC, SFCSHP]
+  psobs_quality_mark_max: 4
+  psobs_report_types: [180, 181, 187]
+  psobs_time_tolerance_hours: 0.5
+  psobs_use_source_error: false
+  qc_fixed_oberr: false
+  raobs_below_station_tolerance_m: 100.0
+  raobs_bg_check:
+    q:
+      threshold: 8.0
+    t:
+      absolute: 9.0
+      threshold: 7.0
+    u:
+      absolute: 19.0
+      threshold: 6.0
+    v:
+      absolute: 19.0
+      threshold: 6.0
+  raobs_enabled: true
+  raobs_error_std:
+    t: {5: 1.5, 10: 1.5, 20: 1.3, 30: 1.0, 50: 1.0, 70: 1.0, 100: 1.0, 150: 1.0, 200: 1.2, 250: 1.2, 300: 0.9, 350: 0.8,
+      400: 0.8, 450: 0.8, 500: 0.8, 550: 0.8, 600: 0.8, 650: 0.8, 700: 0.8, 750: 0.8, 800: 0.8, 850: 0.9, 900: 1.0,
+      950: 1.1, 1000: 1.2}
+    u: {5: 3.0, 10: 2.5, 20: 2.2, 30: 2.1, 50: 2.0, 70: 2.2, 100: 2.5, 150: 2.8, 200: 3.2, 250: 3.2, 300: 3.0, 350: 2.8,
+      400: 2.6, 450: 2.3, 500: 2.1, 550: 1.9, 600: 1.8, 650: 1.7, 700: 1.6, 750: 1.6, 800: 1.6, 850: 1.5, 900: 1.5,
+      950: 1.5, 1000: 1.4}
+    v: {5: 3.0, 10: 2.5, 20: 2.2, 30: 2.1, 50: 2.0, 70: 2.2, 100: 2.5, 150: 2.8, 200: 3.2, 250: 3.2, 300: 3.0, 350: 2.8,
+      400: 2.6, 450: 2.3, 500: 2.1, 550: 1.9, 600: 1.8, 650: 1.7, 700: 1.6, 750: 1.6, 800: 1.6, 850: 1.5, 900: 1.5,
+      950: 1.5, 1000: 1.4}
+  raobs_frozen_qc: false
+  raobs_height_max_m: 60000.0
+  raobs_height_min_m: -1000.0
+  raobs_humidity_min_pressure_hpa: 300.0
+  raobs_obs_density_box_deg: 0.0
+  raobs_path: psobs
+  raobs_physical_bounds:
+    q: [1.0e-08, 0.035]
+    t: [195.0, 327.0]
+    u: [-130.0, 130.0]
+    v: [-130.0, 130.0]
+  raobs_prepbufr_classes: [ADPUPA]
+  raobs_pressure_match_tolerance_hpa: 0.05
+  raobs_q_error_rh_percent: {5: 20.0, 10: 20.0, 20: 20.0, 30: 20.0, 50: 20.0, 70: 20.0, 100: 20.0, 150: 20.0, 200: 20.0,
+    250: 20.0, 300: 20.0, 350: 20.0, 400: 17.0, 450: 15.0, 500: 13.0, 550: 12.0, 600: 10.0, 650: 10.0, 700: 10.0,
+    750: 10.0, 800: 10.0, 850: 10.0, 900: 10.0, 950: 10.0, 1000: 10.0}
+  raobs_quality_mark_max: 3
+  raobs_station_capacity: <the largest obs count of a slot>
+  raobs_time_tolerance_hours: <dt_obs / 2>
+  raobs_use_drift_position: true
+  raobs_use_drift_time: true
+  raobs_variables: [temperature, u_component_of_wind, v_component_of_wind, specific_humidity]
+  raobs_vertical_interpolation: exact
+  reset_all_vars: null
+  reset_ocean_vars: []
+  reset_skt_ocean: false
+  reset_sp_from_z: false
+  skt_ocean_lsm_threshold: 0.5
+  surface_pressure_error_std_hpa: 1.0
+  weak_constraint:
+    every_hours: 12
+    learn_rate_factor: 1.0
+    weight_decay: <the window's weight_decay>
+aurora:
+  amsua_enabled: false
+  atms_enabled: false
+  iasi_enabled: false
+  model_backend: aurora
+  only_in_aifs: [aifs_attention, aifs_config, aifs_ic_source, aifs_zarr_paths, dry_mass_fixer, dry_mass_target_hpa]
+  weak_constraint: null
+fcn3:
+  aircraft_enabled: false
+  amsua_enabled: false
+  atmo_chunk_size: 2
+  atms_enabled: false
+  iasi_enabled: false
+  model_backend: fcn3
+  only_in_aifs: [aifs_attention, aifs_config, aifs_ic_source, aifs_zarr_paths, aircraft_below_surface, aircraft_bg_check,
+    aircraft_bias_correction, aircraft_capacity, aircraft_density_control, aircraft_error_inflation, aircraft_error_std,
+    aircraft_frozen_qc, aircraft_obs_density_box_deg, aircraft_path, aircraft_prepbufr_classes, aircraft_pressure_match_tolerance_hpa,
+    aircraft_quality_mark_max, aircraft_report_types, aircraft_time_tolerance_hours, aircraft_variables, aircraft_vertical_interpolation,
+    aircraft_wind_gross_check, autocast_dtype, compile_wrapper, dry_mass_fixer, dry_mass_target_hpa, raobs_below_station_tolerance_m,
+    raobs_bg_check, raobs_error_std, raobs_frozen_qc, raobs_height_max_m, raobs_height_min_m, raobs_humidity_min_pressure_hpa,
+    raobs_obs_density_box_deg, raobs_path, raobs_physical_bounds, raobs_prepbufr_classes, raobs_pressure_match_tolerance_hpa,
+    raobs_q_error_rh_percent, raobs_quality_mark_max, raobs_station_capacity, raobs_time_tolerance_hours, raobs_use_drift_position,
+    raobs_use_drift_time, raobs_variables, raobs_vertical_interpolation]
+  raobs_enabled: false
+  weak_constraint: null
+graphcast:
+  aircraft_below_surface: null
+  amsua_enabled: false
+  atms_enabled: false
+  graphcast_checkpoint: ckpt
+  graphcast_frozen: null
+  graphcast_input_dir: in
+  graphcast_stats_dir: stats
+  iasi_enabled: false
+  model_backend: graphcast
+  only_in_aifs: [aifs_attention, aifs_config, aifs_ic_source, aifs_zarr_paths, autocast_dtype, compile_wrapper,
+    dry_mass_fixer, dry_mass_target_hpa]
+  weak_constraint: null
+neuralgcm:
+  amsua_enabled: false
+  atms_enabled: false
+  iasi_enabled: false
+  model_backend: neuralgcm
+  neuralgcm_checkpoint: ckpt
+  neuralgcm_input_dir: in
+  neuralgcm_state_scales: null
+  ngcm_train_path: /scratch4/BMC/gsienkf/whitaker/python/ngcm-train
+  only_in_aifs: [aifs_attention, aifs_config, aifs_ic_source, aifs_zarr_paths, autocast_dtype, compile_wrapper,
+    dry_mass_fixer, dry_mass_target_hpa]
+  weak_constraint: null
+ngcm:
+  amsua_enabled: false
+  atms_enabled: false
+  iasi_enabled: false
+  model_backend: ngcm
+  ngcm_data: data
+  ngcm_exp: exp
+  ngcm_state_scales: null
+  ngcm_step: 1
+  ngcm_train_path: /scratch4/BMC/gsienkf/whitaker/python/ngcm-train
+  ngcm_use_ema: true
+  only_in_aifs: [aifs_attention, aifs_config, aifs_ic_source, aifs_zarr_paths, autocast_dtype, compile_wrapper,
+    dry_mass_fixer, dry_mass_target_hpa]
+  ps_operator: ps_native
+  weak_constraint: null
+sfno:
+  aircraft_enabled: false
+  amsua_enabled: false
+  atms_enabled: false
+  autocast_dtype: float32
+  iasi_enabled: false
+  model_backend: sfno
+  only_in_aifs: [aifs_attention, aifs_config, aifs_ic_source, aifs_zarr_paths, aircraft_below_surface, aircraft_bg_check,
+    aircraft_bias_correction, aircraft_capacity, aircraft_density_control, aircraft_error_inflation, aircraft_error_std,
+    aircraft_frozen_qc, aircraft_obs_density_box_deg, aircraft_path, aircraft_prepbufr_classes, aircraft_pressure_match_tolerance_hpa,
+    aircraft_quality_mark_max, aircraft_report_types, aircraft_time_tolerance_hours, aircraft_variables, aircraft_vertical_interpolation,
+    aircraft_wind_gross_check, compile_wrapper, dry_mass_fixer, dry_mass_target_hpa, raobs_below_station_tolerance_m,
+    raobs_bg_check, raobs_error_std, raobs_frozen_qc, raobs_height_max_m, raobs_height_min_m, raobs_humidity_min_pressure_hpa,
+    raobs_obs_density_box_deg, raobs_path, raobs_physical_bounds, raobs_prepbufr_classes, raobs_pressure_match_tolerance_hpa,
+    raobs_q_error_rh_percent, raobs_quality_mark_max, raobs_station_capacity, raobs_time_tolerance_hours, raobs_use_drift_position,
+    raobs_use_drift_time, raobs_variables, raobs_vertical_interpolation]
+  path_model: <sfno_model.DEFAULT_PACKAGE>
+  raobs_enabled: false
+  sfno_latent_block: -2
+  weak_constraint: null

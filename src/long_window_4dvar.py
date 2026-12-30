@@ -61,6 +61,7 @@ import torch
 import long_window_4dvar_utils as utils
 import radiance_bias
 import radiance_obs
+import resolved_config
 
 # initialize logger
 logger = utils.get_logger()
@@ -75,7 +76,10 @@ exp_config, windows = utils.load_config(config_path)
 # create the experiment directory if it doesn't exist; copy the configution file there
 exp_dir = exp_config['path_output']
 os.makedirs(exp_dir, exist_ok=True)
-shutil.copy(config_path, exp_dir + 'config.yml.' + datetime.now().strftime("%Y%m%d_%H%M%S"))
+start_time = datetime.now().strftime("%Y%m%d_%H%M%S")
+shutil.copy(config_path, exp_dir + 'config.yml.' + start_time)
+# and the same config with every default filled in: what this run used
+resolved_config.write(exp_config, windows, f"{exp_dir}{exp_config['exp_name']}_resolved_config.{start_time}.yml")
 
 logger.info('model_backend: ' + str(exp_config['model_backend']))
 # path_model is optional for some backends (sfno has a default; ngcm uses

@@ -2,7 +2,7 @@
 # same target (.github/workflows/check.yml). CPU only; see tests/README.md.
 PYTHON ?= python
 
-.PHONY: check check-ace2 lint test
+.PHONY: check check-ace2 lint test config-diff
 
 check: lint test
 
@@ -16,3 +16,10 @@ test:
 # (envs/requirements-ci-ace2.txt) and downloads its checkpoint on first use.
 check-ace2:
 	$(PYTHON) -m pytest -m ace2
+
+# What BASE -> HEAD changes in the resolved config of CONFIG (every default
+# filled in): for a PR that changes a default. HEAD=. is the working tree.
+BASE ?= origin/main
+HEAD ?= .
+config-diff:
+	@$(PYTHON) diagnostics/config_diff.py $(CONFIG) $(BASE) $(HEAD)
