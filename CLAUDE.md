@@ -65,13 +65,35 @@ another backend's dependencies.
   wrong on AIFS's reduced grid.
 - One-off diagnostic/probe scripts and configs are left untracked by
   convention; commit only maintained code and tools.
-- **`make check` must pass before a PR** (CPU only, a few seconds; CI runs
-  the same target). Setup and scope are in `tests/README.md`. Never skip or
-  loosen a test to get it green.
-- **Config defaults live in `src/resolved_config.py`** -- add every new key's
-  default there. A PR that changes one regenerates
-  `tests/data/golden/resolved_defaults.yml` and shows
-  `make config-diff CONFIG=<config>`.
+
+## How we merge code
+
+CI checks the math; people judge the science. Background: issue #20.
+
+1. **One gate.** `make check` must pass before a PR (CPU only, a few seconds;
+   CI runs the same target). Setup and scope are in `tests/README.md`. Never
+   skip or loosen a test to get it green.
+2. **Small PRs off `main`.** One idea per PR; about 400 lines is a target, not
+   a limit. Carve a big branch into a sequence of PRs, never merge it whole.
+3. **Agents open, people merge.** An agent never pushes to `main`, and never
+   approves or merges a PR.
+4. **No hidden science.** A default that changes results is explicit. Defaults
+   live in `src/resolved_config.py`: add every new key's there. A PR that
+   changes one regenerates `tests/data/golden/resolved_defaults.yml`, shows the
+   output of `make config-diff CONFIG=<config>` and says why.
+5. **Planted bugs.** A change to an operator, a hand-written backward or a
+   model shows that its test catches a deliberately broken version
+   (`tests/math/`; see `tests/README.md`).
+6. **Provenance.** A PR that claims a result shows the headline number with its
+   commit, config, run and baseline. Intermediate results stay in the private
+   experiments repo.
+7. **Predict first.** Before submitting a job of more than 3 GPU-hours, write
+   the expected numbers and the cost in the experiment's README.
+8. **No side-feature bloat.** `main` holds what the candidate config or an
+   active experiment uses, or what the team chose to keep. The candidate
+   (`configs/candidate.yml`) and the list (`CAPABILITIES.md`) do not exist yet
+   (issue #52); until they do, ask before adding or removing a feature on this
+   ground.
 
 ## Task documents
 
