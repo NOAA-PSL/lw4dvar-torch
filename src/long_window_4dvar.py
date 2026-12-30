@@ -59,6 +59,7 @@ import numpy as np
 import torch
 
 import long_window_4dvar_utils as utils
+import radiance_bias
 import radiance_obs
 
 # initialize logger
@@ -169,6 +170,8 @@ for k in range(exp_config['n_init']):
                 if exp_config.get('weak_constraint'):
                     # the restart cycle's corrections, handed on to +dt_init as in the cycling branch below
                     exp_config['wc_state'] = utils.load_wc_state(exp_config, model, date, input_encoded, logger)
+                # the restart cycle's radiance bias estimate (varbc), which the next cycle starts from
+                exp_config['varbc_state'] = radiance_bias.load_state(exp_config, date, logger)
                 input_encoded = utils.advance_with_corrections(
                     model, input_encoded, steps_for_hours(shift_hours),
                     steps_for_hours(max(remaining_hours, 0.0)), exp_config.get('wc_state'))
