@@ -625,8 +625,9 @@ Settings of `configs/config_test_jcm_4d_raobs.yml`: surface pressure and
 radiosondes, 30-min model step, `jc_z_weight: 20` over the first hour, 50
 iterations, state scales ps 30 and temperature 0.2, `jcm_radiation_h2o_hold:
 1.0e-8`. Run on a GH200 (about 47 min) with an experimental dinosaur
-(six open neuralgcm/dinosaur PRs between 161 and 168 and one further commit; `DINOSAUR_ROOT` in
-`run_jcm.sh`), not the released one. One case, window start 2015-01-01T00,
+(branch `jcm-experimental` of github.com/jswhit/dinosaur at 72c9e20: the open
+neuralgcm/dinosaur PRs 161, 163, 164, 166, 167 and 168 and one further commit;
+point `DINOSAUR_ROOT` in `run_jcm.sh` at a checkout), not the released one. One case, window start 2015-01-01T00,
 background a 48 h forecast from ERA5.
 
 Global rms against ERA5. The learning rate is constant after the 10-iteration
