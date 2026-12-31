@@ -555,6 +555,14 @@ exp:
       # scattering index: ice cloud, precipitation). Default: all of them,
       # clw and si for atms only; `predictors` replaces the list
       # varbc: {anchor_channels: [10, 11, 12], predictors: ['1', scan, scan2], by_scene: True, timescale_days: 20, ridge_obs: 1000, lead_term: False}
+      # surface_check: drop obs whose surface label the background or the
+      # window channels contradict, and obs near coasts and ice edges
+      # (radiance_screen.py). True = the defaults written here. Needs a
+      # checkpoint with siconc.
+      # surface_check: {siconc_max: 0.05, edge_max: 0.2, ice_omb_max: 8., ice_index_min: 0.15, lat_min: 45.}
+      # cloud_check: iasi only -- drop the channels that see cloud, found
+      # from the background departures; for obs files without GSI's QC
+      # cloud_check: {threshold: 0.75, width: 5}
       # sat_alias: {from: to} -- a satellite the decoder never saw is read
       # as its twin (sat_id indices of the decoder)
       # sat_alias: {2: 1}
