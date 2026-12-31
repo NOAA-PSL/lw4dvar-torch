@@ -133,15 +133,40 @@ and MI300X.
 2015-01-01T00 and 2015-05-01T00 (the 2015 prepbufr archive; ICs, verification and forcings straight from the training zarrs) and
 adds **`rad`**: `all` with ATMS and IASI radiances in the cost and AMSU-A held
 out (the sensor blocks of `configs/config_test_aifs_t1tend2z_radiances.yml`,
-`docs/radiances.md`). Radiance obs files exist for 2015 but not for December
+`docs/radiances.md`). They also add **`rad_varbc`**: `rad` on raw brightness
+temperatures, whose bias lw4dvar corrects online
+(`configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). Radiance obs files exist for 2015 but not for December
 2025, so radiances are not in `all` or `wc` and have no golden file.
+
+## Aircraft
+
+Every case (`dec2025`, `jan2015`, `may2015`) has two aircraft variants:
+
+- **`acft`**: `all` plus aircraft t, u, v and q (AIRCAR/AIRCFT from the
+  acft_profiles parquet archive) with every aircraft setting at its default:
+  GDASApp QC and errors, the below-surface check on, `density_control` and
+  VarBC off. The block comes from
+  `configs/config_test_aifs_t1tend2z_aircraft.yml`, which is also a runnable
+  December 2025 experiment config (the `all` reference config plus that
+  block; a CPU test keeps the two in step).
+- **`acft_varbc`**: `acft` with `bias_correction.enabled: True`, everything
+  else at its defaults (`hessian_factor` from the overlap: 0.05 for 120 h /
+  6 h).
+
+They have no golden files: `check` and `regen` run `ps`, `all`, `wc` and
+`wc_ps`. Test a change to aircraft with `run` and `compare` (below). Their
+summaries add the aircraft Jo per slot, the aircraft O-B and O-A per variable
+and slot (for t with VarBC also bias-corrected), and the VarBC tails carried
+and updated with their coefficients' mean and rms. `ref acft_varbc --case
+jan2015` gives a month's record of the VarBC (per-tail coefficients in
+`<date>_aircraft_bias_*.json`).
 
 To test a branch, run its code and main's on the same GPU type, then compare:
 
 ```
 sbatch ... slurm/run_golden_aifs_t1tend2z.sh run [VARIANT] --case jan2015 --workdir DIR
 python tests/gpu/aifs_t1tend2z_golden.py compare ps all wc wc_ps --workdir DIR --base DIR_MAIN
-sbatch ... slurm/run_golden_aifs_t1tend2z.sh ref [all|rad] --case jan2015 --workdir DIR   # January 2015, 124 cycles (may2015: May)
+sbatch ... slurm/run_golden_aifs_t1tend2z.sh ref [all|rad|rad_varbc|acft|acft_varbc] --case jan2015 --workdir DIR   # January 2015, 124 cycles (may2015: May)
 ```
 
 `run` works on any GPU. `compare` uses the golden tolerance, so it means
@@ -177,6 +202,10 @@ environment variable:
 - **Observations** (`LW4DVAR_PREPBUFR_PARQUET`): Bo Huang's 2025-26
   normalized PREPBUFR parquet archive,
   `/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_parquet`.
+- **Aircraft** (`LW4DVAR_ACFT_PARQUET`, `acft` and `acft_varbc` only): the
+  acft_profiles parquet archive (January-October 2015 and December 2025 on),
+  `/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_acft_profiles_parquet`.
+  `load_config` requires it and rejects the psobs archive there.
 - **ICs, verification and forcings** (`LW4DVAR_T1TEND2Z_ZARRS`): these are
   read as from the checkpoint's training zarrs (`aifs_ic_source:
   training_zarr`). Those zarrs end in 2023, so `exp.aifs_zarr_paths` swaps in
@@ -203,7 +232,7 @@ environment variable:
 ## The reference run (score baseline)
 
 ```
-sbatch -t 15:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all|wc|wc_ps] --workdir DIR
+sbatch -t 15:00:00 slurm/run_golden_aifs_t1tend2z.sh ref [ps|all|wc|wc_ps|acft|acft_varbc] --workdir DIR
 ```
 
 This cycles the variant through December 2025 (124 cycles; about 3.5 min per cycle for `ps` and 4.8 min for `all` on an H100, so 7 and 10 h) and scores it

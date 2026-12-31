@@ -27,13 +27,21 @@ set of the GPU they run on (`gpu_family`).
 
 Two more cases, `--case jan2015` and `--case may2015`, run the same variants
 from 2015-01-01T00 and 2015-05-01T00 and add `rad`: `all` with satellite radiances (ATMS and IASI in the cost, AMSU-A
-held out; docs/radiances.md), whose obs files exist for 2015 but not for
-December 2025. They have no committed golden files: `run` writes the summaries of
+held out; docs/radiances.md), and `rad_varbc`: `rad` on raw brightness temperatures with online bias correction
+(`varbc`). Their obs files exist for 2015 but not for December 2025. They have no committed golden files: `run` writes the summaries of
 a code version, and `compare` tests two versions run on the same GPU type.
+
+Every case also has two aircraft variants, without golden files either (`check`
+and `regen` cover the four above): `acft`, `all` plus aircraft t, u, v, q (the
+observations.aircraft block of configs/config_test_aifs_t1tend2z_aircraft.yml,
+every setting at its default: GDASApp QC and errors, the below-surface check
+on, density_control and VarBC off), and `acft_varbc`, `acft` with its VarBC on
+(bias_correction.enabled, hessian_factor from the overlap: 0.05).
 
 Machine-specific inputs, overridable by environment variables:
   LW4DVAR_T1TEND2Z_CKPT     the checkpoint (sha256-checked)
   LW4DVAR_PREPBUFR_PARQUET  the normalized PREPBUFR parquet archive (2025-12 on)
+  LW4DVAR_ACFT_PARQUET      the acft_profiles PREPBUFR parquet archive (aircraft; 2015-01..10, 2025-12 on)
   LW4DVAR_T1TEND2Z_ZARRS    the directory of the 2024+ O96 zarrs (ZARRS)
 ICs, verification and forcings are read as from the checkpoint's training
 zarrs (training_zarr.py), but those end in 2023: `aifs_zarr_paths` swaps in
@@ -82,9 +90,16 @@ ZARR_STANDINS = {
 SDATES_2015 = {'jan2015': '2015-01-01T00', 'may2015': '2015-05-01T00'}
 CASES = ('dec2025', *SDATES_2015)
 PARQUET_2015 = '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/prepbufr_to_parquet/data/prepbufr_parquet'
-RAD_VARIANT = 'rad'     # 2015 cases only: `all` + the observations.<sensor> blocks of RAD_CONFIG
-RAD_CONFIG = os.path.join(REPO_ROOT, 'configs', 'config_test_aifs_t1tend2z_radiances.yml')
+# 2015 cases only: `all` + the observations.<sensor> blocks of these configs
+RAD_VARIANTS = {'rad': 'config_test_aifs_t1tend2z_radiances.yml',
+                'rad_varbc': 'config_test_aifs_t1tend2z_radiances_varbc.yml'}
 RAD_SENSORS = ('atms', 'amsua', 'iasi')
+# every case: `all` + the observations.aircraft block of ACFT_CONFIG, read from LW4DVAR_ACFT_PARQUET
+# (default ACFT_PARQUET); `acft_varbc` also turns its VarBC on. No golden files (not in VARIANTS).
+ACFT_VARIANTS = ('acft', 'acft_varbc')
+ACFT_CONFIG = os.path.join(REPO_ROOT, 'configs', 'config_test_aifs_t1tend2z_aircraft.yml')
+ACFT_PARQUET = '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/' \
+               'prepbufr_acft_profiles_parquet'
 CYCLE_DATES = tuple((datetime.strptime(SDATE, '%Y-%m-%dT%H') + timedelta(hours=6 * k)).strftime('%Y-%m-%dT%H')
                     for k in range(N_CYCLES))
 REF_CYCLES = 124   # the reference run: December 2025 (one month of 6-h cycles from SDATE)
@@ -149,7 +164,19 @@ def cycle_dates(case='dec2025'):
 
 
 def variants(case='dec2025'):
-    return VARIANTS + ((RAD_VARIANT,) if case in SDATES_2015 else ())
+    return VARIANTS + ACFT_VARIANTS + (tuple(RAD_VARIANTS) if case in SDATES_2015 else ())
+
+
+def aircraft_block(variant):
+    """The observations.aircraft block of an aircraft variant: ACFT_CONFIG's,
+    with the archive path from LW4DVAR_ACFT_PARQUET (default ACFT_PARQUET),
+    and for `acft_varbc` the VarBC on, everything else at its defaults."""
+    with open(ACFT_CONFIG) as f:
+        block = dict(yaml.safe_load(f)['exp']['observations']['aircraft'])
+    block['path'] = os.environ.get('LW4DVAR_ACFT_PARQUET', ACFT_PARQUET)
+    if variant == 'acft_varbc':
+        block['bias_correction'] = {'enabled': True}
+    return block
 
 
 def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
@@ -160,7 +187,7 @@ def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
     observations = {'psobs': {
         'path': os.environ.get('LW4DVAR_PREPBUFR_PARQUET', PARQUET), 'nobs_max': 15000, 'use_source_error': True,
     }}
-    if variant in ('all', 'wc', RAD_VARIANT):
+    if variant in ('all', 'wc', *RAD_VARIANTS, *ACFT_VARIANTS):
         # the settings established for AIFS (docs/integrate_multiple_parquetobs_history.md): all four
         # variables, dt_obs/2 time window; error tables, QC and drift corrections at their defaults
         observations['raobs'] = {
@@ -168,10 +195,12 @@ def config(workdir, variant, ckpt, overrides=None, case='dec2025'):
             'variables': ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
             'time_tolerance_hours': 3.0,
         }
-    if variant == RAD_VARIANT:
-        with open(RAD_CONFIG) as f:
+    if variant in RAD_VARIANTS:
+        with open(os.path.join(REPO_ROOT, 'configs', RAD_VARIANTS[variant])) as f:
             rad = yaml.safe_load(f)['exp']['observations']
         observations.update({sensor: rad[sensor] for sensor in RAD_SENSORS})
+    if variant in ACFT_VARIANTS:
+        observations['aircraft'] = aircraft_block(variant)
     out = os.path.join(str(workdir), 'output') + '/'
     exp = {
         'model_backend': 'aifs',
@@ -395,6 +424,40 @@ def _radobs(path):
     return out
 
 
+def _aircraft(path):
+    """Per aircraft variable and obs slot: obs available and used, and mean
+    and rms O-B and O-A of the used obs; with VarBC, t also of the
+    bias-corrected departures."""
+    out = {}
+    with xr.open_dataset(path) as ds:
+        for base in sorted({v[:-len('_omb')] for v in ds.data_vars if v.endswith('_omb')}):
+            d = {'available': ds[f'{base}_available'].values.astype(bool).sum(axis=1).tolist()}
+            deps = [('background', 'used', 'omb'), ('analysis', 'analysis_used', 'oma')]
+            if f'{base}_omb_bc' in ds:
+                deps += [('background_bc', 'used', 'omb_bc'), ('analysis_bc', 'analysis_used', 'oma_bc')]
+            for kind, used_var, dep in deps:
+                used = ds[f'{base}_{used_var}'].values.astype(bool)
+                x = ds[f'{base}_{dep}'].values.astype(np.float64)
+                stats = [_stats(x[j][used[j]]) for j in range(x.shape[0])]
+                d[kind] = {'used': used.sum(axis=1).tolist(),
+                           'innov_mean': [m for m, _ in stats], 'innov_rms': [r for _, r in stats]}
+            out[base] = d
+    return out
+
+
+def _aircraft_bias(path, date):
+    """The VarBC state a cycle writes: tails carried and updated this cycle,
+    and the mean and rms of the updated tails' coefficients (raw units)."""
+    with open(path) as f:
+        state = json.load(f)
+    tails = state['tails']
+    coef = np.array([t['coef'] for t in tails.values() if t.get('last_update') == date],
+                    dtype=np.float64).reshape(-1, len(state['predictors']))
+    return {'n_tails': len(tails), 'n_updated': int(coef.shape[0]), 'predictors': list(state['predictors']),
+            'coef_mean': coef.mean(axis=0).tolist() if coef.size else None,
+            'coef_rms': np.sqrt((coef ** 2).mean(axis=0)).tolist() if coef.size else None}
+
+
 def _forecast(path):
     out = {}
     with xr.open_dataset(path) as ds:
@@ -464,8 +527,17 @@ def summarize(exp, windows, out, log, case='dec2025'):
         if history[0].get('all_loss_rad') is not None:
             c['jo_rad_per_slot_first'] = history[0]['all_loss_rad']
             c['jo_rad_per_slot_last'] = history[-1]['all_loss_rad']
+        if history[0].get('all_loss_aircraft') is not None:
+            c['jo_aircraft_per_slot_first'] = history[0]['all_loss_aircraft']
+            c['jo_aircraft_per_slot_last'] = history[-1]['all_loss_aircraft']
+        if 'J_aircraft_bias' in history[0]:
+            c['j_aircraft_bias_first_last'] = [history[0]['J_aircraft_bias'], history[-1]['J_aircraft_bias']]
         if os.path.exists(stem % 'raobs_diagnostics' + '.nc'):
             c['obs']['raobs'] = _raobs(stem % 'raobs_diagnostics' + '.nc')
+        if os.path.exists(stem % 'aircraft_diagnostics' + '.nc'):
+            c['obs']['aircraft'] = _aircraft(stem % 'aircraft_diagnostics' + '.nc')
+        if os.path.exists(stem % 'aircraft_bias' + '.json'):
+            c['aircraft_bias'] = _aircraft_bias(stem % 'aircraft_bias' + '.json', date)
         for sensor in RAD_SENSORS:
             if sensor in exp['observations']:
                 c['obs'][sensor] = _radobs(stem % f'{sensor}_diagnostics' + '.nc')
@@ -494,8 +566,10 @@ def main(argv=None):
            exit 1 on a mismatch. Meaningful only between runs on the same GPU type; no GPU needed.
     configs: rewrite configs/config_golden_aifs_t1tend2z_{ps,all,wc,wc_ps}.yml (the ref run's configs, the
            starting point for experiments); no GPU needed.
-    --case jan2015 / may2015 (run, compare, ref): the same variants plus `rad` (all + radiances) from the 1st of
-           that month of 2015."""
+    --case jan2015 / may2015 (run, compare, ref): the same variants plus `rad` (all + radiances) and
+           `rad_varbc` (raw radiances, online bias correction) from the 1st of that month of 2015.
+    acft, acft_varbc (every case; run, compare, ref): `all` + aircraft, without and with its VarBC. They have
+           no golden files, so check and regen run only ps, all, wc and wc_ps."""
     import argparse
     sys.path[:0] = [os.path.join(REPO_ROOT, 'src'), os.path.join(REPO_ROOT, 'tests', 'golden')]
     from golden_compare import compare, report
@@ -510,7 +584,11 @@ def main(argv=None):
     ap.add_argument('--any-gpu', action='store_true',
                     help='check: compare with the H100 golden files on any GPU, to measure how far it is from them')
     a = ap.parse_args(argv)
-    a.variants = a.variants or list(variants(a.case))
+    golden_only = a.mode in ('check', 'regen')
+    a.variants = a.variants or list(VARIANTS if golden_only else variants(a.case))
+    if golden_only and set(a.variants) - set(VARIANTS):
+        ap.error(f'{a.mode}: only {VARIANTS} have golden files, got {sorted(set(a.variants) - set(VARIANTS))} '
+                 '(test the others with run and compare)')
     if a.case != 'dec2025' and a.mode in ('check', 'regen', 'configs'):
         ap.error(f'{a.mode}: only the dec2025 case has golden files and tracked configs')
     if a.mode == 'compare':

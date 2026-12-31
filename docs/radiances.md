@@ -100,7 +100,7 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | `assimilate_channels` | ATMS 5–7, AMSU-A 4–8, IASI none | Channels in Jo. |
 | `monitor_channels` | ATMS 8–11, AMSU-A 9–10, IASI none | O-B and O-A only. |
 | `monitor_only` | False | Read, QC and score the whole sensor, never in J: a held-out check. |
-| `sat_alias` | — | `{from: to}` sat\_id map at read time, for a satellite the decoder never saw (2022: ATMS NOAA-20 1:0, AMSU-A MetOp-C 5:4, IASI MetOp-C 2:1). |
+| `sat_alias` | — | `{from: to}` sat\_id map at read time, for a satellite the decoder never saw (2022: ATMS NOAA-20 1:0, AMSU-A MetOp-C 5:4, IASI MetOp-C 2:1). `varbc` still gives it its own bias. |
 | `time_tolerance_hours` | dt\_obs / 2 | Slot j takes obs in \[t\_j − tol, t\_j + tol). |
 | `capacity` | max obs per slot | Padded obs per slot. |
 
@@ -142,6 +142,7 @@ Every key sits under `exp.observations.<sensor>`, with `<sensor>` one of `atms`,
 | `corr_r_window` | False | A separate correlated-R block for the window channels. |
 | `extra_bc` | — | Decoder-bias table b(channel, latitude band, day), subtracted from y\_o − BC. An error more than 7 days from the table's days. |
 | `scene_bc` | — | Per-scene bias correction table. |
+| `varbc` | on for a raw decoder, else off | Online bias correction, estimated with the state (see "Online bias correction"). |
 
 Two options of the research branch are not here: the scattering screen (`si_screen`, neutral in the H2 ladder below) and decoders on model layers (rejected at read time).
 
@@ -194,6 +195,44 @@ Without `huber_c`, ρ(r) = r². A channel is used when the ob is screened in, is
 - `extra_bc` subtracts the decoder's own mean bias, b(channel, latitude band, day): the mean of (y\_o − BC) − H(x\_ERA5).
 - `scene_bc` subtracts a linear model per scene and channel, Σ β\_k p\_k, whose predictors come only from the obs file: cloud (clw, clw²), scattering index, scan angle, Legendre terms in sin(lat), season and satellite offsets.
 
+**Online bias correction** (`varbc`, `src/radiance_bias.py`). The cost sees y − Σ β\_k p\_k. β is one set per satellite,
+scene (`by_scene`) and channel, constant over the window.
+
+*When it is on.* A decoder trained on raw brightness temperatures needs it, and its bundle says so (`target: raw`, written
+by radianced's `export_operator.py`). With such a bundle `varbc` is on, with the defaults, unless the config says
+`varbc: False`, which logs a warning. With any other bundle it is off unless the config sets `varbc: True` or a block. A `monitor_only` sensor
+never has it: nothing would estimate its bias.
+
+*Predictors* p\_k:
+
+| name | what | default |
+| --- | --- | --- |
+| `1`, `scan`, `scan2`, `scan3` | offset; scan angle, squared, cubed | yes |
+| `clw` | the ob's cloud liquid water, over ocean | ATMS |
+| `si` | scattering index Tb(89) − Tb(165), 0 when negative, over ocean: ice cloud and precipitation | ATMS |
+| `thick_1000_300`, `thick_200_50`, `thick_50_5`, `thick_10_1` | air mass: thickness of the layer between the two pressures (hPa), standardized; the layers the IFS uses | yes |
+
+The thicknesses are computed at each ob from the background's T and q, once per window, and then held fixed, so the
+analysis cannot change its own correction. The default takes the layers whose bottom and top are among the decoder's
+temperature levels; naming a layer the decoder lacks is an error. They let the bias follow the air mass, but they also let
+more of a model temperature bias into β; `anchor_channels` guards against that in long runs. `predictors` replaces the whole
+list, so `['1', scan, scan2, clw, si]` (ATMS) and `['1', scan, scan2]` turn the air mass off. A state file saved with other
+predictors is refused on restart.
+
+- *In the window:* β is re-solved after every iteration by weighted least squares on the obs the cost uses, so it has no
+  learning rate and lags the trajectory by one iteration. The solve ignores inter-channel correlations
+  (`corr_r`), so for IASI β is a consistent estimate, not the minimizer of the cost.
+- *Across cycles:* overlapping windows read an ob window / `dt_init` times, so the least-squares sums are scaled by
+  `dt_init` / window and each ob counts once. The sums are carried to the next cycle and fade by a factor e over
+  `timescale_days` (default 20 days): that is the memory of β.
+  Each cycle writes `<date>_radiance_varbc_*.pt`; a restart reads it and stops if it is missing.
+- `ridge_obs` pulls every coefficient towards 0 with the weight of that many obs.
+- `anchor_channels` are never corrected. A broad, steady model bias looks the same as an obs bias, so without anchors
+  β can absorb model drift.
+- `lead_term` also fits a slope in lead time and drops it, so error that grows with lead stays out of β.
+- `init` starts β from another run's state file.
+- The diagnostics file gains `bias_background` and `bias_analysis`; `omb` and `oma` are after the correction.
+
 **Error σ per ob.** With `oberr_model: none`, σ is the per-channel σ\_o: the bundle's, then `sigma_o` overrides, then `sigma_o_scale`. With `scene_cloud`, σ = σ\_o × r, r ≥ 1, set from the background once per cycle and held fixed:
 
 - Over ocean, r ramps in the symmetric cloud amount C = (clw(y\_o) + clw(H(x\_b))) / 2, after Geer and Bauer (2011): r = 1 below c₀, the table's ramp ratio above c₁, linear between. Obs with C > `cloud_max` are not used.
@@ -233,6 +272,24 @@ All of January 2015 (124 cycles from a fresh start) confirms it:
 | ps O−B at 120 h (obs not yet assimilated), global, change from no radiances | | +3.6% | +2.6% |
 
 The cost is in the stratosphere outside the tropics: the 120 h fit to radiosonde temperatures above 100 hPa is 1.8% worse globally than with the H2iRZ settings (2.7% in the NH). The configuration was chosen on the first 10 days of the same month; 11–31 January alone gives the same picture, but no other season has been run. Record: `frolovsa/pr41-golden-2015` in lw4dvar-torch-experiments.
+
+**The same channels with their bias corrected online** (golden variant `rad_varbc`, `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`). ATMS and IASI enter as raw brightness temperatures, through decoders and error tables trained on raw brightness temperatures (radianced release `lw4dvar-raw-2026-12`, NOAA-PSL/radianced#2). The surface labels are the obs files' own, which call some open water near the poles bare ice. `varbc` starts from 0 and replaces both GSI's bias correction and `scene_bc`. AMSU-A is unchanged: held out, GSI-corrected. All of January 2015, 124 cycles, RMSE vs ERA5; brackets are 95% block-bootstrap intervals. The predictors are the defaults, air mass included:
+
+| 2015-01-01 to 01-31 | `rad`, change from no radiances | `rad_varbc`, change from no radiances | `rad_varbc`, change from `rad` |
+| --- | --- | --- | --- |
+| z500, global | −28.1% | −28.4% | −0.4% [−0.7, −0.1] |
+| z500, SH | −41.2% | −41.1% | +0.3% [−0.1, +0.7] |
+| z500, tropics | −15.5% | −17.9% | −2.9% [−3.7, −1.9] |
+| t850, global | −17.9% | −17.3% | +0.8% [+0.4, +1.2] |
+| t250, global | −12.6% | −14.3% | −2.0% [−2.6, −1.2] |
+| t250, SH | −20.9% | −24.4% | −4.5% [−5.5, −3.2] |
+| t50, global | +5.6% | +6.9% | +1.3% [+0.4, +2.1] |
+| t50, tropics | +9.7% | +11.8% | +2.0% [+0.7, +3.2] |
+| q850, global | −26.0% | −26.2% | −0.2% [−0.3, −0.1] |
+
+So the online correction does about as well as GSI's correction plus a table fitted against ERA5, and needs neither. It is slightly better for z500 and t250 and slightly worse for t850, t50 and surface pressure (+0.5%). SH z500 has the same RMSE but a larger mean error (−1.02 against −0.63 m). At 120 h, on obs not yet assimilated, the fit to surface pressure and radiosondes is within about 1% of `rad`; surface pressure is 2.8% worse than without radiances. What this does not show: it is one month, GSI's QC still selects the obs, and ERA5 is both the decoders' training state and the reference here. The stratospheric channels stay monitored only.
+
+*Air mass.* The same month without the air-mass predictors (`scan3` and the four thicknesses) shows what they add. With them z500 is 0.9% better globally [−1.2, −0.5] and 1.6% better in the SH [−2.3, −1.0], and tropical t250 is 2.1% better [−2.4, −1.9]. NH t50 is 0.7% worse [+0.3, +1.1] and SH surface pressure 0.3% worse [+0.1, +0.5]. The global fit at 120 h, on obs not yet assimilated, stays within 0.7%, so the gain shows against ERA5 more than against independent obs.
 
 ### How H2iRZ was built
 
@@ -328,6 +385,7 @@ The loss history (`<date>_loss_latent_<window>h<suffix>_<iterations>it.json`) ha
 - **Training period and test period.** A decoder must not be scored on months it was trained on. The 2015–16 IASI and AMSU-A decoders exclude only Jan–Feb 2015, so runs from March to June 2015 overlap their training data. The release manifest lists each decoder's training and held-out months. Before choosing a test period, always check the manifest and pick months outside the decoder's training data.
 - **New satellites.** A satellite the decoder never saw can only be mapped to a similar one with `sat_alias`. How much accuracy that costs has not been measured yet (open question).
 - **Bias tables are tied to one decoder and one model.** `extra_bc`, `scene_bc`, `oberr_table` and `corr_r` are fitted for one decoder against ERA5 (the release's against T1's training zarr, i.e. ERA5 on the 37 levels T1 and T2 share). They have not been refit for T2; changing the decoder, or a model whose state differs from ERA5 by more than T1's, means refitting them (radianced `scripts/lw4dvar_tables/`).
+- **`varbc` can absorb model bias.** No channel is an anchor in the `rad_varbc` configuration, so a broad, steady model bias can go into β. No drift was seen in one month; longer runs have not been done.
 - **Stratosphere.** With the channels above left out, radiances add little there, and t50 in the tropics and the NH is still worse than without radiances. Using them again needs a bias estimate that follows their bias in space and time.
 
 ## Tests
