@@ -86,7 +86,7 @@ def test_applied_once_from_the_background(tmp_path):
     def run():
         with torch.no_grad():
             return utils.compute_ps_observation_hx(p.model, p.state, p.verif_ic, p.psobs_traj, p.exp, p.grid_interp,
-                                                   p.interp_specs, rad_trajs=p.rad_trajs)[3][0]['screened'].astype(bool)
+                                                   p.interp_specs, rad_trajs=p.rad_trajs)[-1][0]['screened'].astype(bool)
     before = run()
     ocean = ((t['scene'] == 0) | (t['scene'] == 4)).numpy()
     t.update(surface_check=dict(S), cloud_check=None, screen_ok=torch.ones_like(t['y'], dtype=torch.bool),
