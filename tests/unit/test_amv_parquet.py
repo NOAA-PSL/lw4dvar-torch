@@ -298,3 +298,25 @@ def test_missing_column_and_unsorted_times(tmp_path):
 def test_exclude_satellites(tmp_path):
     rows = [viirs(), {**viirs(), 'satellite_id': 226}]
     assert kept(tmp_path, rows, exclude_satellite_ids=[226]) == [0]
+
+
+def test_excluded_obs_types_are_dropped_and_leave_the_rest_alone(tmp_path):
+    write(tmp_path, [wind(), viirs()])
+    assert sorted(load(tmp_path)['obs_type'][0]) == [245, 260]
+    assert load(tmp_path, exclude_obs_types=(245,))['obs_type'][0].tolist() == [260]
+
+
+def test_cache_gives_the_same_winds_and_counts_and_drops_old_cycles(tmp_path):
+    cycles = [T0 + timedelta(hours=6 * k) for k in range(3)]
+    for k, cycle in enumerate(cycles):
+        write(tmp_path, [wind(lat=5. * i, u=20. + k) for i in range(4)], cycle=cycle)
+    cache = {}
+    load(tmp_path, times=cycles[:2], tolerance=2., cache=cache)
+    assert sorted(cache) == cycles[:2]
+    cached = load(tmp_path, times=cycles[1:], tolerance=2., cache=cache)
+    assert sorted(cache) == cycles[1:]
+    fresh = load(tmp_path, times=cycles[1:], tolerance=2.)
+    assert cached['counts'] == fresh['counts']
+    for name in ('values_u', 'lat', 'error'):
+        for a, b in zip(cached[name], fresh[name]):
+            np.testing.assert_array_equal(a, b)

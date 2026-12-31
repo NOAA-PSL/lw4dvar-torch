@@ -137,6 +137,7 @@ import torch
 import xarray
 import yaml
 
+import amv_obs
 import radiance_bias
 import radiance_obs
 
@@ -566,11 +567,11 @@ def _resolve_observations_config(exp):
     flat `exp[...]` keys that type's own reader function expects.
     """
     observations = exp.get('observations', {}) or {}
-    unknown = set(observations) - {'psobs', 'raobs', 'aircraft'} - set(radiance_obs.SENSORS)
+    unknown = set(observations) - {'psobs', 'raobs', 'aircraft', 'amv'} - set(radiance_obs.SENSORS)
     if unknown:
         raise ValueError(
             f"exp.observations has unknown keys {sorted(unknown)} (expected 'psobs', 'raobs', "
-            f"'aircraft' or one of the radiance sensors {list(radiance_obs.SENSORS)})"
+            f"'aircraft', 'amv' or one of the radiance sensors {list(radiance_obs.SENSORS)})"
         )
 
     psobs = observations.get('psobs', {}) or {}
@@ -620,6 +621,8 @@ def _resolve_observations_config(exp):
             'aircraft_variables',
             ['temperature', 'u_component_of_wind', 'v_component_of_wind', 'specific_humidity'],
         )
+    # satellite winds (src/amv_obs.py), flattened to `amv_<key>`
+    amv_obs.resolve_config(exp, observations)
     # satellite radiances: one `observations.<sensor>` block per sensor
     # (radiance_obs.CONFIG_KEYS), flattened to `<sensor>_<key>`
     radiance_obs.resolve_config(exp, observations)
@@ -1199,6 +1202,8 @@ def load_config(config_path='config.yml'):
     if exp.get('aircraft_enabled', False):
         _validate_aircraft_config(exp, backend)
         _resolve_aircraft_bias_hessian_factor(exp, windows)
+    if exp.get('amv_enabled', False):
+        amv_obs.validate_config(exp, backend, RAOBS_SUPPORTED_BACKENDS)
     return exp, windows
 
 
@@ -1301,6 +1306,7 @@ def log_window(exp, logger):
             f"Jo weight min(1, {density['cap']:g}/n) per ({density['box_deg']:g} deg box, model level, "
             + (f"{density['time_hours']:g} h bin" if density['time_hours'] else 'obs slot')
             + f") for {density['variables']}" if density else '(off)'))
+    amv_obs.log_config(exp, logger)
     logger.info('   radiances: ' + (', '.join(
         f"{s} (bundle {exp[s + '_bundle']}{', monitor only' if exp.get(s + '_monitor_only') else ''})"
         for s in radiance_obs.enabled_sensors(exp)) or '(off)'))
@@ -3266,6 +3272,8 @@ def _resolve_loss_interp_specs(model, exp):
     # aircraft shares the same obs-slot grid (see get_aircraft).
     if exp.get('aircraft_enabled', False):
         names |= {RAOBS_VARIABLE_MODEL_BASE[v] for v in exp['aircraft_variables']}
+    if exp.get('amv_enabled', False):
+        names |= {'u', 'v'}
     # the radiance operators' fields (t, q and the surface fields this model
     # has; get_radobs checks that every field a decoder reads is there)
     names |= {f for f in radiance_obs.model_fields(exp) if model.is_known_variable(f)}
@@ -3345,7 +3353,7 @@ def _resolve_control_mask(model, exp, n_vars, device):
 @torch.no_grad()
 def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, grid_interp,
                               interp_specs, step_start=0, raobs_traj=None, aircraft_traj=None, rad_trajs=None,
-                              wc_state=None):
+                              wc_state=None, amv_traj=None):
     """Evaluate a trajectory at every surface-pressure observation slot.
     `wc_state` (under weak constraint: `exp['wc_state']` for an analysis, the
     carried first guess for a background): the model-error corrections added
@@ -3353,8 +3361,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     Post-optimization diagnostics only -- no gradients anywhere here.
 
     Returns `(obs_trajectory, model_trajectory, raobs_trajectory,
-    aircraft_trajectory, rad_trajectories)`; the last three are None when
-    `raobs_traj` / `aircraft_traj` / `rad_trajs` is None.
+    aircraft_trajectory, amv_trajectory, rad_trajectories)`; the last four are
+    None when `raobs_traj` / `aircraft_traj` / `amv_traj` / `rad_trajs` is None.
       - `model_trajectory`: the decoded model state at every 6h step, from
         `step_start` to `n_steps` inclusive (native rollout cadence).
       - `obs_trajectory`: H(x)/QC at every obs slot `j` with
@@ -3372,6 +3380,10 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
         `model_equivalent` `(slot, capacity, nch)` and `screened` / `used`
         from `radiance_obs.hx_at_time` (with each sensor's `zeta_eval`
         emissivity control, None = 0).
+      - `amv_trajectory`: one entry per obs slot of the whole window, `(H(x)
+        u, H(x) v, used)` over that slot's winds, None for slots before
+        `step_start` (`amv_obs.record`). The background pass also resolves
+        the AMV checks on surface pressure, once (`amv_obs.resolve_surface`).
 
     `step_start`: the 6h-step index `model_state` sits at. 0 for the
     background; `dt_verif // 6` for a latent analysis (valid at
@@ -3407,6 +3419,8 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
     raobs_diagnostics = {base: {} for base in raobs_traj['variables']} if raobs_traj is not None else None
     aircraft_diagnostics = {base: {} for base in aircraft_traj['variables']} if aircraft_traj is not None else None
     rad_diagnostics = [{} for _ in rad_trajs] if rad_trajs is not None else None
+    amv_trajectory = [None] * n_obs if amv_traj is not None else None
+    resolve_amv_surface = amv_traj is not None and step_start == 0 and not amv_traj.get('surface_resolved', False)
 
     def _record_rad(j, decoded_j):
         for rad_traj, rad_diag in zip(rad_trajs, rad_diagnostics):
@@ -3479,7 +3493,13 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
                 _record_aircraft(j, decoded_j)
             if rad_trajs is not None:
                 _record_rad(j, decoded_j)
+            if amv_traj is not None:
+                if resolve_amv_surface:
+                    amv_obs.resolve_surface(amv_traj, j, decoded_prev, decoded_cur, a, grid_interp)
+                amv_obs.record(amv_traj, amv_trajectory, j, decoded_j)
         decoded_prev = decoded_cur
+    if resolve_amv_surface:
+        amv_traj['surface_resolved'] = True
     if resolve_below_surface:
         aircraft_traj['below_surface_resolved'] = True
 
@@ -3537,7 +3557,7 @@ def compute_ps_observation_hx(model, model_state, verif_ic, psobs_traj, exp, gri
                      'screened': np.empty((0, cap), bool), 'used': np.empty((0, cap, nch), bool)}
             rad_trajectories.append({name: (np.stack(d[name], axis=0) if d.get(name) else empty[name])
                                      for name in empty})
-    return obs_trajectory, model_trajectory, raobs_trajectory, aircraft_trajectory, rad_trajectories
+    return obs_trajectory, model_trajectory, raobs_trajectory, aircraft_trajectory, amv_trajectory, rad_trajectories
 
 
 # ---------------------------------------------------------------------------
@@ -3906,13 +3926,14 @@ def save_window_end_state(exp, model, input_encoded, analysis_state, logger):
 def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif_ic,
                        psobs_traj, epoch, exp, grid_interp, print_every, interp_specs,
                        keep_mask=None, ref_state1=None, jc_ref=None, jcz_ref=None, raobs_traj=None,
-                       aircraft_traj=None, rad_trajs=None, wc=None):
+                       aircraft_traj=None, rad_trajs=None, wc=None, amv_traj=None):
     """Latent-space 4D-Var cost function, with sub-6h observations.
 
-    Returns `(J, Jol_np, Jraobs_np, Jaircraft_np, Jrad_np)`: the scalar
+    Returns `(J, Jol_np, Jraobs_np, Jaircraft_np, Jamv_np, Jrad_np)`: the scalar
     total, the per-obs-slot ps, raobs and aircraft Jo (None when that
     observation type is off), and per radiance sensor its per-slot Jo
-    (None without radiances). Aircraft Jo (`_aircraft_term`) is, like
+    (None without radiances). `Jamv_np` is the per-slot satellite wind Jo
+    (`amv_obs.cost_at_time`; None without AMVs). Aircraft Jo (`_aircraft_term`) is, like
     raobs's, a sum of (innovation / error)^2 over every used (variable,
     point), weighted only with observations.aircraft.density_control or
     obs_density_box_deg.
@@ -4031,6 +4052,7 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     # slot, radiance_obs.cost_at_time on the same decoded_j; plus each
     # sensor's emissivity-control penalty Jz (radiance_obs.zeta_penalty)
     Jrad = [[None] * n_obs for _ in rad_trajs] if rad_trajs is not None else None
+    Jamv = [None] * n_obs if amv_traj is not None else None
     obs_density_box_deg = float(exp.get('obs_density_box_deg', 0.0))
     raobs_density_box_deg = float(exp.get('raobs_obs_density_box_deg') or 0.0) if raobs_traj is not None else 0.0
     aircraft_density_box_deg = (
@@ -4217,6 +4239,10 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
                 Jrad[k][j] = radiance_obs.cost_at_time(
                     model, decoded_j, rad_traj, grid_interp, j,
                     log_prefix=f"epoch {epoch}, oind {j} (t+{j * dt_obs}h)" if do_print else None)
+            if amv_traj is not None:
+                Jamv[j] = amv_obs.cost_at_time(
+                    decoded_j, amv_traj, j,
+                    log_prefix=f"epoch {epoch}, oind {j} (t+{j * dt_obs}h)" if do_print else None)
         decoded_prev = decoded_cur
 
     J = sum(Jol)
@@ -4224,6 +4250,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
         J = J + sum(Jraobs)
     if aircraft_traj is not None:
         J = J + sum(Jaircraft)
+    if amv_traj is not None:
+        J = J + sum(Jamv)
     for k, rad_traj in enumerate(rad_trajs or []):
         J = J + sum(Jrad[k])
         Jz = radiance_obs.zeta_penalty(rad_traj)
@@ -4263,7 +4291,8 @@ def compute_loss_4dvar(model, latent_increment, latent_scale, input_state, verif
     # not a slot term and is left out); None without radiances.
     Jrad_np = None if rad_trajs is None else {
         rad_traj['sensor']: np.array([float(j) for j in Jrad[k]]) for k, rad_traj in enumerate(rad_trajs)}
-    return J, Jol_np, Jraobs_np, Jaircraft_np, Jrad_np
+    Jamv_np = np.array([float(j) for j in Jamv]) if amv_traj is not None else None
+    return J, Jol_np, Jraobs_np, Jaircraft_np, Jamv_np, Jrad_np
 
 
 _JB_CACHE = {}
@@ -4364,7 +4393,7 @@ def _lr_scheduler(optimizer, exp):
 
 
 def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj=None,
-                    aircraft_traj=None, rad_trajs=None):
+                    aircraft_traj=None, rad_trajs=None, amv_traj=None):
     """Optimize a latent-space increment against the ps obs.
 
     No backend's encoder/decoder is used to produce a corrected t=0
@@ -4507,11 +4536,15 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
         rad_traj['zeta'] = rad_traj['zeta_eval'] = rad_traj['zeta_best'] = None
     # online radiance bias (varbc): the previous cycle's estimate
     radiance_bias.start_cycle(exp, rad_trajs, logger)
-    background_hx, background_model_trajectory, raobs_background_hx, aircraft_background_hx, rad_background_hx = \
+    (background_hx, background_model_trajectory, raobs_background_hx, aircraft_background_hx, amv_background_hx,
+     rad_background_hx) = \
         compute_ps_observation_hx(
             model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
             raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_trajs, wc_state=background_wc,
+            amv_traj=amv_traj,
         )
+    if amv_traj is not None:
+        amv_obs.install_background(amv_traj, amv_background_hx, device)
     for rad_traj, rad_bg in zip(rad_trajs or [], rad_background_hx or []):
         rad_traj['background_hx'] = rad_bg
     psobs_traj['background_hx'] = background_hx
@@ -4717,10 +4750,10 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             bias_t['beta'] = beta_eff
         wc = None if eta is None else {'step_index': {s: k for k, s in enumerate(wc_steps)},
                                        'scaled': eta / latent_scale, 'keep_mask': keep_mask}
-        loss, all_loss, all_loss_raobs, all_loss_aircraft, all_loss_rad = compute_loss_4dvar(
+        loss, all_loss, all_loss_raobs, all_loss_aircraft, all_loss_amv, all_loss_rad = compute_loss_4dvar(
             model, increment, latent_scale, input_encoded, verif_ic, psobs_traj, epoch, exp, grid_interp,
             print_every, interp_specs, keep_mask, ref_state1, jc_ref, jcz_ref,
-            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_loss, wc=wc)
+            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_loss, wc=wc, amv_traj=amv_traj)
         if jb_op is not None:
             Jb = jb_weight * control.pow(2).sum()
             if print_every > 0 and (epoch % print_every == 0 or epoch == 1):
@@ -4784,6 +4817,7 @@ def compute_optimal(exp, model, input_encoded, verif_ic, psobs_traj, grid_interp
             'all_loss_aircraft': all_loss_aircraft.tolist() if all_loss_aircraft is not None else None,
             **({'J_aircraft_bias': float(Jbeta.item())} if Jbeta is not None else {}),
             'all_loss_rad': {k: v.tolist() for k, v in all_loss_rad.items()} if all_loss_rad is not None else None,
+            **({'all_loss_amv': all_loss_amv.tolist()} if all_loss_amv is not None else {}),
         })
         with open(json_file, 'w') as f:
             json.dump(history, f, indent=4)
@@ -4947,7 +4981,7 @@ def _pad_leading(arr, n_lead, fill):
 
 
 def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif_ic, psobs_traj, save_levs, grid_interp, logger, raobs_traj=None,
-                                aircraft_traj=None, rad_trajs=None):
+                                aircraft_traj=None, rad_trajs=None, amv_traj=None):
     interp_specs = _resolve_loss_interp_specs(model, exp)
     timestep_h = int(round(model.timestep.total_seconds() / 3600))
     dt_obs = exp['dt_obs']
@@ -4968,12 +5002,14 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
         raobs_background = raobs_traj.get('background_hx') if raobs_traj is not None else None
         aircraft_background = aircraft_traj.get('background_hx') if aircraft_traj is not None else None
         rad_background = [t['background_hx'] for t in rad_trajs] if rad_trajs is not None else None
+        amv_background = amv_traj.get('background_hx') if amv_traj is not None else None
     else:
         for rad_traj in rad_trajs or []:
             rad_traj['zeta_eval'] = None   # background: z = 0
-        background, initial_traj, raobs_background, aircraft_background, rad_background = compute_ps_observation_hx(
+        (background, initial_traj, raobs_background, aircraft_background, amv_background,
+         rad_background) = compute_ps_observation_hx(
             model, input_encoded, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=0,
-            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_trajs,
+            raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_trajs, amv_traj=amv_traj,
         )
     for rad_traj in rad_trajs or []:
         rad_traj['zeta_eval'] = rad_traj.get('zeta_best')   # analysis: the fitted z (None without control)
@@ -4986,9 +5022,10 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
     shift_hours = (analysis_state.date - input_encoded.date).total_seconds() / 3600.0
     step_start = int(round(shift_hours / timestep_h))
     j_start = sum(1 for s in step_lo if s < step_start)
-    analysis, final_traj, raobs_analysis, aircraft_analysis, rad_analysis = compute_ps_observation_hx(
+    analysis, final_traj, raobs_analysis, aircraft_analysis, amv_analysis, rad_analysis = compute_ps_observation_hx(
         model, analysis_state, verif_ic, psobs_traj, exp, grid_interp, interp_specs, step_start=step_start,
         raobs_traj=raobs_traj, aircraft_traj=aircraft_traj, rad_trajs=rad_trajs, wc_state=exp.get('wc_state'),
+        amv_traj=amv_traj,
     )
     analysis['model_equivalent'] = _pad_leading(analysis['model_equivalent'], j_start, np.nan)
     analysis['used'] = _pad_leading(analysis['used'], j_start, False)
@@ -5102,6 +5139,11 @@ def save_trajectory_diagnostics(exp, model, input_encoded, analysis_state, verif
             exp, aircraft_traj, aircraft_background, aircraft_analysis, valid_times, lead_hours, ofile_aircraft, logger,
         )
 
+    if amv_traj is not None:
+        amv_obs.save_diagnostics(
+            exp, amv_traj, amv_background, amv_analysis, valid_times, lead_hours,
+            exp['path_output'] + exp['date'] + '_amv_diagnostics_' + exp['window_name'] + 'h'
+            + exp['suffix'] + '_' + str(exp['max_epoch']) + 'it.nc', logger)
     for rad_traj, rad_b, rad_a in zip(rad_trajs or [], rad_background or [], rad_analysis or []):
         ofile_rad = (
             exp['path_output'] + exp['date'] + f"_{rad_traj['sensor']}_diagnostics_" + exp['window_name'] + 'h'

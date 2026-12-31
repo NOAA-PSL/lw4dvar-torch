@@ -6,7 +6,7 @@ profiles from the main archive, and aircraft (temperature/wind/humidity)
 from the separate `acft_profiles` archive (see "Aircraft" below). The
 config schema and the `exp.observations` loading mechanism (see "Config
 schema" below) are the same ones a future parquet-backed observation type
-(AMV, GPSRO, ...) would extend.
+(GPSRO, ...) would extend; satellite winds (own archive) use them too.
 
 Read this when working on: the ps-obs parquet reader (`src/psobs_parquet.py`),
 the radiosonde (raobs) parquet reader (`src/raobs_parquet.py`), the aircraft
@@ -836,6 +836,52 @@ resolved overlap factor and the override);
 bias -- coefficients move the right way, are written, appear in the
 diagnostics and seed the next cycle's prior).
 
+## Satellite winds (`observations.amv`, `src/amv_parquet.py`, `src/amv_obs.py`)
+
+Off by default. The archive is the `amv_parquet` set written by
+prepbufr_to_parquet, one file per GDAS cycle. Settings follow GDASApp's
+`retrieval_amv_*.yaml.j2` (commit 865998ca) and the UFO functions they name.
+
+**Read time** (`amv_parquet.py`): ObsType assignment (240-260), quality
+indicators, zenith, speed, pressure and land checks, errors by type and
+pressure, and thinning, done once per 6 h cycle so `dt_obs` 1 and 6 h use the
+same winds. GOES 245/246 also need a coefficient of variation in 0.04-0.5;
+archives of schema 2.0.0 lack that column and the reader then warns and skips
+the check. The land checks use the model's `lsm`, or without one the
+archive's own flag, which Himawari and most LEO-GEO winds lack.
+
+**Operator** (`amv_obs.hx_at_time`): u and v at the wind's position, with the
+solver's horizontal weights and log-linear in pressure (as aircraft).
+
+**Checks against the model** (`amv_obs.model_checks`), on both components
+together, at every epoch or, with `frozen_qc`, once at the background:
+
+| Check | ObsTypes | Reject |
+|---|---|---|
+| gross (`WindsSPDBCheck`) | all | \|V_o - V_b\| > `cgross` x error (error clamped to 1.4 .. 15-20.1 m/s); limit x 0.7 for winds slower than the model: 244, 257-259; 245/246 at 300-400 hPa; 253/254 at 200-400 hPa |
+| `SatWindsLNVDCheck` | 244, 257-260 | \|V_o - V_b\| / ln\|V_o\| > 3 |
+| `WindDirAngleDiff` | 247 | > 50 deg |
+
+**From the background surface pressure**, once per window
+(`amv_obs.resolve_surface`): error + 4 m/s per GFS level below the model
+surface (all types), and over non-water no 247 within 110 hPa of the surface
+nor 244, 257-260 within 200 hPa.
+
+**Differences from GDASApp:** the checks are repeated at every epoch by
+default (UFO: once per outer loop); u and v always share one verdict (UFO
+keeps a component whose own O-B is exactly 0). GSI-only steps are options
+(`lnvd_obs_types` with 247, `exclude_satellite_ids: [226]`) or not
+implemented (duplicate inflation, nonlinear QC).
+
+**Cost and output.** The AMV Jo is logged per slot (`all_loss_amv`).
+`<date>_amv_diagnostics_*.nc` has counts and O-B/O-A statistics per (time,
+ObsType, pressure layer), and the log a line per ObsType. `save_obs: True`
+adds `<date>_amv_obs_*.nc` with every wind. O-A covers the winds used at the
+background, from `dt_verif` into the window (where the analysis starts).
+
+Test configs: `configs/config_test_aifs_t1tend2z_amv.yml` (`dt_obs` 6) and
+`configs/config_test_aifs_t1tend2z_amv_1h.yml` (`dt_obs` 1). Not yet run.
+
 ## Aircraft: validation status and remaining work
 
 ### First cycling run (t1)
@@ -1147,6 +1193,9 @@ tuning. Configs and launchers are local (gitignored `configs/config*longcyc*.yml
   `'nearest'` vertical modes; `tests/unit/test_aircraft_operator.py`:
   the background and wind-direction checks, frozen QC, the vertical blend
   and the Jo gradient.
+- `tests/unit/test_amv_parquet.py` (reader) and
+  `tests/unit/test_amv_obs.py` (each check by hand, gradient, a toy solver
+  run with its diagnostics, config).
 - `tests/unit/test_solver_helpers.py`: `_level_density_weights` (per-level
   counting, reduction to the ps weights on one level);
   `tests/math/test_cost_gradient.py`: gradient/Taylor/checkpointing gates

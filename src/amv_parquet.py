@@ -276,6 +276,12 @@ class _Counts:
         for t, n in zip(*np.unique(types, return_counts=True)):
             row[int(t)] = row.get(int(t), 0) + int(n)
 
+    def merge(self, table):
+        for name, other in table.items():
+            row = self.table.setdefault(name, {})
+            for t, n in other.items():
+                row[t] = row.get(t, 0) + n
+
 
 def _apply(data, ok, counts, name):
     data = {k: v[ok] for k, v in data.items()}
@@ -283,7 +289,7 @@ def _apply(data, ok, counts, name):
     return data
 
 
-def _read_cycle(path, cycle, land_fraction, thinning, exclude_satellite_ids, counts):
+def _read_cycle(path, cycle, land_fraction, thinning, exclude_satellite_ids, exclude_obs_types, counts):
     """One cycle's winds after every read-time check and thinning. Returns
     (data, has_cv, number of winds whose land check had no land/sea data)."""
     parquet_file = common.parquet().ParquetFile(path)
@@ -330,7 +336,7 @@ def _read_cycle(path, cycle, land_fraction, thinning, exclude_satellite_ids, cou
                      & (p > 0.) & (speed <= MAX_WIND_MS))      # NaN fails; |u|, |v| <= speed
             clear_sky = np.isin(t, (250, 254)) & (data['method'] == 5)
             terra_wv = np.isin(t, (258, 259)) & (data['satellite_id'] == _TERRA)
-            used = (np.isin(t, tuple(ALLOWED_PRESSURE_HPA)) & ~clear_sky & ~terra_wv
+            used = (np.isin(t, sorted(set(ALLOWED_PRESSURE_HPA) - set(exclude_obs_types))) & ~clear_sky & ~terra_wv
                     & ~np.isin(data['satellite_id'], tuple(exclude_satellite_ids)))
             geostationary = np.isin(t, tuple(MIN_QI))
             zenith = ~geostationary | (data['zenith'] <= MAX_ZENITH_DEG)
@@ -371,15 +377,18 @@ def _read_cycle(path, cycle, land_fraction, thinning, exclude_satellite_ids, cou
             data = _apply(data, ok, counts, 'coefficient of variation (GOES)')
 
     t, p = data['obs_type'], data['pressure']
+    northern_ir = np.isin(t, (245, 252, 253)) & (data['lat'] > LAND_LAT)
+    low_goes = np.isin(t, GOES_TYPES) & (p > LOW_LEVEL_LAND_HPA)
     if land_fraction is not None:
-        land = np.asarray(land_fraction(data['lat'], data['lon']), dtype=np.float64)
+        rows = northern_ir | low_goes
+        land = np.zeros(t.size)
+        if rows.any():
+            land[rows] = land_fraction(data['lat'][rows], data['lon'][rows])
         not_water, all_land = land > 0.01, land >= 0.99
         unknown = ~np.isfinite(land)
     else:
         unknown = ~np.isin(data['land_sea'], (0, 1, 2))
         not_water, all_land = ~unknown & (data['land_sea'] != _SEA), data['land_sea'] == _LAND
-    northern_ir = np.isin(t, (245, 252, 253)) & (data['lat'] > LAND_LAT)
-    low_goes = np.isin(t, GOES_TYPES) & (p > LOW_LEVEL_LAND_HPA)
     n_unknown = int((unknown & (northern_ir | low_goes)).sum())
     data = _apply(data, ~(northern_ir & not_water) & ~(low_goes & all_land), counts, 'land')
 
@@ -403,7 +412,7 @@ def _thin_rows(data, rows):
 
 
 def load_amv_parquet(directory, verification_times, time_tolerance_hours, error_std=None, thinning='gdasapp',
-                     land_fraction=None, exclude_satellite_ids=(), logger=None):
+                     land_fraction=None, exclude_satellite_ids=(), exclude_obs_types=(), cache=None, logger=None):
     """Read AMVs into flat per-slot point sets.
 
     `thinning`: 'gdasapp' (Himawari and Meteosat only, as GDASApp and GSI),
@@ -412,6 +421,9 @@ def load_amv_parquet(directory, verification_times, time_tolerance_hours, error_
     do not depend on the slot spacing (dt_obs).
     `error_std`: see resolve_error_std. `land_fraction`: optional function
     (lat, lon) -> land fraction in [0, 1] for the land checks.
+    `cache`: optional dict that keeps each cycle's winds for the next call
+    (cycles this call does not need are dropped from it); only valid between
+    calls with the same directory, thinning, land_fraction and exclusions.
 
     Each wind goes to the verification time nearest its own time, if within
     `time_tolerance_hours`. `verification_times` must be ascending.
@@ -433,8 +445,17 @@ def load_amv_parquet(directory, verification_times, time_tolerance_hours, error_
         raise ValueError('verification_times must be strictly ascending')
     counts = _Counts()
     pieces, without_cv, n_unknown = [], 0, 0
-    for cycle, path in cycle_files(directory, verification_times, time_tolerance_hours, logger):
-        data, has_cv, unknown = _read_cycle(path, cycle, land_fraction, thinning, exclude_satellite_ids, counts)
+    files = cycle_files(directory, verification_times, time_tolerance_hours, logger)
+    cache = {} if cache is None else cache
+    for cycle in set(cache) - {cycle for cycle, _ in files}:
+        del cache[cycle]
+    for cycle, path in files:
+        if cycle not in cache:
+            own = _Counts()
+            cache[cycle] = (*_read_cycle(path, cycle, land_fraction, thinning, exclude_satellite_ids,
+                                         exclude_obs_types, own), own.table)
+        data, has_cv, unknown, table = cache[cycle]
+        counts.merge(table)
         without_cv += not has_cv
         n_unknown += unknown
         seconds = data['time'].astype('datetime64[s]')
