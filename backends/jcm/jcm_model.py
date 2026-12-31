@@ -52,6 +52,7 @@ in between. Other boundary conditions are the configuration's climatologies.
 """
 
 import datetime
+import sys
 
 import numpy as np
 import torch
@@ -122,6 +123,29 @@ CARRY_KEYS = (
 )
 
 
+_SCAN = jax.lax.scan
+
+
+def checkpoint_level_loops(enabled: bool = True) -> None:
+    """From now on, in this process, checkpoint the body of every `lax.scan`
+    that jcm's physics calls (its loops over the 47 levels), or stop doing so.
+
+    The backward pass then stores each level's inputs instead of a few hundred
+    intermediates, each written to its own stack by its own GPU kernel: about
+    twice as fast and half the memory, same gradient to rounding
+    (docs/integrate_jax_backend.md). jcm has no option for this.
+
+    Not limited to the tracing of a step: jcm's convection has its own
+    derivative rule (`custom_jvp`), which jax traces only when it
+    differentiates, after the step function has returned."""
+    def scan(f, *args, **kwargs):
+        if sys._getframe(1).f_globals.get("__name__", "").startswith("jcm.physics"):
+            f = jax.checkpoint(f, prevent_cse=False)
+        return _SCAN(f, *args, **kwargs)
+
+    jax.lax.scan = scan if enabled else _SCAN
+
+
 class JCMState:
     def __init__(self, state: torch.Tensor, date: datetime.datetime):
         self.state = state
@@ -153,6 +177,7 @@ class JCMModel(forecast_model.LatentForecastModel):
         radiation_h2o_hold: "float | None" = None,
         time_step_minutes: "float | None" = None,
         checkpoint_model_steps: bool = True,
+        checkpoint_levels: bool = True,
     ):
         import jcm
         from jcm import configurations
@@ -166,6 +191,7 @@ class JCMModel(forecast_model.LatentForecastModel):
         overrides = {"run.start_time": "2000-01-01"}
         if time_step_minutes is not None:   # default: the configuration's 12 min
             overrides["run.time_step"] = time_step_minutes
+        checkpoint_level_loops(checkpoint_levels)   # before anything traces the physics: jax keeps those traces
         experiment = configurations.load(configuration, **overrides)
         model = self._model = experiment.model
         if radiation_h2o_hold is None:

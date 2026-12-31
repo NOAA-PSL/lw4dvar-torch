@@ -536,6 +536,30 @@ forecast's own 6 h change, and time on a GH200:
 
 At 12 min a 4-day iteration takes 132 s. 30 min is for prototyping and tuning.
 
+**`jcm_checkpoint_levels` (default True).** Without it the backward pass takes
+about 13 times as long as the forward one, and most of that is bookkeeping:
+jcm's convection and microphysics loop over the levels with `lax.scan`, whose
+derivative writes a few hundred intermediates per level, each with its own GPU
+kernel (82 % of the 244,000 launches of a backward pass over one hour). jcm's
+own checkpoints wrap whole schemes and do not change that. The key checkpoints
+the body of those loops instead (`checkpoint_level_loops`, a wrapper around
+`lax.scan`, since jcm has no option for it). The wrapper stays in place for the
+whole process: jax traces the derivative rule of jcm's convection only when it
+differentiates, after the step function has returned. One hour of two 30-min
+steps on a GH200:
+
+| | without | with |
+|---|---|---|
+| forward | 35 ms | 35 ms |
+| backward | 447 ms | 204 ms |
+| temporary memory, backward | 17.5 GiB | 9.1 GiB |
+| 4-day 4D-Var iteration | 51.6 s | 30.0 s |
+
+The gradients with and without it, in one process, differ by 0.1 to 0.5 %
+depending on the variable; a relative change of 1e-7 in the input changes the
+gradient by 0.1 to 3 %. The 24 h check passes (+3.76 against +3.64). All other
+timings and memory figures in this section are without it.
+
 ### State and control
 
 - **Packed state**, channels-first `(1, C, 192, 96)`: modal vorticity,
