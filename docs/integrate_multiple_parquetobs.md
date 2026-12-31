@@ -880,7 +880,10 @@ adds `<date>_amv_obs_*.nc` with every wind. O-A covers the winds used at the
 background, from `dt_verif` into the window (where the analysis starts).
 
 Test configs: `configs/config_test_aifs_t1tend2z_amv.yml` (`dt_obs` 6) and
-`configs/config_test_aifs_t1tend2z_amv_1h.yml` (`dt_obs` 1). Not yet run.
+`configs/config_test_aifs_t1tend2z_amv_1h.yml` (`dt_obs` 1). As written (default
+thinning) they have been run for one window only. The December 2025 runs (124
+cycles, each with a no-AMV control) used the same settings with `thinning: all`;
+`diagnostics/forecast_verif.py` scored 10-day forecasts from them.
 
 ## Aircraft: validation status and remaining work
 
