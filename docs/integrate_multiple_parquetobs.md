@@ -1184,7 +1184,18 @@ The archive is `gpsro_parquet`, one file per GDAS cycle:
 - **Obs error.** ROobserror NBAM: 0.001/|exp(a + b·h + c·h²)|, where h is the
   impact parameter minus curvature in km (no geoid, as in UFO). There are
   separate fits for each satellite group (EUMETSAT, COSMIC-2 plus commercial,
-  other), for |lat| > 40 or ≤ 40, and for each height band.
+  other), for |lat| > 40 or ≤ 40, and for each height band. The coefficients
+  are in `gpsro_parquet.nbam_error_rad`. The archive's own
+  `bending_angle_error_rad` is not used. Sample values before inflation, in
+  microradians, at latitude 0° / 60°:
+
+  | h | EUMETSAT | COSMIC-2, commercial | Other |
+  |---|---|---|---|
+  | 8 km | 100 / 52 | 190 / 87 | 144 / 64 |
+  | 10 km | 53 / 38 | 97 / 80 | 68 / 43 |
+  | 20 km | 19 / 7.5 | 32 / 15 | 13 / 5.7 |
+  | 30 km | 2.6 / 1.6 | 5.3 / 3.8 | 1.6 / 1.1 |
+  | 40 km | 0.68 / 0.54 | 1.9 / 1.7 | 0.52 / 0.48 |
 
 ### Forward operator
 
@@ -1239,7 +1250,9 @@ All of these checks are recomputed without gradient at each evaluation.
   scalings.
 - **RONBAMErrInflate** (`error_inflation`). The error is multiplied by
   sqrt(N), where N is the number of QC-passing obs in the same profile and
-  model layer.
+  model layer. The obs of one layer then weigh about as much as one ob. N
+  depends on the model's levels: with 37 levels it is larger than with
+  GDAS's 127, so each ob is inflated more.
 - **Frozen QC.** `frozen_qc: false` is the default: the decisions and
   inflation are reevaluated at every iteration, without gradient. With
   `frozen_qc: true`, the background decisions and inflations are kept for
@@ -1351,6 +1364,42 @@ The background H(x) is the one computed in `compute_optimal`, cached in
   The mean is unchanged (−0.1% to −1.0%). The fit statistics match the
   first run, so the recovered tropical profiles fit like the rest.
 
+**Smoke test 3 (2026-12-30, job 30847766, MI300X), after merging main
+(`ac33261`).**
+- **Setup.** Same as smoke test 2, with its own exp_name:
+  `configs/config_smoke3_gpsro_t1tend2z_ps_gpsro.yml` (untracked). It ran
+  without errors in 17:07.
+- **Result.** Identical to smoke test 2 in both cycles: the total, ps and
+  GPSRO cost at all 50 iterations, the logged GPSRO read-time and background
+  QC counts, the z500 errors, and every variable of the `optimal_inputs` and
+  ps diagnostics files. The GPSRO diagnostics files were not compared value
+  by value.
+- **Golden check.** On the same commit, `ps`, `all`, `wc` and `wc_ps` match
+  their MI300X golden files (job 30847767). None of them includes GPSRO.
+
+**December 2025 experiments (submitted 2026-12-31, no results yet).** 124
+6-hourly cycles, 2025-12-01T00 to 12-31T18, 120 h window. All GPSRO runs use
+`impact_height_range_km: [8., 55.0001]`, live QC and the default satellites.
+Configs are untracked, `configs/config_<exp_name>.yml`.
+
+| | Obs | GPU | Job | exp_name |
+|---|---|---|---|---|
+| 1 | ps + raobs | MI300X | 30857719 | `dec2025_aifs37-t1-5d_6h_100it-obsint-1hour-ps_raobs` |
+| 2 | ps + raobs + GPSRO | MI300X | 30857720 | `dec2025_aifs37-t1-5d_6h_100it-obsint-1hour-ps_raobs_gpsro` |
+| 3a | ps + raobs + GPSRO | H100 | 30857792 | `dec2025_golden_aifs_t1tend2z-ps_raobs_gpsro-h100` |
+| 3b | ps + raobs + GPSRO | MI300X | 30857721 | `dec2025_golden_aifs_t1tend2z-ps_raobs_gpsro` |
+
+- **1 and 2** use the aifs37-t1 acftexp10 settings (T1 checkpoint, 1-hourly
+  obs slots, 100 iterations) with the 2025 obs archives and the 2024-2026
+  extension zarrs. They differ only in `gpsro.enabled`.
+- **3a and 3b** are the golden `all` reference config
+  (`configs/config_golden_aifs_t1tend2z_all.yml`: T1-TEND2Z, 6-hourly slots,
+  50 iterations) plus GPSRO.
+- **Comparisons.** 2 vs 1 and 3a vs the H100 `all` reference run
+  (`docs/golden_t1tend2z.md`, "Baseline") give the effect of GPSRO. 3b vs 3a
+  gives the effect of the GPU type. 2 vs 3 is not a GPSRO comparison: the
+  checkpoint, slots and iterations differ.
+
 **Open issues.**
 1. **Fixed (`97e4a7f`): column validity rejected whole profiles at a
    boundary-layer duct.**
@@ -1373,9 +1422,13 @@ The background H(x) is the one computed in `compute_optimal`, cached in
 3. **Jo balance.** GPSRO is about 90% of the total cost (roughly 270k per slot
    vs about 25k for ps, after the 3.06× mean inflation). Its weight relative
    to ps is to be decided before the baseline comparison.
-4. **Next run.** A baseline vs +GPSRO cycling comparison on MI300X. Results
-   on MI300X differ slightly from H100 (`docs/golden_t1tend2z.md`), so the
-   baseline must also run on MI300X.
+4. **Error size.** rms(O−B/σ) is 1.8-2.1 in every band of smoke test 2, so
+   the NBAM error before inflation is smaller than the actual misfit. The
+   sqrt(N) inflation (3.06 on average) more than offsets this in Jo. If GPSRO
+   degrades the fit to ps or raobs, try `thinning_km` or larger errors; there
+   is no config key that scales the errors yet.
+5. **Next step.** Score the December 2025 experiments above. MI300X and H100
+   results differ slightly, so compare runs from the same GPU type.
 
 ## Testing
 
