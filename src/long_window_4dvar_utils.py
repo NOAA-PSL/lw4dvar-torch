@@ -1064,6 +1064,9 @@ def get_model(exp):
             device=exp.get('device', 'cuda'),
             state_scales=exp.get('jcm_state_scales'),
             step_hours=int(exp.get('jcm_step_hours', 6)),
+            radiation_h2o_hold=exp.get('jcm_radiation_h2o_hold'),
+            time_step_minutes=exp.get('jcm_time_step_minutes'),
+            checkpoint_model_steps=bool(exp.get('jcm_checkpoint_model_steps', True)),
         )
     raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast', or 'jcm')")
 

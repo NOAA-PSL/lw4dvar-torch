@@ -436,8 +436,9 @@ the same contract as `ngcm`.
 
 Keys: `jcm_era5_levels`, `jcm_era5_surface` (ERA5 on O96: ICs, SST, sea ice,
 z500 truth; read locally, no prefetch), optional `jcm_ic_dir` (ICs already on
-the model layers), `jcm_state_scales` and `jcm_step_hours` (solver step, 1, 2,
-3 or 6; default 6). Launcher `slurm/run_jcm.sh`, env
+the model layers), `jcm_state_scales`, `jcm_step_hours` (solver step, 1, 2,
+3 or 6; default 6), `jcm_radiation_h2o_hold`, `jcm_time_step_minutes` and
+`jcm_checkpoint_model_steps` (below). Launcher `slurm/run_jcm.sh`, env
 `jcm-torch`; test config `configs/config_test_jcm.yml`.
 
 ### Version
@@ -480,9 +481,9 @@ The humidity part grows in bursts at the steps that solve radiation (every
 2 h), and replaying those steps shows the radiation emulator alone does it.
 The backend therefore also stops the gradient of `nn_emulator_radiation` with
 respect to specific humidity (`_ignore_radiation_humidity`); its response to
-temperature is kept and the forward model is unchanged. It is not known
-whether the full radiation code has the same large derivative or only the
-emulator.
+temperature is kept and the forward model is unchanged. Only the emulator
+has the large derivative: with RRTMGP in its place the growth is gone
+(climate-analytics-lab/jax-gcm#1300).
 
 | direction | 24 h: gradient | 48 h: difference (eps 0.1 / 0.03) | without this cut | with it |
 |---|---|---|---|---|
@@ -498,6 +499,42 @@ steps, no jumps; directional values between -0.8 and +3.4), but its accuracy
 is unknown: finite differences do not converge there. Taking radiation out of
 the adjoint altogether also stops the growth but ruins the accuracy (+13.2
 against +3.8 at 24 h).
+
+**Alternative, `jcm_radiation_h2o_hold: 1.0e-8`.** The large derivative comes
+from the emulator's `h2o ** 0.25` input in nearly dry cells, whose slope jcm
+holds only below `GAS_HOLD` = 1e-12 kg/kg. This key raises that constant and
+keeps the humidity response instead of cutting it. 5-day directional values
+(cloud cut on in all three):
+
+| direction | hold 1e-12 | hold 1e-8 | humidity response cut |
+|---|---|---|---|
+| the forecast's own 6 h change | -532 | +3.46 | +3.40 |
+| random signs 1 | +577 | -0.07 | -0.35 |
+| random signs 2 | -2691 | +0.32 | +0.86 |
+| random signs 3 | +900 | -0.08 | -0.76 |
+| humidity only | +534 | +1.11 | +0.93 |
+
+`smoke_test_jcm.py gradient` over 24 h with it: +3.75 against +3.70. The cut
+is still the default.
+
+### Time step and speed
+
+`jcm_time_step_minutes` (default: the configuration's 12, the step jcm
+validates) and `jcm_checkpoint_model_steps: False`, which saves one forward run
+in backward but keeps about 17 GiB of residuals per model step of a solver
+step. At 12 min with a 1 h solver step that is an 85 GiB allocation and does
+not fit on a GH200.
+
+Global rms against ERA5 of forecasts from 2025-11-29T00 and 2026-06-15T00
+(mean of the two), 24 h gradient against differences (eps 0.1 / 0.03) along the
+forecast's own 6 h change, and time on a GH200:
+
+| step | z500 day 1 / 3 / 5 (m) | gradient | difference | 24 h forward / backward |
+|---|---|---|---|---|
+| 20 min | 11.1 / 28.2 / 51.5 | +5.83 | +5.80 / +5.97 | 1.7 / 18.3 s |
+| 30 min | 12.5 / 31.8 / 56.0 | +7.39 | +7.79 / +7.81 | 1.2 / 12.5 s |
+
+At 12 min a 4-day iteration takes 132 s. 30 min is for prototyping and tuning.
 
 ### State and control
 
@@ -572,5 +609,12 @@ variance beyond zonal wavenumber 20, while T changes by ~0.1 K).
 the change over the first solver step, so `config_test_jcm.yml` sets
 `jcm_step_hours: 1` (default 6). z is on the 13 pressure levels that
 `decode_state` derives from the layers: on the terrain-following layers z
-hardly responds to ps near the ground. Neither the 1 h step nor the penalty
-has been run with jcm yet, and the state scales are not settled.
+hardly responds to ps near the ground.
+
+Same case and settings with the 1 h step and `jc_z_weight: 20` (20 epochs, 59
+min on a GH200), global z500 rms, background -> analysis: 17.8 -> 17.7 m at
+0 h, 21.9 -> 21.5 at 12 h, 26.5 -> 24.2 at 24 h, 35.9 -> 27.8 at 48 h and
+64.7 -> 42.2 at 120 h, so the early damage is gone. u250 at 0 h is still worse
+(4.55 -> 4.83 m/s). The state scales are not settled: `log_surface_pressure` 30
+was a first guess to stop the cost from diverging at learn_rate 1e-3 with
+`jc_ps_weight: 32`.

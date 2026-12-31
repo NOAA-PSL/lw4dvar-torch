@@ -12,7 +12,8 @@
   sbatch slurm/run_jcm.sh backends/jcm/smoke_test_jcm.py TEST [T0] [STEPS]
 
 JCM_DEVICE=cpu runs on a CPU node (6 h forward ~1 min, gradient ~10 min on 48
-cores). ERA5 paths: JCM_ERA5_LEVELS, JCM_ERA5_SURFACE.
+cores). ERA5 paths: JCM_ERA5_LEVELS, JCM_ERA5_SURFACE. JCM_H2O_HOLD: the
+model's radiation_h2o_hold.
 """
 
 import datetime
@@ -271,5 +272,6 @@ if __name__ == "__main__":
              "gradient": (test_gradient, 1)}
     test, default = tests[sys.argv[1]]
     start = datetime.datetime.strptime(sys.argv[2] if len(sys.argv) > 2 else "2025-11-29T00", "%Y-%m-%dT%H")
-    test(jcm_model.JCMModel(LEVELS, SURFACE, device=DEVICE), start,
+    test(jcm_model.JCMModel(LEVELS, SURFACE, device=DEVICE,
+                          radiation_h2o_hold=os.environ.get("JCM_H2O_HOLD")), start,
          int(sys.argv[3]) if len(sys.argv) > 3 else default)

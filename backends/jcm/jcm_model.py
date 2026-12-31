@@ -30,6 +30,9 @@ closest relative is backends/ngcm/ngcm_model.py. What is specific to jcm:
   radiation call, > 100-fold in a day in single dry columns, and ruins a
   5-day gradient. Without radiation in the adjoint at all, the gradient
   stays bounded but is wrong after 24 h.
+  `radiation_h2o_hold` replaces this cut: the derivative is kept, and the
+  emulator's h2o ** 0.25 input is constant in it below that mixing ratio
+  (jcm's own 1e-12 is too low, jax-gcm issue 1300).
 - Needs a jcm with the bounded physics derivatives (jax-gcm `dev`,
   f67b2c16); release 3.1.0's gradient blows up. slurm/run_jcm.sh sets the path.
 
@@ -147,6 +150,9 @@ class JCMModel(forecast_model.LatentForecastModel):
         state_scales: "dict[str, float] | None" = None,
         configuration: str = CONFIGURATION,
         step_hours: int = 6,
+        radiation_h2o_hold: "float | None" = None,
+        time_step_minutes: "float | None" = None,
+        checkpoint_model_steps: bool = True,
     ):
         import jcm
         from jcm import configurations
@@ -157,9 +163,15 @@ class JCMModel(forecast_model.LatentForecastModel):
 
         self._ic, self._DateData, self._to_datetime, self._p0 = jcm_ic, DateData, to_datetime, float(p0)
         self._device = torch.device(device)
-        experiment = configurations.load(configuration, **{"run.start_time": "2000-01-01"})
+        overrides = {"run.start_time": "2000-01-01"}
+        if time_step_minutes is not None:   # default: the configuration's 12 min
+            overrides["run.time_step"] = time_step_minutes
+        experiment = configurations.load(configuration, **overrides)
         model = self._model = experiment.model
-        self._ignore_radiation_humidity(model)
+        if radiation_h2o_hold is None:
+            self._ignore_radiation_humidity(model)
+        else:
+            self._hold_radiation_humidity(model, float(radiation_h2o_hold))
         horizontal, vertical = model.coords.horizontal, model.coords.vertical
         self._lat1d = np.rad2deg(np.asarray(horizontal.latitudes))
         self._lon1d = np.rad2deg(np.asarray(horizontal.longitudes))
@@ -172,7 +184,12 @@ class JCMModel(forecast_model.LatentForecastModel):
         if step_hours * 3600 % self._dt:
             raise ValueError(f"jcm time step {self._dt} s does not divide {step_hours} h")
         self._nsub = step_hours * 3600 // self._dt
+        # False saves one forward run in backward but keeps the residuals of all _nsub
+        # model steps of a solver step at once, about 17 GiB each
+        self._checkpoint_model_steps = bool(checkpoint_model_steps)
         self._ckpt_id = f"jcm:{configuration}@{getattr(jcm, '__version__', '?')}"
+        if self._dt != 720:
+            self._ckpt_id += f":dt{self._dt}"
         # orography as the dycore sees it (truncated), m
         orography = np.asarray(horizontal.to_nodal(model.dycore._truncated_orography), "f8")
         self._phi_sfc = torch.as_tensor((GRAV * orography).T.reshape(-1).astype("f4"), device=self._device)
@@ -352,13 +369,30 @@ class JCMModel(forecast_model.LatentForecastModel):
                                       for k, v in state.tracers.items()})
 
     @staticmethod
-    def _ignore_radiation_humidity(model) -> None:
-        """Zero adjoint with respect to the emulated radiation's humidity input (values unchanged)."""
+    def _radiation_class(model):
         terms = [t for t in model.physics.terms if t.name == RADIATION_TERM]
         if len(terms) != 1:
             raise ValueError(f"expected one {RADIATION_TERM} physics term, found {len(terms)}: "
                              "the adjoint is only checked with emulated radiation")
-        cls = type(terms[0])
+        return type(terms[0])
+
+    @classmethod
+    def _hold_radiation_humidity(cls, model, hold: float) -> None:
+        """Raise the mixing ratio below which the emulator's gas inputs are constant in the derivative
+        (values unchanged). jcm uses one constant for h2o and o3; ozone is prescribed here."""
+        from jcm.physics.radiation import nn_emulator
+
+        if getattr(cls._radiation_class(model), "_lw4dvar_ignores_humidity", False):
+            raise ValueError("this process already built a jcm model that ignores radiation's humidity input")
+        if not nn_emulator.GAS_HOLD <= hold < 1e-6:
+            raise ValueError(f"radiation_h2o_hold {hold} is not between jcm's {nn_emulator.GAS_HOLD} and 1e-6 "
+                             "(stratospheric humidity is 2-4e-6)")
+        nn_emulator.GAS_HOLD = hold
+
+    @classmethod
+    def _ignore_radiation_humidity(cls_, model) -> None:
+        """Zero adjoint with respect to the emulated radiation's humidity input (values unchanged)."""
+        cls = cls_._radiation_class(model)
         if getattr(cls, "_lw4dvar_ignores_humidity", False):   # the class is patched once per process
             return
         compute = cls._compute_full
@@ -381,7 +415,11 @@ class JCMModel(forecast_model.LatentForecastModel):
             return self._pack(state, carry)
 
         def advance(constants, packed):
-            step = jax.checkpoint(lambda x, when: one_step(constants, x, when))
+            def step(x, when):
+                return one_step(constants, x, when)
+
+            if self._checkpoint_model_steps:
+                step = jax.checkpoint(step)
             return jax.lax.scan(lambda x, when: (step(x, when), None), packed, constants["when"])[0]
 
         def decode(constants, packed):
