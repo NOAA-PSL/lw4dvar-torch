@@ -184,8 +184,8 @@ class JCMModel(forecast_model.LatentForecastModel):
         if step_hours * 3600 % self._dt:
             raise ValueError(f"jcm time step {self._dt} s does not divide {step_hours} h")
         self._nsub = step_hours * 3600 // self._dt
-        # False saves one forward run in backward but keeps the residuals of all _nsub
-        # model steps of a solver step at once, about 17 GiB each
+        # False keeps the residuals of all _nsub model steps of a solver step at once,
+        # about 17 GiB each; no measurable speedup
         self._checkpoint_model_steps = bool(checkpoint_model_steps)
         self._ckpt_id = f"jcm:{configuration}@{getattr(jcm, '__version__', '?')}"
         if self._dt != 720:

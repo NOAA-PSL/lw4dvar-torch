@@ -520,10 +520,10 @@ is still the default.
 ### Time step and speed
 
 `jcm_time_step_minutes` (default: the configuration's 12, the step jcm
-validates) and `jcm_checkpoint_model_steps: False`, which saves one forward run
-in backward but keeps about 17 GiB of residuals per model step of a solver
-step. At 12 min with a 1 h solver step that is an 85 GiB allocation and does
-not fit on a GH200.
+validates). `jcm_checkpoint_model_steps: False` drops the checkpoint around each
+model step and keeps about 17 GiB of residuals per model step of a solver step.
+It gave no measurable speedup, so it can stay at the default (True). At 12 min
+with a 1 h solver step it is an 85 GiB allocation and does not fit on a GH200.
 
 Global rms against ERA5 of forecasts from 2025-11-29T00 and 2026-06-15T00
 (mean of the two), 24 h gradient against differences (eps 0.1 / 0.03) along the
@@ -618,3 +618,44 @@ min on a GH200), global z500 rms, background -> analysis: 17.8 -> 17.7 m at
 (4.55 -> 4.83 m/s). The state scales are not settled: `log_surface_pressure` 30
 was a first guess to stop the cost from diverging at learn_rate 1e-3 with
 `jc_ps_weight: 32`.
+
+### 4-day window with radiosondes: learning rate (2026-12-31, prototype)
+
+Settings of `configs/config_test_jcm_4d_raobs.yml`: surface pressure and
+radiosondes, 30-min model step, `jc_z_weight: 20` over the first hour, 50
+iterations, state scales ps 30 and temperature 0.2, `jcm_radiation_h2o_hold:
+1.0e-8`. Run on a GH200 (about 47 min) with an experimental dinosaur
+(six open neuralgcm/dinosaur PRs between 161 and 168 and one further commit; `DINOSAUR_ROOT` in
+`run_jcm.sh`), not the released one. One case, window start 2015-01-01T00,
+background a 48 h forecast from ERA5.
+
+Global rms against ERA5. The learning rate is constant after the 10-iteration
+warmup, or falls to a tenth by iteration 50 ("falling", `end_factor: 0.1`):
+
+| | background | 1e-4 | 5e-4 | 1e-3 | 2e-3 | falling 1e-3 | falling 2e-3 |
+|---|---|---|---|---|---|---|---|
+| z500, 0 h (m) | 22.9 | 22.4 | 20.9 | 20.5 | 20.5 | 20.9 | 20.6 |
+| z500, 48 h | 38.0 | 27.1 | 21.7 | 20.2 | 18.3 | 21.5 | 19.6 |
+| z500, 96 h | 60.5 | 36.1 | 27.0 | 24.7 | 22.7 | 27.1 | 24.3 |
+| u250, 0 h (m/s) | 4.94 | 5.02 | 4.98 | 5.08 | 5.43 | 5.03 | 5.29 |
+| u250, 96 h | 11.9 | 8.3 | 6.8 | 6.5 | 6.2 | 6.8 | 6.4 |
+
+Forecasts continued past the window (z500 in m, mean of 4 repeats; the last
+column starts from ERA5 at day 4):
+
+| day | background | 1e-3 | 2e-3 | falling 1e-3 | falling 2e-3 | ERA5 at day 4 |
+|---|---|---|---|---|---|---|
+| 5 | 79.1 | 33.0 | 29.9 | 34.2 | 32.0 | 12.3 |
+| 7 | 86.6 | 54.7 | 52.0 | 55.8 | 55.5 | 30.4 |
+| 10 | 95.3 | 79.5 | 79.7 | 85.7 | 79.1 | 58.3 |
+
+- The config uses the falling 2e-3: its cost decreases steadily, where the
+  constant rates from 1e-3 up jump between iterations. Constant 2e-3 scores
+  2-3 m better on days 5 to 7.
+- u250 at 0 h is worse than the background's in every run shown, and
+  the surface pressure of the analysis still changes by 1.7 hPa rms in the
+  second hour (background 0.4). The start of the window is not balanced yet.
+- Runs do not repeat exactly on a GPU: backgrounds of identical runs differ by
+  about 4 m rms in z500 at 96 h. Repeated forecasts from one analysis score
+  within 0.5 m of each other to day 7, and within 1-2 m at days 9 and 10.
+- SST and sea ice are ERA5's through the window and the forecast.

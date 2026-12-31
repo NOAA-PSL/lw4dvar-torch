@@ -24,6 +24,8 @@ JCM_ROOT=${JCM_ROOT:-/scratch4/BMC/gsienkf/whitaker/jcm-golden-ic}
 export PATH=${ENV}/bin:${PATH}
 export PYTHONNOUSERSITE=1
 export PYTHONPATH=${JCM_ROOT}/jax-gcm-dev:${JCM_ROOT}/dev-deps
+# DINOSAUR_ROOT (optional): a dinosaur checkout to use instead of the env's
+if [[ -n "${DINOSAUR_ROOT:-}" ]]; then export PYTHONPATH=${DINOSAUR_ROOT}:${PYTHONPATH}; fi
 # the emulator weights and boundary conditions, cached from a login node
 export HF_HOME=${JCM_ROOT}/hf HF_HUB_OFFLINE=1
 # one cache directory per job: concurrent jobs must not share it

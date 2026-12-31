@@ -627,6 +627,11 @@ exp:
   # jcm_state_scales default {vorticity: 6857, divergence: 6857,
   # hybrid_specific_humidity: 1e5}, as for ngcm. jcm_step_hours (1, 2, 3 or 6,
   # default 6): the solver step; use 1 with jc_z_weight.
+  # jcm_time_step_minutes (default: the configuration's 12): the model step;
+  # 30 for prototyping and tuning. jcm_radiation_h2o_hold (default: unset, the
+  # gradient ignores the radiation emulator's humidity input): 1.0e-8 keeps
+  # that response instead. jcm_checkpoint_model_steps (default True): False
+  # keeps ~17 GiB of residuals per model step, no measurable speedup.
   # Official NeuralGCM (JAX, run_ngcm.sh, model_backend: neuralgcm;
   # integrate_jax_backend.md): a PressureLevelModel pickle and the per-time
   # ERA5 input netCDFs (ICs, forcings, verification); ps_operator must be
