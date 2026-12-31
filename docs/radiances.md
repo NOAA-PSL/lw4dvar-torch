@@ -80,7 +80,8 @@ radianced; compute nodes have no internet, so both must already be on disk:
   against the release manifest's sha256 with radianced's `scripts/lw4dvar_release.py fetch` (radianced
   `docs/lw4dvar_release.md`);
 - obs files: radianced's `scripts/build_lw4dvar_obs.py --sensor atms|amsua|iasi --start ... --end ...` from the GSI
-  replay diag files (schema in radianced `docs/lw4dvar_obs_schema.md`).
+  replay diag files, or `scripts/build_nnja_obs.py` from the NNJA archive, without a GSI run (schema in radianced
+  `docs/lw4dvar_obs_schema.md`).
 
 The release decoders read the 37-level AIFS variables, and their tables were fitted for them; they are the decoders
 for the T2 model (`configs/config_test_aifs_t1tend2z.yml`). `configs/config.yml.template` documents every key under
@@ -183,7 +184,23 @@ The manifest of a release adds what the bundle does not carry: sha256, training 
 
 From mid-2025 the obs files come straight from the NNJA archive (radianced `scripts/build_nnja_obs.py`): raw brightness
 temperatures without GSI's QC. Two screens (`src/radiance_screen.py`) take its place. Both are set from the background
-at the first evaluation of a window and then held fixed.
+at the first evaluation of a window and then held fixed. The decoders and their error tables were still trained on GSI's
+ncdiag files; radianced `docs/ncdiag_dependence.md` lists what is left.
+
+**January 2015, NNJA against replay obs.** Same decoders, tables, channels and `varbc` as `rad_varbc`, 124 cycles; only the
+ATMS and IASI obs change, and IASI uses `cloud_check`. RMSE against ERA5; "kept" is the share of `rad_varbc`'s global gain
+over no radiances.
+
+| ATMS and IASI obs | z500 GL (m) | kept, z500 | kept, 7 fields | z500 NH | z500 tropics | z500 SH |
+| --- | --- | --- | --- | --- | --- | --- |
+| replay (`rad_varbc`) | 4.995 | | | | | |
+| NNJA, the replay's surface labels | 5.064 | 97% | 93-98% | +0.5% | −1.5% | +3.5% |
+| NNJA, ERA5's labels | 5.035 | 98% | 95-102% | +0.2% | −1.6% | +2.6% |
+| the same with `surface_check` | 5.094 | 95% | 94-99% | +1.2% | −1.4% | +4.3% |
+
+The regional columns are the change from `rad_varbc`; the 7 fields are z500, t850, t250, q850, u250, v250 and sp. With
+ERA5's labels the z500 bias in the SH goes from −1.0 to −1.7 m. `surface_check` did not help here, so
+`configs/config_aifs_t1tend2z_nnja2026.yml` leaves it off.
 
 **`surface_check`.** The file's surface labels come from ERA5's ice, which can differ from the real ice and from the
 model's. An ob is used only if all agree:
@@ -213,19 +230,8 @@ On 2022 pairs, with the 2015-2016 raw decoders and such a bias fitted on half of
 AMSU-A MetOp-C (read as MetOp-B) fit the other half as well as their twins, channel by channel. With one bias for both
 twins, up to 0.16 K (ATMS 7) and 0.24 K (AMSU-A 12) stay in the departures.
 
-*Keys to change for 2026* in `configs/config_test_aifs_t1tend2z_radiances_varbc.yml`, with the 2015-2016 raw decoders:
-
-```yaml
-    atms:
-      path: '/scratch4/BMC/gsienkf/Sergey.Frolov/obs/atms_2026_screened'
-      sat_alias: {1: 0}
-      surface_check: True
-    amsua:       # the config's decoder expects GSI-corrected Tb; these files hold raw Tb
-      path: '/scratch4/BMC/gsienkf/Sergey.Frolov/obs/amsua_2026_screened'
-      bundle: '/scratch4/BMC/gsienkf/Sergey.Frolov/atms/outputs/amsua_a1q70raw_1516_s1_jacall10/amsua_twohead_t1rawjac_s1.pt'
-      sat_alias: {5: 4}
-      surface_check: True
-```
+*Configuration for December 2025 to February 2026:* `configs/config_aifs_t1tend2z_nnja2026.yml`. IASI MetOp-C has not had
+the test above.
 
 ## Error model and bias correction
 
