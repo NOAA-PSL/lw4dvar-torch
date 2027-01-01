@@ -1,18 +1,21 @@
-# Parquet observations: surface pressure (ps), radiosondes (raobs) and aircraft
+# Parquet observations: surface pressure (ps), radiosondes (raobs), aircraft and GPSRO
 
 Covers three observation types read from normalized PREPBUFR parquet
 archives -- surface pressure and radiosonde (temperature/wind/humidity)
 profiles from the main archive, and aircraft (temperature/wind/humidity)
-from the separate `acft_profiles` archive (see "Aircraft" below). The
-config schema and the `exp.observations` loading mechanism (see "Config
-schema" below) are the same ones a future parquet-backed observation type
-(AMV, GPSRO, ...) would extend.
+from the separate `acft_profiles` archive (see "Aircraft" below), plus
+GPSRO bending angles from the `gpsro_parquet` archive (see "GPSRO"
+below). The config schema and the `exp.observations` loading mechanism
+(see "Config schema" below) are the same ones a future parquet-backed
+observation type (AMV, ...) would extend.
 
 Read this when working on: the ps-obs parquet reader (`src/psobs_parquet.py`),
 the radiosonde (raobs) parquet reader (`src/raobs_parquet.py`), the aircraft
 reader (`src/aircraft_parquet.py`), their shared
-`src/prepbufr_parquet_common.py`, `get_psobs`/`get_raobs`/`get_aircraft`, the
-`exp.observations.psobs.*`/`.raobs.*`/`.aircraft.*` config schema (or
+`src/prepbufr_parquet_common.py`, the GPSRO reader and forward operator
+(`src/gpsro_parquet.py`, `src/gpsro_operator.py`),
+`get_psobs`/`get_raobs`/`get_aircraft`/`get_gpsro`, the
+`exp.observations.psobs.*`/`.raobs.*`/`.aircraft.*`/`.gpsro.*` config schema (or
 adding a new observation type to `exp.observations`), the mini-ACE2 CI
 fixture's synthetic obs, or the `pyarrow` dependency this introduces.
 
@@ -1133,6 +1136,339 @@ tuning. Configs and launchers are local (gitignored `configs/config*longcyc*.yml
    float16, or an option to skip the file); an aircraft fixture in the
    mini-ACE2 test (`tests/make_fixtures.py`).
 
+## GPSRO (`observations.gpsro`, `src/gpsro_parquet.py`, `src/gpsro_operator.py`)
+
+How GNSS radio-occultation bending angles enter the 4D-Var cost: the reader
+(`src/gpsro_parquet.py`), the forward operator and its background QC
+(`src/gpsro_operator.py`), and the wiring in `src/long_window_4dvar_utils.py`
+(`get_gpsro`, `_compute_gpsro_observation_diagnostics_at_time`,
+`save_gpsro_diagnostics`). Config: `exp.observations.gpsro` (all keys and
+defaults are listed in `configs/config.yml.template`). Current state, as the rest of this doc.
+
+The reference is the GDAS JEDI setup: GDASApp `gnssro*.yaml.j2` (filters),
+UFO `GnssroBndNBAM` (operator, super-refraction and model-level checks),
+`BackgroundCheckRONBAM` and `ROobserror` NBAM (errors), and
+`bufr2ioda_gnssro.py` (the QFRO-to-qualityFlags mapping). Deviations are
+listed at the end.
+
+### Archive and read-time QC
+
+The archive is `gpsro_parquet`, one file per GDAS cycle:
+`<path>/year=YYYY/month=MM/day=DD/gdas.YYYYMMDD.tHHz.gpsro.parquet`.
+
+- **Rows read.** Only `is_canonical_neutral_bending_angle` rows from the
+  configured satellites (`satellites` plus `monitor_satellites`). The reader
+  covers every cycle file that overlaps the window ± tolerance ± 3 h. A
+  missing file gives a warning; no file at all is an error.
+- **Slot assignment.** Whole profiles go to the nearest obs slot by the
+  profile's first time, within `time_tolerance_hours` (default dt_obs/2).
+  A profile that appears in two cycle files is used once.
+- **Checks, in GDASApp order.** Each failing observation is dropped and
+  counted under a bit name in the log:
+  - invalid values or geometry;
+  - PCCF 0 for `pccf_satellites`, using the profile-level PCCF;
+  - QFRO & `qfro_reject_mask` (default 3072, bits 5 and 6, the mapping in
+    `bufr2ioda_gnssro.py`) for the EUMETSAT-processed `qfro_satellites`.
+    If PCCF or QFRO is missing, the profile is rejected for the listed
+    satellites;
+  - the impact-height Domain Check (0-55.0001 km);
+  - the per-satellite limits: 265-269 at most 45.0001 km, MetOp 3-5 at least
+    8.0001 km;
+  - bending angle above 0.1 rad;
+  - repeated impact parameters within a profile;
+  - optional thinning (`thinning_km`, off by default: with 37 model levels
+    the operator resolves the whole profile, and per-slot checkpointing makes
+    the full data set affordable).
+- **Impact height.** Impact parameter minus earth radius of curvature minus
+  geoid undulation. The operator's radius base is curvature plus geoid.
+- **Obs error.** ROobserror NBAM: 0.001/|exp(a + b·h + c·h²)|, where h is the
+  impact parameter minus curvature in km (no geoid, as in UFO). There are
+  separate fits for each satellite group (EUMETSAT, COSMIC-2 plus commercial,
+  other), for |lat| > 40 or ≤ 40, and for each height band. The coefficients
+  are in `gpsro_parquet.nbam_error_rad`. The archive's own
+  `bending_angle_error_rad` is not used. Sample values before inflation, in
+  microradians, at latitude 0° / 60°:
+
+  | h | EUMETSAT | COSMIC-2, commercial | Other |
+  |---|---|---|---|
+  | 8 km | 100 / 52 | 190 / 87 | 144 / 64 |
+  | 10 km | 53 / 38 | 97 / 80 | 68 / 43 |
+  | 20 km | 19 / 7.5 | 32 / 15 | 13 / 5.7 |
+  | 30 km | 2.6 / 1.6 | 5.3 / 3.8 | 1.6 / 1.1 |
+  | 40 km | 0.68 / 0.54 | 1.9 / 1.7 | 0.52 / 0.48 |
+
+### Forward operator
+
+- **Levels.** Every model pressure level is used, bottom to top. `get_gpsro`
+  reorders t, z and q whatever order the backend gives. q above the
+  backend's moisture levels is zero; T1 has q on 1000-70 hPa only.
+- **Refractivity.** Rüeger 2002 constants by default, the same formula as
+  NBAM use_compress 1: N = a(P−e)/T + b·e/T² + c·e/T. Bevis 1994 and ROPP
+  constants are selectable.
+- **Heights.** From the model's own geopotential z, converted to geometric
+  height with latitude-dependent gravity and effective radius. A check showed
+  T1's z is as hydrostatically consistent with its t and q as ERA5's.
+- **Integral.** The refractional radius x = n·r. The Abel integral uses the
+  exponential layer between each pair of levels; above the top, an
+  exponential extrapolation from the top layer is used. For an exponential
+  profile it reproduces the closed form exactly; this is tested.
+- **Masked columns.** Columns that are not simulated (invalid, below the
+  model levels, too high) are replaced by a standard exponential column. This
+  keeps gradients finite, and their H(x) is never used.
+- **Checkpointing.** On by default (`checkpoint`). Each slot's operator is
+  checkpointed, so peak memory stays about 1.5 GiB whatever the number of
+  slots. Without it, a slot holds about 1.2 GiB (about 176k obs). On MI300X,
+  forward plus backward takes about 0.02 s per slot.
+
+### Background-dependent QC
+
+All of these checks are recomputed without gradient at each evaluation.
+`qc_flag` records them per observation (bit masks in
+`gpsro_parquet.QC_FLAG_MASKS`).
+
+- **Model-level check.** This is NBAM ModelsigLevelcheck. sIndx is the
+  fractional 1-based level index of the impact parameter in the column's x.
+  Obs below `min_model_level` (3) are rejected. The count starts at the first
+  level above the model's surface pressure, since pressure levels can lie
+  underground.
+- **Top limit.** Obs more than `top_extrapolation_m` (10 km) above the top
+  level are rejected. NBAM rejects everything above the top, but T1's top is
+  about 48 km and the data reach 55 km. An earlier check against ERA5 found a
+  median O−B within ±1% at 48-55 km.
+- **Super-refraction.** The NBAM SR checks (`super_refraction`, `sr_steps`):
+  - **Step 1.** For obs less than 5 km above the model surface, find the
+    highest layer in the lower half of the levels (counted from the surface,
+    as above) with |dN/dz| ≥ 0.75·157 N/km. Reject the obs if its impact
+    parameter is at or below x 5 levels above that layer.
+  - **Step 2.** In each profile, take the largest bending angle among obs
+    that are below 5 km, have a bending angle of at least 0.03, and lie in a
+    column with a layer of |dN/dz| ≥ 0.5·157. Reject obs below 5 km that have
+    that bending angle or sit at or below its impact parameter.
+- **Background Check RONBAM** (`bg_check`). Reject if |y − H(x)| > y·cutoff.
+  The cutoff is UFO's function of impact height, latitude and the background
+  virtual temperature at sIndx, with the COSMIC-2/commercial and other-satellite
+  scalings.
+- **RONBAMErrInflate** (`error_inflation`). The error is multiplied by
+  sqrt(N), where N is the number of QC-passing obs in the same profile and
+  model layer. The obs of one layer then weigh about as much as one ob. N
+  depends on the model's levels: with 37 levels it is larger than with
+  GDAS's 127, so each ob is inflated more.
+- **Error scale** (`error_scale`, default 1). A tuning factor on every GPSRO
+  error, after the inflation; not in GDASApp. It changes only the Jo weight
+  (2 gives a quarter of it): RONBAM's cutoff does not use the error, so at a
+  given state the QC is the same.
+- **Frozen QC.** `frozen_qc: false` is the default: the decisions and
+  inflation are reevaluated at every iteration, without gradient. With
+  `frozen_qc: true`, the background decisions and inflations are kept for
+  the whole minimization.
+- **Monitored satellites.** Satellites in `monitor_satellites` (default 768,
+  which no GDASApp gnssro file lists; `null` = none) get the same simulation and QC, but no Jo weight
+  (`assimilated` is false).
+
+### Diagnostics
+
+`<date>_gpsro_diagnostics_<window>h<suffix>_<n>it.nc` has dims
+(time, obs_slot). It holds:
+
+- position, impact height, geoid, satellite, record and profile_id, and the
+  profile's time offset;
+- observation, H(x_b), H(x_a), O−B and O−A;
+- the NBAM error and the background-inflated error (with `error_scale`);
+- the QC bit masks at the background and the analysis;
+- the background model layer;
+- used, analysis-used, QC-pass and monitored flags.
+
+The background H(x) is the one computed in `compute_optimal`, cached in
+`gpsro_traj['background_hx']`. The cost history records `all_loss_gpsro`.
+
+### Deviations from GDAS
+
+- **Forward integral.** NBAM's trapezoidal quadrature on the transformed grid
+  is replaced by the exponential-layer Abel integral of the earlier
+  `add-amv-gpsro` operator. The model-level, SR and RONBAM logic follows NBAM
+  on the same x and N columns.
+- **Top.** Exponential extrapolation up to 10 km above the model top, instead
+  of a hard rejection (see above).
+- **Level counting.** On pressure levels, level counts start from the first
+  level above the surface, and the surface height comes from z interpolated
+  in ln p to the model's surface pressure.
+- **Extra read-time checks.** Bending angles above 0.1 rad and repeated
+  impact parameters are rejected. Neither is in GDASApp; both protect the
+  operator against archive glitches.
+- **Not simulated.** Obs that fail read-time checks are dropped and not
+  stored. GDAS keeps them with a QC flag.
+
+### GPSRO: validation status and remaining work
+
+**Smoke test (2026-12-22, job 29850035, MI300X).**
+- **Setup.** The golden T1-TEND2Z `ps` config
+  (`configs/config_golden_aifs_t1tend2z_ps.yml`) plus `observations.gpsro`
+  with `impact_height_range_km: [8., 55.0001]`. Two cycles from
+  2025-12-01T00 (120 h window, 6-hourly obs slots, 50 iterations). The
+  config is untracked: `configs/config_smoke_gpsro_t1tend2z_ps_gpsro.yml`;
+  output is in `output/gpsro_smoke_aifs_t1tend2z_ps_gpsro_2cyc/`.
+- **Runtime.** It ran without errors in 18:55, versus about 13 min for two
+  cycles without GPSRO.
+  - About 5 s per iteration, with checkpointing on.
+  - The archive read takes about 1.5-2 min per window, which is most of
+    the added time.
+- **Data volume, cycle 1.**
+  - Read-time: 25.4 M canonical bending angles in the window, 15.8 M kept.
+    That is 0.68-0.83 M per 6 h slot and about 93k profiles. The 2025-11-30
+    18z file is missing from the archive; this only gives a warning.
+  - Background QC:
+    - 13.5 M pass and 11.9 M are assimilated; the difference is satellite
+      768, monitored only;
+    - RONBAM rejects 1.42 M (9%);
+    - 0.90 M are column-invalid (see the open issue below);
+    - about 2k are more than 10 km above the top;
+    - none are rejected by super-refraction, as expected with the 8 km
+      floor.
+  - Mean RONBAMErrInflate factor: 3.06, since all obs are used, about 9
+    per profile and model layer.
+- **Cost.** In cycle 1 the total fell from 5.78 M to 4.51 M; in cycle 2,
+  from 4.54 M to 4.31 M. GPSRO Jo is about 90% of the total, roughly 270k
+  per slot vs about 25k for ps. The weight relative to ps is to be decided
+  before the baseline comparison.
+- **Fit, cycle 1, obs used at both background and analysis.** Relative
+  mean O−B is within ±0.4% from 8 to 48 km and −1.0% at 48-55 km.
+
+  | Impact height | Relative std, O−B → O−A | rms(O−B/σ) → rms(O−A/σ) |
+  |---|---|---|
+  | 8-40 km | 1.65-1.97% → 1.52-1.84% | 1.65-2.00 → 1.51-1.64 |
+  | 40-48 km | 3.6% → 3.5% | 2.02 → 1.94 |
+  | 48-55 km | 6.7% → 6.6% | 2.15 → 2.13 |
+
+  σ is the NBAM error before inflation. The analysis fits better in every
+  band.
+
+**Smoke test 2 (2026-12-23, job 29852362, MI300X), after the duct fix.**
+- **Setup.** Same as the first, with its own exp_name:
+  `configs/config_smoke2_gpsro_t1tend2z_ps_gpsro.yml`, output in
+  `output/gpsro_smoke2_aifs_t1tend2z_ps_gpsro_2cyc/`. It ran without errors
+  in 18:36.
+- **Cycle 1 background QC.**
+  - No columns are invalid (903,597 obs before), and no obs are flagged
+    `below_duct`.
+  - 14.32 M obs pass (13.49 M before) and 12.60 M are assimilated (11.85 M
+    before).
+  - RONBAM rejects 1.50 M (1.42 M before), since more profiles reach that
+    check.
+- **Cycle 2.** 14.61 M pass and 12.86 M are assimilated.
+- **Cost.** Cycle 1 fell from 6.01 M to 4.70 M; cycle 2 from 4.74 M to 4.49 M.
+- **Fit, cycle 1.** 11.90 M obs are used at both background and analysis,
+  against 11.02 M before. In the tropics this is 6.31 M against 5.55 M.
+
+  | Impact height | Relative std, O−B → O−A | rms(O−B/σ) → rms(O−A/σ) |
+  |---|---|---|
+  | 8-40 km | 1.82% → 1.66% | 1.77 → 1.56 |
+  | 40-48 km | 3.58% → 3.48% | 2.00 → 1.91 |
+  | 48-55 km | 6.61% → 6.56% | 2.11 → 2.09 |
+
+  The mean is unchanged (−0.1% to −1.0%). The fit statistics match the
+  first run, so the recovered tropical profiles fit like the rest.
+
+**Smoke test 3 (2026-12-30, job 30847766, MI300X), after merging main
+(`ac33261`).**
+- **Setup.** Same as smoke test 2, with its own exp_name:
+  `configs/config_smoke3_gpsro_t1tend2z_ps_gpsro.yml` (untracked). It ran
+  without errors in 17:07.
+- **Result.** Identical to smoke test 2 in both cycles: the total, ps and
+  GPSRO cost at all 50 iterations, the logged GPSRO read-time and background
+  QC counts, the z500 errors, and every variable of the `optimal_inputs` and
+  ps diagnostics files. The GPSRO diagnostics files were not compared value
+  by value.
+- **Golden check.** On the same commit, `ps`, `all`, `wc` and `wc_ps` match
+  their MI300X golden files (job 30847767). None of them includes GPSRO.
+
+**December 2025 experiments (2026-12-31 to 2027-01-01).** 6-hourly cycles
+from 2025-12-01T00, 120 h window; 124 cycles (to 12-31T18), except B with 56
+(to 12-14T18). GPSRO runs use `impact_height_range_km: [8., 55.0001]` (B:
+`[8., 30.]`), live QC, no thinning and the default satellites. Configs are
+untracked, `configs/config_<exp_name>.yml`.
+
+| | Obs | GPU | Job | exp_name |
+|---|---|---|---|---|
+| 1 | ps + raobs | MI300X | 30857719 | `dec2025_aifs37-t1-5d_6h_100it-obsint-1hour-ps_raobs` |
+| 2 | ps + raobs + GPSRO | MI300X | 30857720 | `dec2025_aifs37-t1-5d_6h_100it-obsint-1hour-ps_raobs_gpsro` |
+| B | as 2, GPSRO 8-30 km | MI300X | 30964579 | `dec2025_aifs37-t1-5d_6h_100it-obsint-1hour-ps_raobs_gpsro-8to30km` |
+| 3a | ps + raobs + GPSRO | H100 | 30857792 | `dec2025_golden_aifs_t1tend2z-ps_raobs_gpsro-h100` |
+| 3b | ps + raobs + GPSRO | MI300X | 30857721 | `dec2025_golden_aifs_t1tend2z-ps_raobs_gpsro` |
+| 4 | ps + raobs | MI300X | 30870485 | `dec2025_golden_aifs_t1tend2z-ps_raobs` |
+
+- **1, 2 and B** use the aifs37-t1 acftexp10 settings (T1 checkpoint, 1-hourly
+  obs slots, 100 iterations) with the 2025 obs archives and the 2024-2026
+  extension zarrs. 1 and 2 differ only in `gpsro.enabled`.
+- **3a, 3b and 4** are the golden `all` reference config
+  (`configs/config_golden_aifs_t1tend2z_all.yml`: T1-TEND2Z, 6-hourly slots,
+  50 iterations), 3a and 3b with GPSRO added. The H100 run without GPSRO is
+  the `all` reference run (`docs/golden_t1tend2z.md`, "Baseline"), made with
+  an earlier version of the code.
+- **Scores.** `diagnostics/score_cycling.py` and `compare_scores.py`; output
+  in `output/scores_dec2025/`. ERA5 also assimilates GPSRO, so it is not fully
+  independent.
+
+Change in analysis-minus-ERA5 rmse when GPSRO is added, in % (negative is
+better; * = the 95% block-bootstrap interval excludes zero):
+
+| Field | Region | 2 vs 1 | 3b vs 4 (MI300X) | 3a vs reference (H100) |
+|---|---|---|---|---|
+| z500 | GL | -0.8 | +9.7* | +13.9* |
+| z500 | NH | -2.6* | +20.5* | +20.5* |
+| z500 | TR | +14.8* | +37.9* | +37.1* |
+| z500 | SH | -4.0 | -1.3 | +5.2* |
+| T 250 hPa | GL | -25.4* | -21.6* | -21.3* |
+| u 250 hPa | GL | -24.2* | -19.8* | -19.7* |
+| Surface pressure | GL | -3.3* | -6.8* | -5.7* |
+| z500 bias (m), without → with | GL | +0.6 → -3.8 | -0.6 → -5.5 | -0.6 → -5.5 |
+
+- **Upper levels.** Large, consistent gains in T and wind with both setups.
+- **z500 is too low with GPSRO**, in every region and with both setups. In 3b
+  the degradation is this bias: with the mean bias removed, the global
+  rmse is 5.87 m with GPSRO and 7.32 m without.
+- **Fit to the other obs.** The ps O−B rms at +6 h rises from 0.933 to 0.947 hPa
+  (2 vs 1) and from 1.023 to 1.069 hPa (3b vs 4). Most raob levels also fit
+  slightly worse in 2, and more clearly worse in 3b.
+- **B (8-30 km).** Over the same 56 cycles the global z500 bias is -3.4 m,
+  against -3.5 m in 2, and the 250 hPa gains are the same. Data above 30 km
+  are not the main cause of the bias.
+- **GPU type.** 3a and 3b agree. Without GPSRO, 4 and the H100 reference differ
+  by 4% in global z500 rmse (6.7% in the SH), so smaller z500 changes between
+  GPU types mean little.
+
+**Open issues.**
+1. **Fixed (`97e4a7f`): column validity rejected whole profiles at a
+   boundary-layer duct.**
+   - What happened: `column_validity` required the refractional radius
+     x = n·r to grow across every layer above the surface. A tropical
+     boundary-layer duct (dN/dz below −157 N/km) therefore rejected every obs
+     in the profile, up to 55 km.
+   - How often: 6.7% of the first run's analysis columns, 10.9% in the
+     tropics, always in a layer between 1000 and 825 hPa.
+   - The fix: `gpsro_operator.duct_floor_m` gives the lowest impact height a
+     column can simulate, which is the running maximum of x up to the duct's
+     upper level. Only rays below it are rejected (QC bit `below_duct`).
+     Every layer below lies wholly under such a ray, so the Abel integral
+     above the floor is unchanged. The level search uses the running
+     maximum of x.
+   - On that analysis the floors are at most 3.6 km impact height, so with
+     the 8 km lower limit no obs are lost.
+2. **Diagnostics size.** About 2.45 GB per cycle (21 slots × 0.83 M obs).
+   Options: used obs only, float16, or a switch to skip the file.
+3. **Jo balance.** GPSRO is about 90% of the total cost (roughly 270k per slot
+   vs about 25k for ps, after the 3.06× mean inflation). Its weight relative
+   to ps and raobs is not settled; both fit worse with GPSRO in the December
+   2025 runs.
+4. **Error size.** rms(O−B/σ) is 1.8-2.1 in every band of smoke test 2, so
+   the NBAM error before inflation is smaller than the actual misfit. The
+   sqrt(N) inflation (3.06 on average) more than offsets this in Jo. If GPSRO
+   degrades the fit to ps or raobs, try `thinning_km` or larger errors
+   (`error_scale`).
+5. **Low z500 bias.** GPSRO makes z500 3-6 m too low on average (December 2025
+   runs above); the cause is not known. Next steps: the O−B and O−A bias by
+   impact height and latitude from the existing diagnostics, and a two-week run
+   with larger GPSRO errors.
+
 ## Testing
 
 - `tests/unit/test_psobs_parquet.py` / `tests/unit/test_raobs_parquet.py`:
@@ -1154,6 +1490,16 @@ tuning. Configs and launchers are local (gitignored `configs/config*longcyc*.yml
 - VarBC: `tests/unit/test_aircraft_bias.py` and the bias tests in the
   files above, plus `tests/golden/test_aircraft_toy_run.py` -- listed under
   "Aircraft temperature bias correction".
+- GPSRO: `tests/unit/test_gpsro_operator.py` covers the Abel integral
+  against the exponential closed form, refractivity against NBAM, spot
+  values of the NBAM error and the RONBAM cutoff, inflation counts, the
+  model-level and SR step 1 and 2 checks, and finite gradients through
+  masked columns. `tests/unit/test_gpsro_parquet.py` covers the reader on a
+  synthetic archive (PCCF, QFRO, domain limits, duplicates, slot assignment,
+  monitored satellites, missing files, thinning), `get_gpsro` level
+  reordering, the operator's QC on its own simulated bending angles, RONBAM
+  rejection and frozen QC, checkpointed vs plain gradients, and config
+  defaults and errors.
 - `tests/ace2/test_ace2_mini.py` (`make check-ace2`): the real solver
   end to end against a synthetic parquet archive (`tests/make_fixtures.py`),
   both psobs and raobs (temperature/u/v) enabled.
