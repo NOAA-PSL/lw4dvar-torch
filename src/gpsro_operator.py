@@ -355,6 +355,9 @@ def nbam_screen(refractivity, height_m, refractional_height_m, impact_height_m, 
         # the running maximum keeps the search coordinate non-decreasing below
         # a duct; above duct_floor_m (the only rays simulated) it is x itself
         sindex = fractional_level_index(impact_height_m, torch.cummax(refractional_height_m, dim=-1).values)
+        # a non-finite column (rejected by column_validity) has no index: put
+        # it below the model levels, so that the gathers below stay in range
+        sindex = torch.where(torch.isfinite(sindex), sindex, torch.zeros_like(sindex))
         below = sindex < (n_below_surface + int(min_model_level)).to(sindex.dtype)
         above = impact_height_m > refractional_height_m[:, -1] + float(top_extrapolation_m)
         layer = torch.clamp(torch.floor(sindex), 1, n_levels).to(torch.int64)

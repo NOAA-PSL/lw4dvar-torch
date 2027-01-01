@@ -497,7 +497,7 @@ exp:
       # (year=/month=/day=/gdas.YYYYMMDD.tHHz.gpsro.parquet).
       path: './gpsro_parquet'
       #satellites: null           # null = GDASApp's list (MetOp, COSMIC-2, commercial 265-269, ...)
-      #monitor_satellites: [768]  # simulated and written to the diagnostics, no Jo weight
+      #monitor_satellites: [768]  # simulated and written to the diagnostics, no Jo weight; null = none
       #time_tolerance_hours: null # default dt_obs/2; whole profiles go to the nearest obs slot
       #impact_height_range_km: [0., 55.0001]   # GDASApp Domain Check (impact height, geoid removed)
       #satellite_height_limits_km: null  # null = GDASApp's: 265-269 max 45.0001, 3-5 min 8.0001; {} = none

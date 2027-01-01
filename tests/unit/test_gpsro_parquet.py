@@ -266,6 +266,41 @@ def test_config_defaults_and_errors(tmp_path):
     assert op.DEFAULT_REFRACTIVITY_CONSTANTS == exp['gpsro_refractivity_constants'] == 'rueger2002'
 
 
+def test_null_settings_mean_the_defaults():
+    # as configs/config.yml.template documents; monitor_satellites: null is an explicit "none"
+    keys = ('satellites', 'pccf_satellites', 'qfro_satellites', 'satellite_height_limits_km')
+    default, null = {}, {f'gpsro_{key}': None for key in keys}
+    utils._validate_gpsro_config(default, 'aifs')
+    utils._validate_gpsro_config(null, 'aifs')
+    for key in keys:
+        assert null[f'gpsro_{key}'] == default[f'gpsro_{key}'] and null[f'gpsro_{key}'], key
+    # empty values still switch a check off
+    off = {'gpsro_pccf_satellites': [], 'gpsro_qfro_satellites': [], 'gpsro_satellite_height_limits_km': {}}
+    utils._validate_gpsro_config(off, 'aifs')
+    assert off['gpsro_pccf_satellites'] == () and off['gpsro_qfro_satellites'] == ()
+    assert off['gpsro_satellite_height_limits_km'] == {}
+
+
+@pytest.mark.parametrize('name', ['t', 'q', 'z'])
+def test_a_non_finite_column_is_flagged_not_fatal(tmp_path, name):
+    traj = _traj(tmp_path)
+    reference = utils._compute_gpsro_observation_diagnostics_at_time(None, _atmosphere(), traj, 0)
+    decoded = _atmosphere()
+    decoded[name][3, 0] = float('nan')     # one level of column 0 (profile A)
+    decoded = {k: v.requires_grad_(k != 'sp') for k, v in decoded.items()}
+    out = utils._compute_gpsro_observation_diagnostics_at_time(None, decoded, traj, 0)
+    valid, on_a = traj['valid'][0], traj['record'][0] == 0
+    invalid = (out['qc_flag'] & gpsro_parquet.QC_COLUMN_INVALID) != 0
+    assert invalid[valid & on_a].all() and not invalid[valid & ~on_a].any()
+    assert not out['used'][on_a].any()
+    # the other profiles are unchanged, and the cost gradient stays finite
+    torch.testing.assert_close(out['model_equivalent'][valid & ~on_a], reference['model_equivalent'][valid & ~on_a])
+    assert torch.equal(out['used'][~on_a], reference['used'][~on_a])
+    (out['innovation'] ** 2).sum().backward()
+    for key in ('t', 'q', 'z'):
+        assert torch.isfinite(decoded[key].grad).all(), key
+
+
 def test_a_duct_flags_only_the_rays_below_it(tmp_path):
     traj = _traj(tmp_path)
     atmosphere = _atmosphere()

@@ -927,8 +927,7 @@ def _validate_gpsro_config(exp, backend):
                          f"(the operator needs t, q, z on pressure levels and surface pressure), got {backend!r}")
 
     def _ids(value, key, default):
-        value = default if value is None and f'gpsro_{key}' not in exp else value
-        value = () if value is None else value
+        value = default if value is None else value
         if not isinstance(value, (list, tuple)) or not all(
                 isinstance(v, (int, np.integer)) and not isinstance(v, bool) for v in value):
             raise ValueError(f"{name}.{key} must be a list of integer satellite identifiers, got {value!r}")
@@ -938,8 +937,9 @@ def _validate_gpsro_config(exp, backend):
         return not isinstance(x, bool) and isinstance(x, (int, float, np.number)) and np.isfinite(x)
 
     exp['gpsro_satellites'] = _ids(exp.get('gpsro_satellites'), 'satellites', gpsro_parquet.DEFAULT_SATELLITES)
-    exp['gpsro_monitor_satellites'] = _ids(exp.get('gpsro_monitor_satellites'), 'monitor_satellites',
-                                           gpsro_parquet.DEFAULT_MONITOR_SATELLITES)
+    # monitor_satellites: null = none (an explicit opt-out); the other lists' null = the defaults
+    monitor = exp.get('gpsro_monitor_satellites', gpsro_parquet.DEFAULT_MONITOR_SATELLITES)
+    exp['gpsro_monitor_satellites'] = _ids(() if monitor is None else monitor, 'monitor_satellites', ())
     both = set(exp['gpsro_satellites']) & set(exp['gpsro_monitor_satellites'])
     if both:
         raise ValueError(f"{name}: satellites {sorted(both)} are in both satellites and monitor_satellites")
@@ -961,8 +961,7 @@ def _validate_gpsro_config(exp, backend):
     exp['gpsro_impact_height_range_km'] = (float(rng[0]), float(rng[1]))
     limits = exp.get('gpsro_satellite_height_limits_km')
     if limits is None:
-        limits = gpsro_parquet.DEFAULT_SATELLITE_HEIGHT_LIMITS_KM if 'gpsro_satellite_height_limits_km' not in exp \
-            else {}
+        limits = gpsro_parquet.DEFAULT_SATELLITE_HEIGHT_LIMITS_KM   # {} = no limits
     if not isinstance(limits, dict):
         raise ValueError(f"{name}.satellite_height_limits_km must be a {{satellite: [min_km, max_km]}} dict, "
                          f"got {limits!r}")
