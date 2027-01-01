@@ -135,6 +135,29 @@ def test_leads_are_counted_from_the_window_end():
     np.testing.assert_allclose(at_init['ps'], 20)          # lead dt_init
 
 
+def test_invalid_forecast_gives_nan_on_the_same_obs():
+    class Invalid(ToyVerification):
+        def hx(self, decoded, j, read_only=True):
+            out = super().hx(decoded, j, read_only)
+            if j == 1:                                     # lead 6 h: no valid H(x) at the tropical station
+                for h, used in out.values():
+                    h[..., 1], used[..., 1] = 0., False
+            return out
+
+    utils = SimpleNamespace(add_hours=lambda d, h: d)
+
+    def sums(ver):
+        return fv.score_forecast(utils, ToyModel(), torch.zeros(()), ver, 'C', 120, 6, 24)[0]['sums']
+    good, bad = sums(ToyVerification(5)), sums(Invalid(5))
+    for k in ('ps', 't'):
+        np.testing.assert_array_equal(bad[k][..., 0], good[k][..., 0])       # counts
+        np.testing.assert_array_equal(bad[k][:, 1], good[k][:, 1])           # ERA5 reference
+        nan = np.isnan(bad[k][:, 0, ..., 1])
+        hit = np.zeros_like(nan)
+        hit[:, 1, [fv.REGIONS.index('TR'), fv.REGIONS.index('GL')]] = True
+        np.testing.assert_array_equal(nan, hit)
+
+
 def test_missing_input_state_is_an_error(tmp_path):
     with pytest.raises(SystemExit):
         fv.main(['c.yml', str(tmp_path / 'o'), '--runs', f'a={tmp_path}', '--cycles', '2025-12-09T06'])
@@ -207,7 +230,7 @@ def test_horizon_shorter_than_the_cycle_step_is_an_error(tmp_path, monkeypatch, 
     def get_model(exp):
         raise ModelLoaded
 
-    exp = {'n_verif': 20, 'dt_verif': 6, 'dt_init': 12}
+    exp = {'n_verif': 20, 'dt_verif': 6, 'dt_init': 12, 'raobs_enabled': True}
     monkeypatch.setattr(utils, 'load_config', lambda path: (dict(exp), {'5': {}}))
     monkeypatch.setattr(utils, 'get_window', lambda e, name, windows: e)
     monkeypatch.setattr(utils, 'get_model', get_model)
@@ -218,3 +241,7 @@ def test_horizon_shorter_than_the_cycle_step_is_an_error(tmp_path, monkeypatch, 
     assert 'at least dt_init (12)' in capsys.readouterr().err
     with pytest.raises(ModelLoaded):
         fv.main(args + ['12'])
+    exp['raobs_enabled'] = False                           # a ps-only config: nothing to score the profiles with
+    with pytest.raises(SystemExit):
+        fv.main(args + ['12'])
+    assert 'observations.raobs.enabled must be true' in capsys.readouterr().err

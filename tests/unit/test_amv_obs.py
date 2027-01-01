@@ -197,6 +197,27 @@ def test_non_finite_model_wind_is_dropped_without_nan_gradient():
     assert float(J) == pytest.approx(1. / 25.) and torch.isfinite(u.grad).all()
 
 
+def test_non_finite_model_wind_is_nan_in_the_diagnostics():
+    s = slot([5., 5.], [1., 1.], 252)
+    s['idx'] = torch.tensor([[0], [1]])
+    traj = {'slots': [s], 'data': {'obs_type': [np.array([252, 252])], 'pressure': [np.array([500., 500.])],
+                                   'values_u': [np.array([5., 5.])], 'values_v': [np.array([1., 1.])]}}
+
+    def recorded(u):
+        out = [None]
+        amv_obs.record(traj, out, 0, {'u': torch.tensor([u], dtype=F64), 'v': torch.zeros((1, 2), dtype=F64)})
+        return out
+    background, analysis = recorded([4., 4.]), recorded([3., float('nan')])
+    hu, hv, used = analysis[0]
+    np.testing.assert_array_equal(hu, [3., np.nan])
+    np.testing.assert_array_equal(hv, [0., np.nan])
+    assert used.tolist() == [True, False]
+    _, sums = amv_obs._statistics(traj, background, analysis)
+    assert sums['n_used'].sum() == 2 and sums['omb_u'].sum() == 2.
+    assert sums['n_analysis'].sum() == sums['n_analysis_used'].sum() == 1     # only the finite one in O-A
+    assert sums['oma_u'].sum() == 2. and sums['oma_vector2'].sum() == 5.
+
+
 # --- the solver on the toy problem -------------------------------------------
 
 def toy(monkeypatch, tmp_path, frozen_qc=False, noise=1., exp=None, **options):

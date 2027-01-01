@@ -1,5 +1,6 @@
 # configs/config_test_aifs_t1tend2z_amv.yml with hourly obs slots (dt_obs 1; raobs time tolerance 0.5 h, so that
-# no sounding is used in more than one slot). Its no-AMV control is this file with observations.amv.enabled: false.
+# no sounding is used in more than one slot). Its no-AMV control is this file with observations.amv.enabled: false
+# and its own exp_name and rpath (with these names it would overwrite this run).
 # Run: AIFS3_PYTHON=/scratch4/BMC/gsienkf/whitaker/conda/envs/aifs3-r2t1/bin/python \
 #          sbatch -t 15:00:00 slurm/run_aifs3.sh configs/config_test_aifs_t1tend2z_amv_1h.yml
 exp:

@@ -16,7 +16,9 @@ Every run is scored with the obs settings of ONE config (obs every 6 h), so
 runs that assimilated with different dt_obs are compared on the same obs. No
 QC decision depends on the forecast: `read` is the read-time QC alone (for ps
 with the station-height check); `era5` also applies the run's gross check to
-O - H(ERA5), which removes bad obs identically for every run.
+O - H(ERA5), which removes bad obs identically for every run. Where a
+forecast has no valid H(x) for a selected ob, its sums are NaN; the ob is not
+dropped.
 
 Output, one netCDF per forecast, OUT/<run>/<C>.nc:
   raob_<t|u|v|q> (qc, source, lead, region, level, stat) and
@@ -225,8 +227,8 @@ def score_forecast(utils, model, state, ver, cycle, window_h, dt_init, hours):
             ob = ver.ps_ob[j] if k == 'ps' else ver.raob_ob[k][j]
             la = ver.ps_lat[j] if k == 'ps' else ver.raob_lat[k][j]
             for a, qc in enumerate(QC):
-                use = ref[k][1][qc] & fch[k][1]
-                for b, h in enumerate((fch[k][0], ref[k][0])):
+                use = ref[k][1][qc]                         # the same obs for every run
+                for b, h in enumerate((np.where(fch[k][1], fch[k][0], np.nan), ref[k][0])):
                     sums[k][a][b].append(departure_sums(ob - h, use, la))
 
     rollout(model, state, n_steps, record)
@@ -316,6 +318,8 @@ def main(argv=None):
     exp = utils.get_window(exp, list(windows)[0], windows)
     if exp.get('weak_constraint'):
         sys.exit('weak-constraint runs need the saved corrections: not supported')
+    if not exp.get('raobs_enabled'):
+        ap.error(f'{a.config}: observations.raobs.enabled must be true (the forecasts are scored against raobs)')
     window_h, dt_init = exp['n_verif'] * exp['dt_verif'], exp['dt_init']
     n0 = step_of_window_end(window_h, dt_init)
     if a.hours < dt_init:       # the check against the saved background needs the whole window of each cycle

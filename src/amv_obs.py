@@ -278,8 +278,10 @@ def model_checks(slot, hu, hv):
     return ok & (departure <= limit)
 
 
-def hx_at_time(decoded, traj, j, frozen_qc=False):
-    """(H(x) u, H(x) v, used) at slot `j`."""
+def hx_at_time(decoded, traj, j, frozen_qc=False, fill=0.):
+    """(H(x) u, H(x) v, used) at slot `j`. Where the model wind is not finite
+    the wind is not used and its H(x) is `fill` (finite for the cost, so that
+    the gradient is)."""
     slot = traj['slots'][j]
     hu, hv = _interpolate(decoded['u'], slot), _interpolate(decoded['v'], slot)
     finite = torch.isfinite(hu) & torch.isfinite(hv)
@@ -289,6 +291,8 @@ def hx_at_time(decoded, traj, j, frozen_qc=False):
         used = used & traj['bg_used'][j]
     else:
         used = used & model_checks(slot, hu.detach(), hv.detach())
+    if fill != 0.:
+        hu, hv = (torch.where(finite, h, torch.full_like(h, fill)) for h in (hu, hv))
     return hu, hv, used
 
 
@@ -305,8 +309,9 @@ def cost_at_time(decoded, traj, j, log_prefix=None):
 
 def record(traj, trajectory, j, decoded):
     """Append slot `j`'s H(x) and use to compute_ps_observation_hx's output,
-    a list with one entry per obs slot (None: not evaluated)."""
-    trajectory[j] = tuple(x.detach().cpu().numpy() for x in hx_at_time(decoded, traj, j))
+    a list with one entry per obs slot (None: not evaluated). H(x) is NaN
+    where the model wind is not finite."""
+    trajectory[j] = tuple(x.detach().cpu().numpy() for x in hx_at_time(decoded, traj, j, fill=float('nan')))
 
 
 def install_background(traj, background, device):
@@ -322,7 +327,8 @@ def install_background(traj, background, device):
 # ---------------------------------------------------------------------------
 
 def _statistics(traj, background, analysis):
-    """Sums per (slot, ObsType, layer) for the winds used at the background."""
+    """Sums per (slot, ObsType, layer) for the winds used at the background
+    (O-A: those with a finite H(x) at the analysis)."""
     types = np.asarray(sorted(amv_parquet.AMV_ERROR_STD))
     n_layers = len(LAYER_EDGES_HPA) - 1
     shape = (len(traj['slots']), types.size, n_layers)
@@ -346,13 +352,14 @@ def _statistics(traj, background, analysis):
         for kind, hx in (('omb', background[j]), ('oma', analysis[j])):
             if hx is None:
                 continue
+            rows = used & np.isfinite(hx[0]) & np.isfinite(hx[1])
             if kind == 'oma':
-                add('n_analysis', used)
+                add('n_analysis', rows)
                 add('n_analysis_used', hx[2])
             du, dv = u - hx[0], v - hx[1]
             for name, values in (('u', du), ('v', dv), ('speed', np.hypot(u, v) - np.hypot(hx[0], hx[1])),
                                  ('vector2', du ** 2 + dv ** 2), ('jo', (du ** 2 + dv ** 2) / error ** 2)):
-                add(f'{kind}_{name}', used, values)
+                add(f'{kind}_{name}', rows, values)
     return types, sums
 
 
