@@ -1258,7 +1258,7 @@ All of these checks are recomputed without gradient at each evaluation.
   `frozen_qc: true`, the background decisions and inflations are kept for
   the whole minimization.
 - **Monitored satellites.** Satellites in `monitor_satellites` (default 768,
-  as GDASApp) get the same simulation and QC, but no Jo weight
+  which no GDASApp gnssro file lists; `null` = none) get the same simulation and QC, but no Jo weight
   (`assimilated` is false).
 
 ### Diagnostics
@@ -1377,28 +1377,60 @@ The background H(x) is the one computed in `compute_optimal`, cached in
 - **Golden check.** On the same commit, `ps`, `all`, `wc` and `wc_ps` match
   their MI300X golden files (job 30847767). None of them includes GPSRO.
 
-**December 2025 experiments (submitted 2026-12-31, no results yet).** 124
-6-hourly cycles, 2025-12-01T00 to 12-31T18, 120 h window. All GPSRO runs use
-`impact_height_range_km: [8., 55.0001]`, live QC and the default satellites.
-Configs are untracked, `configs/config_<exp_name>.yml`.
+**December 2025 experiments (2026-12-31 to 2027-01-01).** 6-hourly cycles
+from 2025-12-01T00, 120 h window; 124 cycles (to 12-31T18), except B with 56
+(to 12-14T18). GPSRO runs use `impact_height_range_km: [8., 55.0001]` (B:
+`[8., 30.]`), live QC, no thinning and the default satellites. Configs are
+untracked, `configs/config_<exp_name>.yml`.
 
 | | Obs | GPU | Job | exp_name |
 |---|---|---|---|---|
 | 1 | ps + raobs | MI300X | 30857719 | `dec2025_aifs37-t1-5d_6h_100it-obsint-1hour-ps_raobs` |
 | 2 | ps + raobs + GPSRO | MI300X | 30857720 | `dec2025_aifs37-t1-5d_6h_100it-obsint-1hour-ps_raobs_gpsro` |
+| B | as 2, GPSRO 8-30 km | MI300X | 30964579 | `dec2025_aifs37-t1-5d_6h_100it-obsint-1hour-ps_raobs_gpsro-8to30km` |
 | 3a | ps + raobs + GPSRO | H100 | 30857792 | `dec2025_golden_aifs_t1tend2z-ps_raobs_gpsro-h100` |
 | 3b | ps + raobs + GPSRO | MI300X | 30857721 | `dec2025_golden_aifs_t1tend2z-ps_raobs_gpsro` |
+| 4 | ps + raobs | MI300X | 30870485 | `dec2025_golden_aifs_t1tend2z-ps_raobs` |
 
-- **1 and 2** use the aifs37-t1 acftexp10 settings (T1 checkpoint, 1-hourly
+- **1, 2 and B** use the aifs37-t1 acftexp10 settings (T1 checkpoint, 1-hourly
   obs slots, 100 iterations) with the 2025 obs archives and the 2024-2026
-  extension zarrs. They differ only in `gpsro.enabled`.
-- **3a and 3b** are the golden `all` reference config
+  extension zarrs. 1 and 2 differ only in `gpsro.enabled`.
+- **3a, 3b and 4** are the golden `all` reference config
   (`configs/config_golden_aifs_t1tend2z_all.yml`: T1-TEND2Z, 6-hourly slots,
-  50 iterations) plus GPSRO.
-- **Comparisons.** 2 vs 1 and 3a vs the H100 `all` reference run
-  (`docs/golden_t1tend2z.md`, "Baseline") give the effect of GPSRO. 3b vs 3a
-  gives the effect of the GPU type. 2 vs 3 is not a GPSRO comparison: the
-  checkpoint, slots and iterations differ.
+  50 iterations), 3a and 3b with GPSRO added. The H100 run without GPSRO is
+  the `all` reference run (`docs/golden_t1tend2z.md`, "Baseline"), made with
+  an earlier version of the code.
+- **Scores.** `diagnostics/score_cycling.py` and `compare_scores.py`; output
+  in `output/scores_dec2025/`. ERA5 also assimilates GPSRO, so it is not fully
+  independent.
+
+Change in analysis-minus-ERA5 rmse when GPSRO is added, in % (negative is
+better; * = the 95% block-bootstrap interval excludes zero):
+
+| Field | Region | 2 vs 1 | 3b vs 4 (MI300X) | 3a vs reference (H100) |
+|---|---|---|---|---|
+| z500 | GL | -0.8 | +9.7* | +13.9* |
+| z500 | NH | -2.6* | +20.5* | +20.5* |
+| z500 | TR | +14.8* | +37.9* | +37.1* |
+| z500 | SH | -4.0 | -1.3 | +5.2* |
+| T 250 hPa | GL | -25.4* | -21.6* | -21.3* |
+| u 250 hPa | GL | -24.2* | -19.8* | -19.7* |
+| Surface pressure | GL | -3.3* | -6.8* | -5.7* |
+| z500 bias (m), without → with | GL | +0.6 → -3.8 | -0.6 → -5.5 | -0.6 → -5.5 |
+
+- **Upper levels.** Large, consistent gains in T and wind with both setups.
+- **z500 is too low with GPSRO**, in every region and with both setups. In 3b
+  the degradation is this bias: with the mean bias removed, the global
+  rmse is 5.87 m with GPSRO and 7.32 m without.
+- **Fit to the other obs.** The ps O−B rms at +6 h rises from 0.933 to 0.947 hPa
+  (2 vs 1) and from 1.023 to 1.069 hPa (3b vs 4). Most raob levels also fit
+  slightly worse in 2, and more clearly worse in 3b.
+- **B (8-30 km).** Over the same 56 cycles the global z500 bias is -3.4 m,
+  against -3.5 m in 2, and the 250 hPa gains are the same. Data above 30 km
+  are not the main cause of the bias.
+- **GPU type.** 3a and 3b agree. Without GPSRO, 4 and the H100 reference differ
+  by 4% in global z500 rmse (6.7% in the SH), so smaller z500 changes between
+  GPU types mean little.
 
 **Open issues.**
 1. **Fixed (`97e4a7f`): column validity rejected whole profiles at a
@@ -1421,14 +1453,17 @@ Configs are untracked, `configs/config_<exp_name>.yml`.
    Options: used obs only, float16, or a switch to skip the file.
 3. **Jo balance.** GPSRO is about 90% of the total cost (roughly 270k per slot
    vs about 25k for ps, after the 3.06× mean inflation). Its weight relative
-   to ps is to be decided before the baseline comparison.
+   to ps and raobs is not settled; both fit worse with GPSRO in the December
+   2025 runs.
 4. **Error size.** rms(O−B/σ) is 1.8-2.1 in every band of smoke test 2, so
    the NBAM error before inflation is smaller than the actual misfit. The
    sqrt(N) inflation (3.06 on average) more than offsets this in Jo. If GPSRO
    degrades the fit to ps or raobs, try `thinning_km` or larger errors; there
    is no config key that scales the errors yet.
-5. **Next step.** Score the December 2025 experiments above. MI300X and H100
-   results differ slightly, so compare runs from the same GPU type.
+5. **Low z500 bias.** GPSRO makes z500 3-6 m too low on average (December 2025
+   runs above); the cause is not known. Next steps: the O−B and O−A bias by
+   impact height and latitude from the existing diagnostics, and a two-week run
+   with larger GPSRO errors.
 
 ## Testing
 
