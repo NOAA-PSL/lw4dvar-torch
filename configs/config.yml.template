@@ -512,6 +512,7 @@ exp:
       #sr_steps: 2
       #bg_check: True                       # GDASApp Background Check RONBAM
       #error_inflation: True                # GDASApp RONBAMErrInflate (x sqrt(obs per profile and model layer))
+      #error_scale: 1.0                     # tuning factor on every GPSRO error (2 = a quarter of the Jo weight)
       #frozen_qc: False                     # False: QC and inflation reevaluated every iteration (no gradient)
       #checkpoint: True                     # per-slot activation checkpointing (~1.2 GiB/slot without it)
       #capacity: null                       # obs per slot (default: the largest slot)

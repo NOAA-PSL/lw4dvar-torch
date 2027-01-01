@@ -910,6 +910,7 @@ _GPSRO_CONFIG_KEYS = {
     'sr_steps': 'gpsro_sr_steps',
     'bg_check': 'gpsro_bg_check',
     'error_inflation': 'gpsro_error_inflation',
+    'error_scale': 'gpsro_error_scale',
     'frozen_qc': 'gpsro_frozen_qc',
     'checkpoint': 'gpsro_checkpoint',
     'capacity': 'gpsro_capacity',
@@ -994,6 +995,10 @@ def _validate_gpsro_config(exp, backend):
     if steps not in (1, 2):
         raise ValueError(f"{name}.sr_steps must be 1 or 2, got {steps!r}")
     exp['gpsro_sr_steps'] = int(steps)
+    scale = exp.get('gpsro_error_scale', 1.)
+    if not (_number(scale) and scale > 0):
+        raise ValueError(f"{name}.error_scale must be a positive number, got {scale!r}")
+    exp['gpsro_error_scale'] = float(scale)
     for key, default in (('super_refraction', True), ('bg_check', True), ('error_inflation', True),
                          ('frozen_qc', False), ('checkpoint', True)):
         value = exp.get('gpsro_'+key, default)
@@ -1451,7 +1456,8 @@ def log_window(exp, logger):
                     f"super_refraction " + (f"NBAM (sr_steps {exp['gpsro_sr_steps']})"
                                             if exp['gpsro_super_refraction'] else '(off)'))
         logger.info(f"   gpsro bg_check (RONBAM): {exp['gpsro_bg_check']}, error_inflation (RONBAMErrInflate): "
-                    f"{exp['gpsro_error_inflation']}, frozen_qc: {exp['gpsro_frozen_qc']}, checkpoint: "
+                    f"{exp['gpsro_error_inflation']}, error_scale: {exp['gpsro_error_scale']:g}, frozen_qc: "
+                    f"{exp['gpsro_frozen_qc']}, checkpoint: "
                     f"{exp['gpsro_checkpoint']}")
     logger.info('   radiances: ' + (', '.join(
         f"{s} (bundle {exp[s + '_bundle']}{', monitor only' if exp.get(s + '_monitor_only') else ''})"
@@ -2857,6 +2863,7 @@ def get_gpsro(exp, model, logger, grid_interp, psobs_traj):
         'sr_steps': exp['gpsro_sr_steps'],
         'bg_check': exp['gpsro_bg_check'],
         'error_inflation': exp['gpsro_error_inflation'],
+        'error_scale': exp['gpsro_error_scale'],
         'checkpoint': exp['gpsro_checkpoint'],
         # Diagnostics-only metadata stays on the CPU.
         'meta': {
@@ -3535,7 +3542,7 @@ def _compute_gpsro_observation_diagnostics_at_time(model, decoded, gpsro_traj, o
 
     Returns a dict of (capacity,) tensors: 'innovation' (y - H(x), 0 where
     not simulated), 'model_equivalent' (NaN where not simulated),
-    'effective_error' (inflated), 'used' (passes every check; includes
+    'effective_error' (inflated, x error_scale), 'used' (passes every check; includes
     monitored satellites), 'assimilated' (used and not monitored -- the Jo
     observations), 'qc_flag' (gpsro_parquet.QC_* background-dependent bits),
     'layer' (NBAM modelLayerIndex), 'inflation' (the error factor).
@@ -3607,7 +3614,7 @@ def _compute_gpsro_observation_diagnostics_at_time(model, decoded, gpsro_traj, o
             used = used & ~ronbam_fail
             inflation = (op.layer_inflation_factor(used & ~monitor, record, screen['layer'], n_levels)
                          if traj['error_inflation'] else torch.ones_like(observation))
-        effective_error = traj['error'][oind] * inflation.to(traj['error'].dtype)
+        effective_error = traj['error'][oind] * inflation.to(traj['error'].dtype) * traj['error_scale']
         used = used & torch.isfinite(effective_error) & (effective_error > 0)
 
     safe = torch.where(simulate & finite, model_equivalent, torch.zeros_like(model_equivalent))
@@ -5901,6 +5908,7 @@ def save_gpsro_diagnostics(exp, gpsro_traj, background, analysis, valid_times, l
                 'GDASApp gnssro*.yaml.j2 (pccf, qfro, domain checks, ROobserror NBAM'
                 + (', Background Check RONBAM' if gpsro_traj['bg_check'] else '')
                 + (', RONBAMErrInflate' if gpsro_traj['error_inflation'] else '')
+                + (f", error_scale {gpsro_traj['error_scale']:g}" if gpsro_traj['error_scale'] != 1. else '')
                 + ') and UFO GnssroBndNBAM (model level check'
                 + (f", super-refraction NBAM, sr_steps {gpsro_traj['sr_steps']}" if gpsro_traj['super_refraction']
                    else '') + ')'),
@@ -5942,7 +5950,7 @@ def save_gpsro_diagnostics(exp, gpsro_traj, background, analysis, valid_times, l
         ('bending_angle_oma', observation - analysis_hx, 'observation minus analysis'),
         ('bending_angle_error_std', error, 'observation-error standard deviation (ROobserror NBAM)'),
         ('bending_angle_error_std_inflated', background['effective_error'].astype(np.float32),
-         'observation-error standard deviation after RONBAMErrInflate, at the background'),
+         'observation-error standard deviation after RONBAMErrInflate and error_scale, at the background'),
     ):
         ds[name] = (dims, np.where(valid, values, np.nan))
         ds[name].attrs.update({'long_name': long_name, 'units': 'rad'})

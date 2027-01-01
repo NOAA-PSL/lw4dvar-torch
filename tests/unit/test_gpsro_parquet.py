@@ -223,6 +223,33 @@ def test_ronbam_rejects_a_large_relative_departure_and_frozen_qc_keeps_it(tmp_pa
     assert frozen['used'][i] and float(frozen['inflation'][partner]) == pytest.approx(2. ** 0.5)
 
 
+@pytest.mark.parametrize('frozen_qc', [False, True])
+def test_error_scale_changes_only_the_weight(tmp_path, frozen_qc):
+    traj = _traj(tmp_path)
+    traj['values'] = traj['values'] * 1.01
+    background = utils._compute_gpsro_observation_diagnostics_at_time(None, _atmosphere(), traj, 0)
+    traj['bg_used'], traj['bg_inflation'] = background['used'][None], background['inflation'][None]
+
+    def run(scale):
+        return utils._compute_gpsro_observation_diagnostics_at_time(
+            None, _atmosphere(), {**traj, 'error_scale': scale}, 0, frozen_qc=frozen_qc)
+
+    one, two = run(1.), run(2.)
+    assert traj['error_scale'] == 1.                     # the default, and exactly no scaling
+    assert torch.equal(one['effective_error'][one['used']],
+                       (traj['error'][0] * one['inflation'].to(traj['error'].dtype))[one['used']])
+    assert torch.equal(two['effective_error'][one['used']], 2. * one['effective_error'][one['used']])
+    for key in ('innovation', 'used', 'assimilated', 'qc_flag', 'inflation'):
+        assert torch.equal(one[key], two[key]), key
+    assert one['assimilated'].any()
+
+
+@pytest.mark.parametrize('scale', [0, -1., True, 'x', float('nan'), None])
+def test_error_scale_must_be_positive(scale):
+    with pytest.raises(ValueError, match='error_scale'):
+        utils._validate_gpsro_config({'gpsro_error_scale': scale}, 'aifs')
+
+
 def test_checkpointed_gradient_matches(tmp_path):
     traj = _traj(tmp_path)
     traj['values'] = traj['values'] * 1.01

@@ -1253,6 +1253,10 @@ All of these checks are recomputed without gradient at each evaluation.
   model layer. The obs of one layer then weigh about as much as one ob. N
   depends on the model's levels: with 37 levels it is larger than with
   GDAS's 127, so each ob is inflated more.
+- **Error scale** (`error_scale`, default 1). A tuning factor on every GPSRO
+  error, after the inflation; not in GDASApp. It changes only the Jo weight
+  (2 gives a quarter of it): RONBAM's cutoff does not use the error, so at a
+  given state the QC is the same.
 - **Frozen QC.** `frozen_qc: false` is the default: the decisions and
   inflation are reevaluated at every iteration, without gradient. With
   `frozen_qc: true`, the background decisions and inflations are kept for
@@ -1269,7 +1273,7 @@ All of these checks are recomputed without gradient at each evaluation.
 - position, impact height, geoid, satellite, record and profile_id, and the
   profile's time offset;
 - observation, H(x_b), H(x_a), O−B and O−A;
-- the NBAM error and the background-inflated error;
+- the NBAM error and the background-inflated error (with `error_scale`);
 - the QC bit masks at the background and the analysis;
 - the background model layer;
 - used, analysis-used, QC-pass and monitored flags.
@@ -1458,8 +1462,8 @@ better; * = the 95% block-bootstrap interval excludes zero):
 4. **Error size.** rms(O−B/σ) is 1.8-2.1 in every band of smoke test 2, so
    the NBAM error before inflation is smaller than the actual misfit. The
    sqrt(N) inflation (3.06 on average) more than offsets this in Jo. If GPSRO
-   degrades the fit to ps or raobs, try `thinning_km` or larger errors; there
-   is no config key that scales the errors yet.
+   degrades the fit to ps or raobs, try `thinning_km` or larger errors
+   (`error_scale`).
 5. **Low z500 bias.** GPSRO makes z500 3-6 m too low on average (December 2025
    runs above); the cause is not known. Next steps: the O−B and O−A bias by
    impact height and latitude from the existing diagnostics, and a two-week run
