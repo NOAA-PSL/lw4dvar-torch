@@ -178,6 +178,9 @@ class JCMModel(forecast_model.LatentForecastModel):
         time_step_minutes: "float | None" = None,
         checkpoint_model_steps: bool = True,
         checkpoint_levels: bool = True,
+        sponge_levels: "int | None" = None,
+        sponge_timescale_h: "float | None" = None,
+        increment_fade_hpa: "tuple[float, float] | None" = None,
     ):
         import jcm
         from jcm import configurations
@@ -191,6 +194,11 @@ class JCMModel(forecast_model.LatentForecastModel):
         overrides = {"run.start_time": "2000-01-01"}
         if time_step_minutes is not None:   # default: the configuration's 12 min
             overrides["run.time_step"] = time_step_minutes
+        # jcm's upper sponge (damps zonal anomalies of u, v, T); default: the configuration's, top level only at 3 h
+        if sponge_levels is not None:
+            overrides["run.sponge.levels"] = int(sponge_levels)
+        if sponge_timescale_h is not None:
+            overrides["run.sponge.timescale_h"] = float(sponge_timescale_h)
         checkpoint_level_loops(checkpoint_levels)   # before anything traces the physics: jax keeps those traces
         experiment = configurations.load(configuration, **overrides)
         model = self._model = experiment.model
@@ -216,6 +224,8 @@ class JCMModel(forecast_model.LatentForecastModel):
         self._ckpt_id = f"jcm:{configuration}@{getattr(jcm, '__version__', '?')}"
         if self._dt != 720:
             self._ckpt_id += f":dt{self._dt}"
+        if sponge_levels is not None or sponge_timescale_h is not None:
+            self._ckpt_id += f":sponge{sponge_levels}x{sponge_timescale_h}h"
         # orography as the dycore sees it (truncated), m
         orography = np.asarray(horizontal.to_nodal(model.dycore._truncated_orography), "f8")
         self._phi_sfc = torch.as_tensor((GRAV * orography).T.reshape(-1).astype("f4"), device=self._device)
@@ -240,6 +250,11 @@ class JCMModel(forecast_model.LatentForecastModel):
         inverse = np.ones(self._n_control, np.float32)
         for family, factor in scales.items():
             inverse[self._channels[CHANNEL_FAMILIES[family]]] = 1.0 / float(factor)
+        if increment_fade_hpa is not None:
+            fade = self._increment_fade(vertical, *(float(x) for x in increment_fade_hpa))
+            for key, channels in self._channels.items():
+                if channels[-1] < self._n_control and len(channels) == self._nlay:
+                    inverse[channels] *= fade
         self._channel_scale = torch.as_tensor(inverse, device=self._device)[:, None, None]
 
         self._levels_by_base = {k: [(i, None) for i in range(self._nlay)] for k in LAYER_FAMILIES}
@@ -247,6 +262,16 @@ class JCMModel(forecast_model.LatentForecastModel):
             self._levels_by_base[k] = [(int(p), None) for p in self._plevs]
         self._single_by_base = {"sp": None, "z500": None, **{k: None for k in LOWEST_LEVEL_KEYS}}
         self._build_functions()
+
+    @staticmethod
+    def _increment_fade(vertical, full_hpa: float, zero_hpa: float) -> np.ndarray:
+        """(nlay,) weight of the increment: 1 at and below `full_hpa`, 0 at and above `zero_hpa`, linear in
+        log(pressure) between. No observation constrains the top layers, and the optimizer's normalized steps
+        otherwise change them as much as the observed ones, every cycle."""
+        if not 0.0 < zero_hpa < full_hpa:
+            raise ValueError(f"increment_fade_hpa must be [full, zero] with full > zero > 0, got {[full_hpa, zero_hpa]}")
+        p = (np.asarray(vertical.a_centers, "f8") + np.asarray(vertical.b_centers, "f8") * 101325.0) / 100.0
+        return np.clip(np.log(p / zero_hpa) / np.log(full_hpa / zero_hpa), 0.0, 1.0).astype(np.float32)
 
     # ------------------------------------------------------------------
     # properties
@@ -315,7 +340,8 @@ class JCMModel(forecast_model.LatentForecastModel):
         return JCMState(torch.cat([control, x[self._n_control:]])[None], state.date)
 
     def latent_from_state_diff(self, diff: torch.Tensor) -> torch.Tensor:
-        return diff[:self._n_control] / self._channel_scale
+        scale = self._channel_scale   # 0 where the increment is faded out: no latent can change those layers
+        return torch.where(scale == 0, 0.0, diff[:self._n_control] / torch.where(scale == 0, 1.0, scale))
 
     # ------------------------------------------------------------------
     # JAX side: packing, bridged functions

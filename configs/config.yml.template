@@ -634,6 +634,10 @@ exp:
   # keeps the residuals of all model steps of a solver step, no measurable
   # speedup. jcm_checkpoint_levels (default True): checkpoint each level of
   # the physics' level loops; the backward pass is 2.2 times faster.
+  # jcm_sponge_levels, jcm_sponge_timescale_h (default: the configuration's,
+  # top level only at 3 h): jcm's upper sponge. jcm_increment_fade_hpa
+  # (default: unset, no fade), [full, zero] e.g. [10., 1.]: the increment is
+  # whole below the first pressure and zero above the second. For cycling.
   # Official NeuralGCM (JAX, run_ngcm.sh, model_backend: neuralgcm;
   # integrate_jax_backend.md): a PressureLevelModel pickle and the per-time
   # ERA5 input netCDFs (ICs, forcings, verification); ps_operator must be

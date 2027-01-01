@@ -437,8 +437,9 @@ the same contract as `ngcm`.
 Keys: `jcm_era5_levels`, `jcm_era5_surface` (ERA5 on O96: ICs, SST, sea ice,
 z500 truth; read locally, no prefetch), optional `jcm_ic_dir` (ICs already on
 the model layers), `jcm_state_scales`, `jcm_step_hours` (solver step, 1, 2,
-3 or 6; default 6), `jcm_radiation_h2o_hold`, `jcm_time_step_minutes` and
-`jcm_checkpoint_model_steps` (below). Launcher `slurm/run_jcm.sh`, env
+3 or 6; default 6), `jcm_radiation_h2o_hold`, `jcm_time_step_minutes`,
+`jcm_checkpoint_model_steps`, `jcm_sponge_levels`, `jcm_sponge_timescale_h` and
+`jcm_increment_fade_hpa` (below). Launcher `slurm/run_jcm.sh`, env
 `jcm-torch`; test config `configs/config_test_jcm.yml`.
 
 ### Version
@@ -580,6 +581,41 @@ timings and memory figures in this section are without it.
 - **Initial condition**: ERA5's 37 pressure levels, ps moved to the model's
   orography, all 3-D fields interpolated to the layer pressures of the
   adjusted ps; no clouds, cold-start physics carry.
+
+### Model top: sponge and increment fade (2027-01-01)
+
+6-h cycling with the 30-min step stopped after nine days: forecasts from its
+analyses went non-finite, starting at 0.04 to 0.11 hPa. The solver does not say
+so: observations whose model equivalent is not finite fail QC, so the late slots
+show 0 obs used and the cost stays finite, and the first error is a non-finite
+gradient. Each cycle had changed the wind at 0.04 hPa by 4 to 6 m/s rms, as much
+as at 3 hPa, although nothing is observed there, and the strongest wind of the
+top three layers had grown from 154 to 265 m/s.
+
+- `jcm_sponge_levels`, `jcm_sponge_timescale_h`: jcm's upper sponge (ECHAM's
+  `uspnge`: damps the zonal anomalies of u, v and T, never the zonal mean) over
+  that many levels from the top. Default: the configuration's, the top level
+  (0.01 hPa) only, at 3 h.
+- `jcm_increment_fade_hpa: [full, zero]`: weight of the increment on every
+  layer variable, 1 at and below `full`, 0 at and above `zero`, linear in
+  log(pressure) between. Surface pressure is not faded. Default: no fade.
+
+Hours until a forecast is non-finite (experimental dinosaur; "20 d", "10 d":
+finite to the end of the run). "Clean": from the background of 2015-01-02T00;
+the others from the last analyses of that cycling:
+
+| sponge | clean, 12 min | clean, 30 min | 01-11T12 / T06, 12 min | 01-11T12 / T06, 30 min |
+|---|---|---|---|---|
+| 1 level, 3 h (default) | 330 | 20 d | 21 / 36 | 99 / 150 |
+| 3 levels, 3 h | 20 d | - | 10 d / 126 | 198 / 10 d |
+| 5 levels, 3 h | 20 d | 20 d | 132 / 210 | 204 / 192 |
+| 5 levels, 1 h, 1.5 x weaker per level | 20 d | - | 114 / 144 | 174 / 10 d |
+| 8 levels, 1 h, 2 x weaker per level | 20 d | - | 150 / 144 | 10 d / 10 d |
+
+A stronger sponge does not repair an analysis that already has the drift (the
+10-day survivors reach 320 to 900 m/s). With 5 levels at 3 h the z500 error
+against ERA5 over days 2 to 5 changes by at most 0.4 m (2 %). Cycling with 5
+levels at 3 h and a fade of [10, 1] is being tested.
 
 ### Validation (`backends/jcm/smoke_test_jcm.py`)
 
