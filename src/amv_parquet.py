@@ -393,9 +393,10 @@ def _read_cycle(path, cycle, land_fraction, thinning, exclude_satellite_ids, exc
     data = _apply(data, ~(northern_ir & not_water) & ~(low_goes & all_land), counts, 'land')
 
     if thinning == 'all':
-        t, satellite = data['obs_type'], data['satellite_id']
-        late = ~np.isin(t, AHI_TYPES + SEVIRI_TYPES) | ((t == 254) & np.isin(satellite, _METEOSAT_8_9))
-        data = _apply(data, _thin_rows(data, late), counts, 'thinning (other types)')
+        # every wind left, so that Meteosat-8/9 water vapour winds share
+        # cells with the satellite's other winds; the winds thinned above are
+        # already one per cell otherwise
+        data = _apply(data, _thin_rows(data, np.ones(data['lat'].size, bool)), counts, 'thinning (all types)')
     return data, has_cv, n_unknown
 
 
@@ -416,7 +417,7 @@ def load_amv_parquet(directory, verification_times, time_tolerance_hours, error_
     """Read AMVs into flat per-slot point sets.
 
     `thinning`: 'gdasapp' (Himawari and Meteosat only, as GDASApp and GSI),
-    'all' (the same mesh for every type) or 'none'. Winds are thinned once
+    'all' (every type: one wind per satellite and cell) or 'none'. Winds are thinned once
     per 6 h cycle file, before they are assigned to slots, so the winds used
     do not depend on the slot spacing (dt_obs).
     `error_std`: see resolve_error_std. `land_fraction`: optional function

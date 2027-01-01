@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+import xarray as xr
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'diagnostics'))
 import forecast_verif as fv  # noqa: E402
@@ -38,12 +39,28 @@ def test_departure_sums_match_brute_force():
     np.testing.assert_allclose(s[:3].sum(0), s[3])
 
 
+def test_departure_sums_take_each_levels_own_latitude():
+    # a balloon crossing 20N between two levels counts in TR below and NH above
+    dep, used = np.array([[1.], [2.]]), np.ones((2, 1), bool)
+    s = fv.departure_sums(dep, used, np.array([[19.9], [20.1]]))
+    nh, tr = fv.REGIONS.index('NH'), fv.REGIONS.index('TR')
+    np.testing.assert_allclose(s[tr], [[1, 1, 1], [0, 0, 0]])
+    np.testing.assert_allclose(s[nh], [[0, 0, 0], [1, 2, 4]])
+
+
 def test_field_scores_leave_out_points_below_the_surface():
     lat, w = np.array([50., 40., 0., -50.]), np.array([1., 3., 2., 2.])
     fc, truth, sp = np.array([2., 100., 1., -1.]), np.zeros(4), np.array([1000., 700., 1000., 1000.])
     s = fv.field_scores(fc, truth, sp, 850, w, lat)
     np.testing.assert_allclose(s, [[2, 4], [1, 1], [-1, 1], [2 / 5, 8 / 5]])
     assert fv.field_scores(fc, truth, sp, None, w, lat)[0, 0] == pytest.approx((2 + 300) / 4)
+    for bad in (np.nan, np.inf):                            # at the point left out: no effect
+        fc[1] = bad
+        np.testing.assert_allclose(fv.field_scores(fc, truth, sp, 850, w, lat), s)
+    fc[1], fc[2] = 100., np.nan                             # at a scored point: its regions only
+    np.testing.assert_array_equal(np.isnan(fv.field_scores(fc, truth, sp, 850, w, lat)[:, 0]),
+                                  [False, True, False, True])
+    assert np.isnan(fv.field_scores(fc, truth, np.full(4, 700.), 850, w, lat)).all()
 
 
 def test_without_gross_check_keeps_the_original():
@@ -82,7 +99,7 @@ class ToyVerification:
 
     def __init__(self, n):
         self.ps_ob, self.ps_lat = np.zeros((n, 3)), np.tile([60., 0., -60.], (n, 1))
-        self.raob_ob, self.raob_lat = {'t': np.zeros((n, 3, 3))}, self.ps_lat
+        self.raob_ob, self.raob_lat = {'t': np.zeros((n, 3, 3))}, {'t': np.repeat(self.ps_lat[:, None], 3, 1)}
         self.dates = []
 
     def truth(self, date):
@@ -121,3 +138,83 @@ def test_leads_are_counted_from_the_window_end():
 def test_missing_input_state_is_an_error(tmp_path):
     with pytest.raises(SystemExit):
         fv.main(['c.yml', str(tmp_path / 'o'), '--runs', f'a={tmp_path}', '--cycles', '2025-12-09T06'])
+
+
+class LevelModel:
+    def pressure_levels(self, base):
+        return np.array([1000., 850., 700., 500., 250., 50.])
+
+
+def verification(ps_operator='ps_native', without=(), drift=True):
+    """A Verification on made-up readers."""
+    raobs = {'variables': ('t', 'u'), 'lat': torch.tensor([[19.]]), 'values_t': torch.zeros(1, 2, 1),
+             'values_u': torch.zeros(1, 2, 1)}
+    if drift:
+        raobs['lat_t'] = torch.tensor([[[19.5], [20.5]]])
+    utils = SimpleNamespace(
+        get_verif=lambda *a, **k: {v: torch.zeros(1) for v in ('z', 't', 'q', 'u', 'v', 'sp') if v not in without},
+        get_psobs=lambda *a: {'lat': torch.zeros(1, 1), 'ob': torch.zeros(1, 1)}, get_raobs=lambda *a: raobs)
+    return fv.Verification(utils, {'model_backend': 'toy', 'ps_operator': ps_operator}, LevelModel(), None, None,
+                           '2025-12-14T00', 24)
+
+
+def test_raob_latitude_is_the_drifted_one_when_available():
+    lat = verification().raob_lat
+    np.testing.assert_allclose(lat['t'][0], [[19.5], [20.5]])
+    np.testing.assert_allclose(lat['u'][0], [19.])         # no drift position: the station's
+
+
+def test_700_hpa_index_for_the_ps_operator():
+    assert verification('ps').exp['nlev700'] == 2
+    assert 'nlev700' not in verification().exp
+
+
+def test_backend_without_the_scored_fields_is_rejected():
+    with pytest.raises(ValueError, match="'toy' is not supported.* no t850, t250, t50, sp"):
+        verification(without=('t', 'sp'))
+
+
+def test_checks_skip_what_the_run_did_not_save(tmp_path, capsys):
+    ob = np.array([[1., 2.]])
+    ver = SimpleNamespace(bases=['t', 'u'], ps={'n_valid': [0, 2]}, ps_ob=np.array([[0., 0.], [1000., 1001.]]),
+                          raobs={'mask_' + b: torch.ones((2, 1, 2), dtype=torch.bool) for b in 'tu'},
+                          raob_ob={b: np.stack([ob, ob]) for b in 'tu'})
+    at_init = {'ps': np.array([999., 1001.]), 't': ob, 'u': ob}
+
+    def check():
+        return fv.check_against_saved(str(tmp_path), 'C', 'S', {}, at_init, ver, 6)
+
+    def save(kind, **values):
+        xr.Dataset({k: (tuple(f'{k}{i}' for i in range(np.ndim(v))), v) for k, v in values.items()}).to_netcdf(
+            tmp_path / f'C_{kind}_S.nc')
+
+    out = check()                                          # nothing saved
+    assert out['check_ps_n'] == out['check_raob_t_n'] == out['check_raob_u_n'] == 0
+    assert np.isnan(out['check_raob_t_max_diff']) and capsys.readouterr().out.count('not checked') == 3
+    save('observation_diagnostics', surface_pressure_observation=ver.ps_ob, surface_pressure_background=ver.ps_ob)
+    save('raobs_diagnostics', t_observation=np.stack([ob, ob]), t_background=np.stack([ob, ob + .5]))   # no u
+    out = check()
+    assert (out['check_ps_n'], out['check_ps_max_diff']) == (2, 1.)
+    assert (out['check_raob_t_n'], out['check_raob_t_max_diff']) == (2, .5) and out['check_raob_u_n'] == 0
+
+
+def test_horizon_shorter_than_the_cycle_step_is_an_error(tmp_path, monkeypatch, capsys):
+    import long_window_4dvar_utils as utils
+
+    class ModelLoaded(Exception):
+        pass
+
+    def get_model(exp):
+        raise ModelLoaded
+
+    exp = {'n_verif': 20, 'dt_verif': 6, 'dt_init': 12}
+    monkeypatch.setattr(utils, 'load_config', lambda path: (dict(exp), {'5': {}}))
+    monkeypatch.setattr(utils, 'get_window', lambda e, name, windows: e)
+    monkeypatch.setattr(utils, 'get_model', get_model)
+    (tmp_path / '2025-12-09T06_control_inputs_120h_50it.pkl').touch()
+    args = ['c.yml', str(tmp_path / 'o'), '--runs', f'a={tmp_path}', '--cycles', '2025-12-09T06', '--hours']
+    with pytest.raises(SystemExit):
+        fv.main(args + ['6'])
+    assert 'at least dt_init (12)' in capsys.readouterr().err
+    with pytest.raises(ModelLoaded):
+        fv.main(args + ['12'])

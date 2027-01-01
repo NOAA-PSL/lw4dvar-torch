@@ -235,6 +235,21 @@ def test_thinning_modes(tmp_path):
         load(tmp_path, thinning='gsi')
 
 
+def test_all_thins_meteosat_9_water_vapour_with_its_other_winds(tmp_path):
+    # Meteosat-9 IR (253) and water vapour (254) in one cell: GDASApp leaves the
+    # latter unthinned, 'all' keeps one wind per satellite and cell
+    nlat = int(np.pi * 6371. / 90.)
+    lat_c = 180. / nlat * (nlat // 2 + .5) - 90.
+    nlon = int(2 * nlat * np.cos(np.radians(lat_c)))
+    lon_c = 360. / nlon * (int(60. * nlon / 360.) + .5)
+    at = {'lat': lat_c, 'lon': lon_c, 'p': 300.}
+    for qi, best in ((99, 1), (86, 0)):
+        rows = [seviri(sat=56, qi=90, **at), seviri(sat=56, method=3, qi=qi, **at), seviri(sat=57, qi=85, **at)]
+        folder = tmp_path / str(qi)
+        assert kept(folder, rows, thinning='gdasapp') == [0, 1, 2]
+        assert kept(folder, rows, thinning='all') == [best, 2]
+
+
 def test_himawari_thinned_before_pressure_limits(tmp_path):
     # both in the 401-501 hPa layer; the winner (nearer the centre) is then
     # rejected by the 252 pressure limit, as in GDASApp

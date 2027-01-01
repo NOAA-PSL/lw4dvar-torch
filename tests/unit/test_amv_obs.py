@@ -155,6 +155,22 @@ def test_surface_pressure_units_are_checked():
         surface(slot(1., 1., 252), 10.)
 
 
+def test_non_finite_surface_pressure_skips_only_its_own_winds():
+    def resolve(sp):
+        s = slot(np.ones(3), np.ones(3), 247, pressure=1000., water=False)
+        s['idx'] = torch.arange(3)[:, None]
+        sp = {'surface_pressure': torch.tensor(sp, dtype=F64) * 100.}
+        amv_obs.resolve_surface({'slots': [s], 'has_surface_pressure': True}, 0, sp, sp, 0., OnePoint())
+        return s
+    nan = float('nan')
+    s = resolve([nan, 1000., 990.])
+    assert s['mask'].tolist() == [True, False, False]
+    assert s['error'].tolist() == pytest.approx([5., 5., 5. + 4. * math.log(1000. / 990.) / 0.002553])
+    assert resolve([nan, nan, nan])['mask'].all()
+    with pytest.raises(ValueError, match='not in Pa'):
+        resolve([nan, 10., 10.])
+
+
 def test_operator_is_log_linear_and_cost_by_hand():
     levels, pressure = np.array([1000., 850., 500.]), np.array([700., 400.])
     level = utils._nearest_level_index(levels, pressure)
@@ -284,9 +300,12 @@ def test_gradient_matches_finite_differences(monkeypatch, tmp_path, frozen_qc, s
 @pytest.mark.parametrize('frozen_qc', [False, True])
 def test_solver_run_and_diagnostics(monkeypatch, tmp_path, frozen_qc):
     monkeypatch.setattr(utils, 'save_xr_trajectory', lambda *a, **k: None)
+    # the folder and suffix repeat the token that names the files
+    folder = tmp_path / 'my_amv_diagnostics_run'
+    folder.mkdir()
     settings = {'learn_rate': 0.05, 'weight_decay': 1e-3, 'max_epoch': 6, 'warmup_steps': 3, 'start_factor': 0.1,
-                'end_factor': 0.1, 'print_every': -1, 'latent_scale': 1.0, 'window_name': '1', 'suffix': '',
-                'path_output': str(tmp_path) + '/'}
+                'end_factor': 0.1, 'print_every': -1, 'latent_scale': 1.0, 'window_name': '1',
+                'suffix': '_amv_diagnostics_x', 'path_output': str(folder) + '/'}
     p, traj, _ = toy(monkeypatch, tmp_path, frozen_qc=frozen_qc, exp=settings)
     dtype = torch.get_default_dtype()
     torch.set_default_dtype(F64)
@@ -298,7 +317,7 @@ def test_solver_run_and_diagnostics(monkeypatch, tmp_path, frozen_qc):
     finally:
         torch.set_default_dtype(dtype)
     assert ('bg_used' in traj) == frozen_qc
-    stem = str(tmp_path) + '/2015-01-01T00_%s_1h_6it'
+    stem = str(folder) + '/2015-01-01T00_%s_1h_amv_diagnostics_x_6it'
     with open(stem % 'loss_latent' + '.json') as f:
         history = json.load(f)
     background = traj['background_hx']

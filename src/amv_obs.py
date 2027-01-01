@@ -21,6 +21,8 @@ A wind is one point; the slots hold flat arrays of their own length, not
 padded ones: a 5-day window has ~12 million winds with GDASApp's thinning.
 """
 
+import os
+
 import numpy as np
 import torch
 import xarray
@@ -245,8 +247,9 @@ def resolve_surface(traj, j, decoded_lo, decoded_hi, alpha, grid_interp):
     sp = decoded_lo['surface_pressure'] if alpha == 0. else (
         (1. - alpha) * decoded_lo['surface_pressure'] + alpha * decoded_hi['surface_pressure'])
     sp = grid_interp.interp(slot['idx'], slot['wts'], sp).to(torch.float64) / 100.
-    if not 300. < float(sp.median()) < 1200.:
-        raise ValueError(f"observations.amv: background surface pressure median {float(sp.median()) * 100.:g} is "
+    finite = sp[torch.isfinite(sp)]
+    if finite.numel() and not 300. < float(finite.median()) < 1200.:
+        raise ValueError(f"observations.amv: background surface pressure median {float(finite.median()) * 100.:g} is "
                          'not in Pa (expected ~1e5)')
     pressure = slot['pressure'].to(torch.float64)
     depth, below, _ = utils._aircraft_below_surface_depth(pressure, sp, _BELOW_SURFACE)
@@ -404,7 +407,9 @@ def save_diagnostics(exp, traj, background, analysis, valid_times, lead_hours, o
     ds.to_netcdf(ofile)
     logger.info('saved amv diagnostics: ' + ofile)
     if exp['amv_save_obs']:
-        _save_obs(traj, background, analysis, valid_times, attrs, ofile.replace('_diagnostics_', '_obs_'), logger)
+        folder, name = os.path.split(ofile)
+        _save_obs(traj, background, analysis, valid_times, attrs,
+                  os.path.join(folder, name.replace('_amv_diagnostics_', '_amv_obs_', 1)), logger)
 
 
 def _save_obs(traj, background, analysis, valid_times, attrs, ofile, logger):

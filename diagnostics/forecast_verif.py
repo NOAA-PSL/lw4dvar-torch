@@ -68,7 +68,8 @@ def step_of_window_end(window_h, dt_init):
 
 def departure_sums(dep, used, lat):
     """(region, ..., 3) n / sum / sum of squares of `dep` over the used obs. The last
-    axis of dep, used and lat is the ob or station; any level axis is kept."""
+    axis of dep, used and lat is the ob or station; any level axis is kept, and lat
+    may have it too (drifting balloons)."""
     out = []
     masks = region_masks(lat)
     for r in REGIONS:
@@ -80,14 +81,16 @@ def departure_sums(dep, used, lat):
 
 def field_scores(fc, truth, sp_truth_hpa, level, w, lat):
     """(region, 2) area-weighted bias and mean square error, without the points
-    where `level` (hPa) is below the ERA5 surface."""
+    where `level` (hPa) is below the ERA5 surface. Points left out may be
+    non-finite; a non-finite value at a scored point gives a NaN score."""
     ok = np.ones_like(sp_truth_hpa, bool) if level is None else sp_truth_hpa >= level
     e = fc.astype(np.float64) - truth
     masks = region_masks(lat)
     out = []
     for r in REGIONS:
-        ww = w * masks[r] * ok
-        out.append([(e * ww).sum() / ww.sum(), (e ** 2 * ww).sum() / ww.sum()])
+        m = masks[r] & ok
+        ww, d = w[m], e[m]
+        out.append([(d * ww).sum() / ww.sum(), (d ** 2 * ww).sum() / ww.sum()] if m.any() else [np.nan, np.nan])
     return np.array(out)
 
 
@@ -130,6 +133,12 @@ def pick(decoded, model, var, level):
     return decoded[var][[int(round(float(p))) for p in model.pressure_levels(var)].index(level)]
 
 
+def missing_fields(verif, model):
+    """The scored fields (FIELDS) the backend's verification state does not have."""
+    return [name for name, var, lev, _ in FIELDS if var not in verif
+            or (lev is not None and lev not in [int(round(float(p))) for p in model.pressure_levels(var)])]
+
+
 class Verification:
     """The obs and ERA5 for one window end E: shared by all runs, so all are scored on the same data."""
 
@@ -139,11 +148,20 @@ class Verification:
         e.update(date=end, dt_verif=STEP_H, dt_obs=STEP_H, n_verif=hours // STEP_H, window_name=f'fc{hours}')
         self.exp, self.logger = e, logger
         self.surface = utils.get_verif(e, model, logger)   # orography of the ps operator
+        missing = missing_fields(self.surface, model)
+        if missing:
+            raise ValueError(f"model_backend {e.get('model_backend')!r} is not supported: its ERA5 verification "
+                             f'state has no {", ".join(missing)}')
+        if e.get('ps_operator') == 'ps':                   # set by the driver in a DA run
+            e['nlev700'] = int(np.argwhere(np.asarray(model.pressure_levels('z')) == 700)[0].item())
         self.ps = utils.get_psobs(e, model, logger, grid_interp)
         self.raobs = utils.get_raobs(e, model, logger, grid_interp, self.ps)
         self.raobs_read = without_gross_check(self.raobs)
         self.bases = self.raobs['variables']
-        self.ps_lat, self.raob_lat = _np(self.ps['lat']), _np(self.raobs['lat'])
+        self.ps_lat = _np(self.ps['lat'])
+        # each level's own position with use_drift_position, else the station's
+        self.raob_lat = {b: _np(self.raobs['lat_' + b] if 'lat_' + b in self.raobs else self.raobs['lat'])
+                         for b in self.bases}
         self.ps_ob = _np(self.ps['ob']).astype(np.float64)
         self.raob_ob = {b: _np(self.raobs['values_' + b]).astype(np.float64) for b in self.bases}
         self._truth, self._ref = {}, {}
@@ -205,7 +223,7 @@ def score_forecast(utils, model, state, ver, cycle, window_h, dt_init, hours):
             at_init.update({k: fch[k][0] for k in keys})
         for k in keys:
             ob = ver.ps_ob[j] if k == 'ps' else ver.raob_ob[k][j]
-            la = ver.ps_lat[j] if k == 'ps' else ver.raob_lat[j]
+            la = ver.ps_lat[j] if k == 'ps' else ver.raob_lat[k][j]
             for a, qc in enumerate(QC):
                 use = ref[k][1][qc] & fch[k][1]
                 for b, h in enumerate((fch[k][0], ref[k][0])):
@@ -217,11 +235,24 @@ def score_forecast(utils, model, state, ver, cycle, window_h, dt_init, hours):
 
 
 def check_against_saved(rundir, cycle, suffix, kept, at_init, ver, dt_init):
-    """Differences from the background the cycled run saved for this cycle."""
+    """Differences from the background the cycled run saved for this cycle. What
+    the run did not save (raobs it did not assimilate) is not compared: n = 0."""
     import xarray as xr
-    stem = os.path.join(rundir, f'{cycle}_%s_{suffix}.nc')
+
+    def saved(kind):
+        path = os.path.join(rundir, f'{cycle}_{kind}_{suffix}.nc')
+        if os.path.exists(path):
+            return xr.open_dataset(path)
+        print(f'   {path} does not exist: not checked', flush=True)
+        return xr.Dataset()
+
+    def against(ds, name, ob, hx):
+        if name + '_observation' not in ds or name + '_background' not in ds:
+            return 0, float('nan')
+        return same_obs_difference(ob, hx, ds[name + '_observation'].values[-1], ds[name + '_background'].values[-1])
+
     out = {}
-    with xr.open_dataset(stem % 'control_forecast') as ds:
+    with saved('control_forecast') as ds:
         for name, var, lev, scale in FIELDS:
             if var not in ds or (lev is not None and lev not in ds['level_' + var].values):
                 continue
@@ -229,16 +260,14 @@ def check_against_saved(rundir, cycle, suffix, kept, at_init, ver, dt_init):
             out['check_max_rms_diff_' + name] = max(
                 float(np.sqrt(((kept[s, name] - x[s]) ** 2).mean())) for s in range(x.shape[0]))
     j = dt_init // STEP_H
-    with xr.open_dataset(stem % 'observation_diagnostics') as ds:
+    with saved('observation_diagnostics') as ds:
         n = int(ver.ps['n_valid'][j])
-        out['check_ps_n'], out['check_ps_max_diff'] = same_obs_difference(
-            ver.ps_ob[j][:n].astype(np.float32), at_init['ps'][:n],
-            ds['surface_pressure_observation'].values[-1], ds['surface_pressure_background'].values[-1])
-    with xr.open_dataset(stem % 'raobs_diagnostics') as ds:
+        out['check_ps_n'], out['check_ps_max_diff'] = against(
+            ds, 'surface_pressure', ver.ps_ob[j][:n].astype(np.float32), at_init['ps'][:n])
+    with saved('raobs_diagnostics') as ds:
         for b in ver.bases:
             ob = np.where(_np(ver.raobs['mask_' + b][j]), ver.raob_ob[b][j], np.nan).astype(np.float32)
-            out[f'check_raob_{b}_n'], out[f'check_raob_{b}_max_diff'] = same_obs_difference(
-                ob, at_init[b], ds[b + '_observation'].values[-1], ds[b + '_background'].values[-1])
+            out[f'check_raob_{b}_n'], out[f'check_raob_{b}_max_diff'] = against(ds, b, ob, at_init[b])
     return out
 
 
@@ -289,6 +318,8 @@ def main(argv=None):
         sys.exit('weak-constraint runs need the saved corrections: not supported')
     window_h, dt_init = exp['n_verif'] * exp['dt_verif'], exp['dt_init']
     n0 = step_of_window_end(window_h, dt_init)
+    if a.hours < dt_init:       # the check against the saved background needs the whole window of each cycle
+        ap.error(f'--hours must be at least dt_init ({dt_init})')
     model = utils.get_model(exp)
     grid = utils.get_grid_interpolator(model, exp)
     for cycle in a.cycles:
