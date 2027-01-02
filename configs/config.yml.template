@@ -15,7 +15,7 @@ exp:
   # config_test_aifs3.yml. The envs are NOT
   # co-installed (see integrate_multiple_backends.md), so backends not selected here don't need
   # to be importable at all in the env you actually run with.
-  model_backend: fcn3  # or: aifs, aurora, ace2, sfno, ngcm
+  model_backend: fcn3  # or: aifs, aurora, ace2, sfno, ngcm, jcm
 
   # get_input() always builds the very first initial condition from an
   # ERA5 forecast `nhrs_back` hours before `sdate`, fetched via CDS -- see
@@ -617,6 +617,36 @@ exp:
   # hybrid_specific_humidity: 1e5, specific_total_condensate: 1e5}, i.e.
   # the original NeuralGCM runs' {specific_humidity: 1e5} in NeuralGCM's
   # nondimensional units.
+  # jax-gcm (JAX, slurm/run_jcm.sh, model_backend: jcm; T63L47 ECHAM physics,
+  # 12-min step; integrate_jax_backend.md): no path_model. ERA5 O96 zarrs on
+  # 37 pressure levels and at the surface (ICs, SST, sea ice, z500 truth):
+  #   jcm_era5_levels: '.../era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr'
+  #   jcm_era5_surface: '.../era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr'
+  # jcm_ic_dir (optional): ic_YYYY-MM-DDTHH.nc files already on the model
+  # layers (e.g. from ERA5 model levels), used in place of the 37 levels.
+  # jcm_state_scales default {vorticity: 6857, divergence: 6857,
+  # hybrid_specific_humidity: 1e5}, as for ngcm. jcm_step_hours (1, 2, 3 or 6,
+  # default 6): the solver step; use 1 with jc_z_weight.
+  # jcm_time_step_minutes (default: the configuration's 12): the model step;
+  # 30 for prototyping and tuning. jcm_radiation_h2o_hold (default: unset, the
+  # gradient ignores the radiation emulator's humidity input): 1.0e-8 keeps
+  # that response instead. jcm_checkpoint_model_steps (default True): False
+  # keeps the residuals of all model steps of a solver step, no measurable
+  # speedup. jcm_checkpoint_levels (default True): checkpoint each level of
+  # the physics' level loops; the backward pass is 2.2 times faster.
+  # jcm_sponge_levels, jcm_sponge_timescale_h (default: the configuration's,
+  # top level only at 3 h): jcm's upper sponge. jcm_increment_fade_hpa
+  # (default: unset, no fade), [full, zero] e.g. [10., 1.]: the increment is
+  # whole below the first pressure and zero above the second. For cycling.
+  # jcm_top_relaxation (default: unset, off), e.g. {temperature_h: 24.,
+  # wind_h: 24.}: near the model top, temperature relaxes to the US Standard
+  # Atmosphere and wind to rest, in these times at the top level; without it
+  # the zonal-mean wind there can run away. With it jcm_sponge_levels can be 0.
+  # jcm_truncation (default: the configuration's 63): 95 is a linear grid on
+  # the same 192 x 96 points; use it with jcm_tendency_filter: [65., 16.]
+  # (default: unset), which multiplies the derivative of the physics tendencies
+  # by exp(-(n/65)^16) in the backward pass only. jcm_overrides: further jcm
+  # configuration keys, e.g. {sl_off_centering: 0.05}.
   # Official NeuralGCM (JAX, run_ngcm.sh, model_backend: neuralgcm;
   # integrate_jax_backend.md): a PressureLevelModel pickle and the per-time
   # ERA5 input netCDFs (ICs, forcings, verification); ps_operator must be

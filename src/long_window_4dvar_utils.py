@@ -312,7 +312,7 @@ RAOBS_VARIABLE_MODEL_BASE = {
 # graphcast_model.py's SHORT tables) and already get a generic k-NN/
 # bilinear grid interpolator from get_grid_interpolator, same as every
 # other backend here. fcn3/sfno are excluded -- never checked.
-RAOBS_SUPPORTED_BACKENDS = ('aifs', 'aurora', 'ace2', 'ngcm', 'neuralgcm', 'graphcast')
+RAOBS_SUPPORTED_BACKENDS = ('aifs', 'aurora', 'ace2', 'ngcm', 'neuralgcm', 'graphcast', 'jcm')
 
 
 def _interp_level_table(table, levels_hpa_base):
@@ -891,9 +891,9 @@ def load_config(config_path='config.yml'):
     _resolve_observations_config(exp)
 
     backend = exp.get('model_backend')
-    if backend not in ('aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast'):
+    if backend not in ('aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast', 'jcm'):
         raise ValueError(
-            f"exp.model_backend must be 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', or 'graphcast', got {backend!r} -- "
+            f"exp.model_backend must be 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast', or 'jcm', got {backend!r} -- "
             "this key is required (see configs/config.yml.template)"
         )
     ic_source = exp.get('aifs_ic_source', 'grib')
@@ -962,6 +962,14 @@ def load_config(config_path='config.yml'):
         for key in ('ngcm_exp', 'ngcm_step', 'ngcm_data'):
             if key not in exp:
                 raise ValueError(f"model_backend 'ngcm' needs exp.{key} (see config.yml.template)")
+    # jax-gcm (JAX, via the bridge): 47 hybrid layers, 'ps_native' as for ACE2.
+    if backend == 'jcm':
+        exp.setdefault('ps_operator', 'ps_native')
+        if exp['ps_operator'] == 'ps':
+            raise ValueError("ps_operator='ps' is not supported for jcm -- use 'ps_native' (the default)")
+        for key in ('jcm_era5_levels', 'jcm_era5_surface'):
+            if key not in exp:
+                raise ValueError(f"model_backend 'jcm' needs exp.{key} (see config.yml.template)")
     # official NeuralGCM (JAX, via the bridge): pressure-level outputs only,
     # no surface pressure -- 'logpinterp', as in the original experiments.
     if backend == 'neuralgcm':
@@ -1058,10 +1066,10 @@ def load_config(config_path='config.yml'):
         exp['autocast_dtype'] = name
     # ps_native needs decode_state's lowest-native-level keys
     # (t_lowest/q_lowest/p_lowest), which only the hybrid-layer backends
-    # (ACE2, NGCM) provide.
-    if exp.get('ps_operator', 'logpinterp') == 'ps_native' and backend not in ('ace2', 'ngcm'):
+    # (ACE2, NGCM, jcm) provide.
+    if exp.get('ps_operator', 'logpinterp') == 'ps_native' and backend not in ('ace2', 'ngcm', 'jcm'):
         raise ValueError(
-            f"ps_operator='ps_native' is only supported for model_backends 'ace2' and 'ngcm', got {backend!r} "
+            f"ps_operator='ps_native' is only supported for model_backends 'ace2', 'ngcm' and 'jcm', got {backend!r} "
             "(it needs decode_state's lowest-native-level t_lowest/q_lowest/p_lowest fields)."
         )
     # raobs (radiosonde profiles): off by default -- surface-pressure-only
@@ -1480,7 +1488,30 @@ def get_model(exp):
             device=exp.get('device', 'cuda'),
             frozen=exp.get('graphcast_frozen'),
         )
-    raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', or 'graphcast')")
+    elif backend == 'jcm':
+        # jax-gcm (dinosaur dynamics, ECHAM physics; jcm-torch env, run_jcm.sh)
+        _ensure_backend_on_path('jcm')
+        import jcm_model
+        return jcm_model.JCMModel(
+            era5_levels=exp['jcm_era5_levels'],
+            era5_surface=exp['jcm_era5_surface'],
+            ic_dir=exp.get('jcm_ic_dir'),
+            device=exp.get('device', 'cuda'),
+            state_scales=exp.get('jcm_state_scales'),
+            step_hours=int(exp.get('jcm_step_hours', 6)),
+            radiation_h2o_hold=exp.get('jcm_radiation_h2o_hold'),
+            time_step_minutes=exp.get('jcm_time_step_minutes'),
+            checkpoint_model_steps=bool(exp.get('jcm_checkpoint_model_steps', True)),
+            checkpoint_levels=bool(exp.get('jcm_checkpoint_levels', True)),
+            sponge_levels=exp.get('jcm_sponge_levels'),
+            sponge_timescale_h=exp.get('jcm_sponge_timescale_h'),
+            top_relaxation=exp.get('jcm_top_relaxation'),
+            increment_fade_hpa=exp.get('jcm_increment_fade_hpa'),
+            truncation=exp.get('jcm_truncation'),
+            overrides=exp.get('jcm_overrides'),
+            tendency_filter=exp.get('jcm_tendency_filter'),
+        )
+    raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast', or 'jcm')")
 
 
 def get_grid_interpolator(model, exp):
@@ -1526,8 +1557,8 @@ def get_grid_interpolator(model, exp):
         if kind == 'kdtree':
             return fcn3_grid.GridInterpolator(model.lons, model.lats)
         raise ValueError(f"unknown grid_interp kind: {kind!r} (expected 'bilinear' or 'kdtree')")
-    elif backend in ('ace2', 'ngcm', 'neuralgcm'):
-        # F90 (ACE2) / TL63 (NGCM) Gaussian grids: unevenly spaced latitudes, so fcn3_grid's
+    elif backend in ('ace2', 'ngcm', 'neuralgcm', 'jcm'):
+        # F90 (ACE2) / TL63 (NGCM) / T63 (jcm) Gaussian grids: unevenly spaced latitudes, so fcn3_grid's
         # uniform-latitude BilinearGridInterpolator doesn't apply --
         # ace2_grid's rectilinear version is the same scheme on the real
         # latitudes. 'kdtree' falls back to fcn3_grid.GridInterpolator.
@@ -1541,7 +1572,7 @@ def get_grid_interpolator(model, exp):
             import fcn3_grid
             return fcn3_grid.GridInterpolator(model.lons, model.lats)
         raise ValueError(f"unknown grid_interp kind: {kind!r} (expected 'bilinear' or 'kdtree')")
-    raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', or 'graphcast')")
+    raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast', or 'jcm')")
 
 
 # ---------------------------------------------------------------------------
@@ -1602,12 +1633,12 @@ def get_input(exp, model, logger):
             _ensure_backend_on_path('ace2')
             import ace2_ic
             input_state = ace2_ic.build_input_state(back_dt, cache_dir)
-        elif backend in ('ngcm', 'neuralgcm', 'graphcast'):
-            # read straight from local files (ngcm_data zarr / neuralgcm and
-            # graphcast per-time netCDFs) -- no login-node prefetch needed.
+        elif backend in ('ngcm', 'neuralgcm', 'graphcast', 'jcm'):
+            # read straight from local files (ngcm_data / jcm_era5_* zarrs,
+            # neuralgcm and graphcast per-time netCDFs) -- no login-node prefetch needed.
             input_state = model.read_inputs(back_dt)
         else:
-            raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', or 'graphcast')")
+            raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast', or 'jcm')")
         input_encoded = model.prepare_initial_state(input_state, back_dt)
         dt_hours = exp['nhrs_back']
         logger.info('generating input state from a forecast...')
@@ -1732,17 +1763,17 @@ def get_verif(exp, model, logger, date_override=None):
         truth = ace2_ic.load_verif(date_dt, cache_dir)
         verif_ic['z500'] = GRAV * torch.as_tensor(truth['h500'], dtype=torch.float32, device=model.device).reshape(-1)
         verif_ic['TMP850'] = torch.as_tensor(truth['TMP850'], dtype=torch.float32, device=model.device).reshape(-1)
-    elif backend == 'ngcm':
+    elif backend in ('ngcm', 'jcm'):
         # Orography: the model's own T63 orography (what its ps is consistent
         # with). Truth for the z500 diagnostic: ERA5 z500 on the model grid
-        # from the store's pressure.zarr.
+        # from the backend's own store.
         verif_ic['geopotential_at_surface'] = model.surface_geopotential
         verif_ic['z500'] = model.read_z500(date_dt)
     elif backend in ('neuralgcm', 'graphcast'):
         # ERA5 z500 and surface geopotential from the per-time input file.
         verif_ic.update(model.read_verif(date_dt))
     else:
-        raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', or 'graphcast')")
+        raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast', or 'jcm')")
 
     if "z" in verif_ic:
         verif_ic["geopotential"] = verif_ic["z"]

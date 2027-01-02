@@ -1,0 +1,53 @@
+exp:
+  model_backend: jcm
+
+  nhrs_back: 48
+  restart: False
+  rpath: './output/test_jcm_6h_5d_50it/'
+  observations:
+    psobs:
+      path: '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/parquet_data/observations/prepbufr_parquet'
+      nobs_max: 15000
+      use_source_error: True # preserve the legacy .txt reader's per-ob error (parquet pressure_error_mb)
+  ic_suffix: '120h_50it'
+  sdate: '2025-12-01T00'
+  n_init: 1
+  dt_init: 6
+  save_levs: [1000, 850, 500, 250, 50]
+  cycle: False
+  exp_name: 'test_jcm_6h_5d_50it'
+
+  # jax-gcm (backends/jcm, run with slurm/run_jcm.sh): ERA5 on O96, 37
+  # pressure levels and surface (ICs, SST, sea ice, z500 verification).
+  jcm_era5_levels: '/scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-2024-01-01T00-2026-12-05T18-s4.zarr'
+  jcm_era5_surface: '/scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-v8ext-2024-01-01T00-2026-12-05T18.zarr'
+  device: 'cuda'
+  path_output: './output/'
+  ic_cache: './ic_cache_jcm/'
+  print_every: 10
+  oberrstart: -1
+  oberrdeltaperday: 0
+  # ps_operator defaults to 'ps_native' for jcm (47 hybrid layers)
+  # control_variables: vorticity, divergence, air_temperature,
+  # log_surface_pressure, hybrid_specific_humidity (default: all five). Clouds
+  # are not controllable: the backend's gradient ignores them.
+  # geopotential tendency penalty over the first solver step, 1 h as in the
+  # NeuralGCM runs it comes from
+  jcm_step_hours: 1
+  jc_z_weight: 20
+
+windows:
+  '5':
+    n_verif: 20
+    dt_verif: 6
+    dt_obs: 6
+    learn_rate: 1.0e-3
+    weight_decay: 1.0e-3
+    max_epoch: 50
+    warmup_steps: 10
+    start_factor: 0.1
+    end_factor: 1
+    bg_check: 4.
+    zthresh: 500.
+    zconst: 0.003
+    suffix: ''

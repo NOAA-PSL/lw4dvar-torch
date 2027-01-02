@@ -1,4 +1,4 @@
-# JAX backends: the torch/JAX bridge and the ngcm, neuralgcm and graphcast backends
+# JAX backends: the torch/JAX bridge and the ngcm, neuralgcm, graphcast and jcm backends
 
 Read this when working on `backends/jax_bridge.py`, `backends/hybrid_levels.py`,
 `backends/ngcm/` (`model_backend: ngcm`), `backends/neuralgcm/`
@@ -426,3 +426,348 @@ window-start obs informative.
 run with the current control and with option 2. Compare the cost descent,
 the gradient check for z and T, and the z500 analysis and background
 errors.
+
+## The jax-gcm backend (`backends/jcm/`, `model_backend: jcm`, prototype, 2026-12-30)
+
+jax-gcm (`jcm`): dinosaur dynamics with ECHAM physics at T63L47 (192 x 96),
+12-min step, configuration `t63-echam-emulated-2m` (2-moment microphysics,
+neural-network radiation). A physics-based model behind the same bridge and
+the same contract as `ngcm`.
+
+Keys: `jcm_era5_levels`, `jcm_era5_surface` (ERA5 on O96: ICs, SST, sea ice,
+z500 truth; read locally, no prefetch), optional `jcm_ic_dir` (ICs already on
+the model layers), `jcm_state_scales`, `jcm_step_hours` (solver step, 1, 2,
+3 or 6; default 6), `jcm_radiation_h2o_hold`, `jcm_time_step_minutes`,
+`jcm_checkpoint_model_steps`, `jcm_sponge_levels`, `jcm_sponge_timescale_h`,
+`jcm_top_relaxation`, `jcm_increment_fade_hpa`, `jcm_truncation`,
+`jcm_tendency_filter` and `jcm_overrides` (below). Launcher `slurm/run_jcm.sh`, env
+`jcm-torch`; test config `configs/config_test_jcm.yml`.
+
+### Version
+
+The backend needs jax-gcm's `dev` branch (pinned at f67b2c16), not release
+3.1.0: the reverse-mode gradient of 3.1.0 with full physics has no usable
+value after 6 h. `run_jcm.sh` puts a checkout of that commit, and the
+jax-rrtmgp 0.9.0 it needs, ahead of the env's own packages.
+
+### The gradient ignores clouds
+
+Even on `dev`, the 6 h gradient fails through the cloud variables (a few
+cells in cloud ice). The backend sets the adjoint with respect to cloud
+water, cloud ice and their number concentrations to zero at every 12-min
+step; the forward model is unchanged. Gradient of an energy-like cost
+(wind, T, q, ps change from the start) against central differences, IC
+2025-11-29T00:
+
+| direction | 6 h: difference | gradient | 24 h: difference (eps 0.1 / 0.03) | gradient |
+|---|---|---|---|---|
+| the forecast's own 6 h change | -22.0 to -22.2 | -21.7 | +3.77 / +3.79 | +4.06 |
+| random signs 1 | -7.4 | -7.4 | -0.19 / -0.07 | -0.13 |
+| random signs 2 | -4.2 | -4.0 | +1.44 / +1.88 | +1.71 |
+| random signs 3 | -6.1 to -6.2 | -6.3 | -0.25 / +0.03 | -0.35 |
+| humidity only | +0.11 to +0.18 | +0.15 | +0.51 / +0.62 | +0.49 |
+
+Where the two differences disagree, the test says little. Taking the physics
+out of the adjoint altogether is worse: 8-48 % off at 6 h, and +23.2 against
++3.8 at 24 h.
+
+Consequences: clouds are not a control variable (they follow the forecast),
+and the gradient lacks the part that acts through them. The 24 h column was
+measured with this cut only, the table below adds the next one.
+
+### The gradient ignores radiation's response to humidity
+
+With the cloud cut alone, the gradient grows without bound in longer windows:
+the 5-day values reach -532 to +2691 where differences are of order 1 to 27.
+The humidity part grows in bursts at the steps that solve radiation (every
+2 h), and replaying those steps shows the radiation emulator alone does it.
+The backend therefore also stops the gradient of `nn_emulator_radiation` with
+respect to specific humidity (`_ignore_radiation_humidity`); its response to
+temperature is kept and the forward model is unchanged. Only the emulator
+has the large derivative: with RRTMGP in its place the growth is gone
+(climate-analytics-lab/jax-gcm#1300).
+
+| direction | 24 h: gradient | 48 h: difference (eps 0.1 / 0.03) | without this cut | with it |
+|---|---|---|---|---|
+| the forecast's own 6 h change | +3.84 | +5.51 / +6.37 | +5.19 | +5.16 |
+| random signs 1 | -0.11 | +2.13 / +1.29 | +1.07 | +1.52 |
+| random signs 2 | +1.71 | +3.22 / +4.27 | +3.33 | +3.05 |
+| random signs 3 | -0.37 | -0.65 / -0.29 | -0.003 | -0.52 |
+| humidity only | +0.41 | +1.01 / +1.80 | +0.08 | +0.42 |
+
+At 48 h the humidity gradient is still 2 to 4 times too small. At 5 days the
+gradient now stays bounded all the way back (vorticity norm 3.5e6 after 600
+steps, no jumps; directional values between -0.8 and +3.4), but its accuracy
+is unknown: finite differences do not converge there. Taking radiation out of
+the adjoint altogether also stops the growth but ruins the accuracy (+13.2
+against +3.8 at 24 h).
+
+**Alternative, `jcm_radiation_h2o_hold: 1.0e-8`.** The large derivative comes
+from the emulator's `h2o ** 0.25` input in nearly dry cells, whose slope jcm
+holds only below `GAS_HOLD` = 1e-12 kg/kg. This key raises that constant and
+keeps the humidity response instead of cutting it. 5-day directional values
+(cloud cut on in all three):
+
+| direction | hold 1e-12 | hold 1e-8 | humidity response cut |
+|---|---|---|---|
+| the forecast's own 6 h change | -532 | +3.46 | +3.40 |
+| random signs 1 | +577 | -0.07 | -0.35 |
+| random signs 2 | -2691 | +0.32 | +0.86 |
+| random signs 3 | +900 | -0.08 | -0.76 |
+| humidity only | +534 | +1.11 | +0.93 |
+
+`smoke_test_jcm.py gradient` over 24 h with it: +3.75 against +3.70. The cut
+is still the default.
+
+### Time step and speed
+
+`jcm_time_step_minutes` (default: the configuration's 12, the step jcm
+validates). `jcm_checkpoint_model_steps: False` drops the checkpoint around each
+model step and keeps about 17 GiB of residuals per model step of a solver step.
+It gave no measurable speedup, so it can stay at the default (True). At 12 min
+with a 1 h solver step it is an 85 GiB allocation and does not fit on a GH200.
+
+Global rms against ERA5 of forecasts from 2025-11-29T00 and 2026-06-15T00
+(mean of the two), 24 h gradient against differences (eps 0.1 / 0.03) along the
+forecast's own 6 h change, and time on a GH200:
+
+| step | z500 day 1 / 3 / 5 (m) | gradient | difference | 24 h forward / backward |
+|---|---|---|---|---|
+| 20 min | 11.1 / 28.2 / 51.5 | +5.83 | +5.80 / +5.97 | 1.7 / 18.3 s |
+| 30 min | 12.5 / 31.8 / 56.0 | +7.39 | +7.79 / +7.81 | 1.2 / 12.5 s |
+
+At 12 min a 4-day iteration takes 132 s. 30 min is for prototyping and tuning.
+
+**`jcm_checkpoint_levels` (default True).** Without it the backward pass takes
+about 13 times as long as the forward one, and most of that is bookkeeping:
+jcm's convection and microphysics loop over the levels with `lax.scan`, whose
+derivative writes a few hundred intermediates per level, each with its own GPU
+kernel (82 % of the 244,000 launches of a backward pass over one hour). jcm's
+own checkpoints wrap whole schemes and do not change that. The key checkpoints
+the body of those loops instead (`checkpoint_level_loops`, a wrapper around
+`lax.scan`, since jcm has no option for it). The wrapper stays in place for the
+whole process: jax traces the derivative rule of jcm's convection only when it
+differentiates, after the step function has returned. One hour of two 30-min
+steps on a GH200:
+
+| | without | with |
+|---|---|---|
+| forward | 35 ms | 35 ms |
+| backward | 447 ms | 204 ms |
+| temporary memory, backward | 17.5 GiB | 9.1 GiB |
+| 4-day 4D-Var iteration | 51.6 s | 30.0 s |
+
+The gradients with and without it, in one process, differ by 0.1 to 0.5 %
+depending on the variable; a relative change of 1e-7 in the input changes the
+gradient by 0.1 to 3 %. The 24 h check passes (+3.76 against +3.64). All other
+timings and memory figures in this section are without it.
+
+### State and control
+
+- **Packed state**, channels-first `(1, C, 192, 96)`: modal vorticity,
+  divergence, temperature, ln ps; nodal specific humidity; the four cloud
+  tracers; then the part of the physics carry that a later step reads
+  (`CARRY_KEYS`). Most of the 0.6 GiB carry is diagnostics that nothing reads
+  back and is not kept. The list is derived from the step's jaxpr by
+  `smoke_test_jcm.py carry`: rerun it after any change of jcm version or
+  configuration.
+- **Control**: the first 189 channels (vorticity, divergence,
+  air_temperature, log_surface_pressure, hybrid_specific_humidity), added at
+  window start (`increment_at_start`). The state is in SI units, so the
+  default scaling is ngcm's: vorticity and divergence 6857, humidity 1e5, the
+  rest 1. (With vorticity and divergence unscaled, one Adam step at lr 1e-4
+  changes the wind by ~500 m/s and the forecast blows up.)
+- **Boundary conditions**: SST and sea ice from ERA5 at 00, 06, 12 and
+  18 UTC; the rest are the configuration's climatologies.
+- **Initial condition**: ERA5's 37 pressure levels, ps moved to the model's
+  orography, all 3-D fields interpolated to the layer pressures of the
+  adjusted ps; no clouds, cold-start physics carry.
+
+### Model top: sponge, increment fade, relaxation and drag (2027-01-02)
+
+6-h cycling with the 30-min step stopped after nine days: forecasts from its
+analyses went non-finite, starting at 0.04 to 0.11 hPa. The solver does not say
+so: observations whose model equivalent is not finite fail QC, so the late slots
+show 0 obs used and the cost stays finite, and the first error is a non-finite
+gradient. Each cycle had changed the wind at 0.04 hPa by 4 to 6 m/s rms, as much
+as at 3 hPa, although nothing is observed there, and the strongest wind of the
+top three layers had grown from 154 to 265 m/s.
+
+- `jcm_sponge_levels`, `jcm_sponge_timescale_h`: jcm's upper sponge (ECHAM's
+  `uspnge`: damps the zonal anomalies of u, v and T, never the zonal mean) over
+  that many levels from the top. Default: the configuration's, the top level
+  (0.01 hPa) only, at 3 h.
+- `jcm_increment_fade_hpa: [full, zero]`: weight of the increment on every
+  layer variable, 1 at and below `full`, 0 at and above `zero`, linear in
+  log(pressure) between. Surface pressure is not faded. Default: no fade.
+
+Hours until a forecast is non-finite (experimental dinosaur; "20 d", "10 d":
+finite to the end of the run). "Clean": from the background of 2015-01-02T00;
+the others from the last analyses of that cycling:
+
+| sponge | clean, 12 min | clean, 30 min | 01-11T12 / T06, 12 min | 01-11T12 / T06, 30 min |
+|---|---|---|---|---|
+| 1 level, 3 h (default) | 330 | 20 d | 21 / 36 | 99 / 150 |
+| 3 levels, 3 h | 20 d | - | 10 d / 126 | 198 / 10 d |
+| 5 levels, 3 h | 20 d | 20 d | 132 / 210 | 204 / 192 |
+| 5 levels, 1 h, 1.5 x weaker per level | 20 d | - | 114 / 144 | 174 / 10 d |
+| 8 levels, 1 h, 2 x weaker per level | 20 d | - | 150 / 144 | 10 d / 10 d |
+
+A stronger sponge does not repair an analysis that already has the drift (the
+10-day survivors reach 320 to 900 m/s). With 5 levels at 3 h the z500 error
+against ERA5 over days 2 to 5 changes by at most 0.4 m (2 %).
+
+Cycling at T63 with 5 levels at 3 h and a fade of [10, 1] stopped at
+2015-01-16T06, 18 cycles after its start on 01-11T18: the increments above 1 hPa
+were zero, but the background's wind reached 750 to 830 m/s in the top layers by
+the end of the window. The wind that runs away is mostly the zonal mean (614 of
+636 m/s in one case), which the sponge never damps.
+
+- `jcm_top_relaxation: {temperature_h, wind_h, levels}`: jcm's
+  `UpperTemperatureRelaxation`. Temperature relaxes to the US Standard
+  Atmosphere, in `temperature_h` hours at the top level and 2.5 times longer
+  per level down, over `levels` (default 8) levels; the full wind, zonal mean
+  included, relaxes to rest in `wind_h` hours at the top, half as strongly at
+  the 4th level and fading below it. Default: off.
+
+From the analysis of 2015-01-16T00 (T63, 30 min, with the 5-level sponge): without
+it the forecast is non-finite on day 6; with the temperature part alone (6 h) the
+wind still reaches 1200 m/s by day 15; with 24 h for the wind as well it stays below
+70 m/s after day 5. At TL95 (below) with `jcm_sponge_levels: 0`, 60-day
+forecasts from ERA5 on 2015-01-01 and 2015-07-10 stay finite with both timescales
+at 6, 12, 24 or 48 h; the strongest wind of the top 5 levels from day 10 on
+(5-day snapshots) is at most 49, 72, 92 and 114 m/s. Without the relaxation,
+every July forecast we ran, T63 or TL95, failed between days 43 and 53.
+
+### TL95 on the T63 grid, and the gradient filter (2027-01-02)
+
+- `jcm_truncation: 95`: a linear grid, the dynamics at T95 on the configuration's
+  192 x 96 points. Physics, its resolution-dependent parameters, terrain and
+  forcing stay those of T63, and the hyperdiffusion follows jcm's rule for the new
+  truncation. Same cost per step.
+- `jcm_overrides: {key: value}`: further jcm configuration keys, e.g.
+  `{sl_off_centering: 0.05}` (the configuration has 0.2).
+- `jcm_tendency_filter: [n0, power]`: in the backward pass only, the derivative of
+  the physics' wind, temperature and ln(ps) tendencies is multiplied by
+  exp(-(n / n0)^power), n the total wavenumber. The forecast is unchanged.
+
+Without the filter the 4-day gradient at TL95 is useless on some dates, although the
+forecast is stable: physics tendencies at scales finer than T63 feed back on the
+state, and the linearization of that feedback grows. Gradient norm at window start
+(off-centering 0.05), and the change of the cost for a small step along the
+gradient's sign, actual / predicted:
+
+| start | no filter | filter [65, 16] | step with the filter |
+|---|---|---|---|
+| 2015-01-01 | 2e8 | 77 | -9.4 / -11.2 % |
+| 2015-04-11 | 9e3 | 71 | -9.6 / -10.7 % |
+| 2015-07-10 | 6e14 | 86 | -10.2 / -12.2 % |
+
+It also holds on 06-15, 08-01 and 08-20. Lowering jcm's own
+`CloudParameters.state_derivative_scale` from its default 0.5 to 0.25 or 0 is no
+substitute: all three dates above still fail. At T63 one of the five summer dates
+tested (07-10) fails without a filter, and [55, 16] passes on all five.
+
+### Validation (`backends/jcm/smoke_test_jcm.py`)
+
+`carry`, `rollout` (against a plain jcm loop), `forecast` (ERA5 scores) and
+`gradient`; each is its own job.
+
+IC 2025-11-29T00, 48 CPU cores:
+
+- `carry`: 29 of 276 leaves (45 MiB of 602) are read back.
+- `rollout`: a step from the packed-and-unpacked state is bit-identical to
+  the plain step at all 60 steps. Over 12 h `advance` still differs from the
+  plain loop (separate compilations round differently) by 0.7 % of the 12 h
+  change in T, 5 % in q, 27-51 % in the cloud tracers. Plain jcm started from
+  a temperature changed by float32 rounding drifts by the same amounts, so
+  the test compares against that and not a fixed tolerance.
+- `forecast`: z500 rms 5.8 / 10.1 / 17.8 m and t850 rms 0.57 / 1.28 / 1.58 K
+  at 0 / 24 / 48 h.
+- `gradient`, 6 h, along the forecast's own 6 h change:
+
+| family | gradient | difference (eps 0.1 / 0.03) |
+|---|---|---|
+| all | -21.72 | -22.01 / -22.23 |
+| vorticity | +5.54 | +5.30 / +5.28 |
+| divergence | +0.438 | +0.438 / +0.472 |
+| air_temperature | -27.70 | -27.70 / -27.81 |
+| log_surface_pressure | -0.135 | -0.171 / -0.127 |
+| hybrid_specific_humidity | +0.143 | +0.127 / +0.120 |
+
+H100, same test (before the radiation cut): passes in every family; 183 s for
+the first call including compilation, then 8.9 s per 6 h forward and backward;
+peak 17.3 GiB. A 5-day 4D-Var iteration takes about 3 minutes.
+
+### First 5-day 4D-Var
+
+IC 2025-12-01T00 (background: a 48 h forecast from ERA5), surface pressure
+obs only, 20 epochs at learn_rate 1e-3, `log_surface_pressure` scale 30, no
+balance penalty; 66 min on an H100. The cost fell from 611,756 to 384,415
+(epoch 18, the one kept). Global rms against ERA5, background -> analysis:
+
+| | 0 h | 24 h | 48 h | 72 h | 120 h |
+|---|---|---|---|---|---|
+| z500 (m) | 17.7 -> 21.6 | 26.4 -> 24.3 | 35.8 -> 27.8 | 44.8 -> 30.9 | 64.3 -> 42.2 |
+| t850 (K) | 1.82 -> 1.81 | 2.15 -> 2.00 | 2.37 -> 2.12 | 2.79 -> 2.35 | 3.40 -> 2.59 |
+| u250 (m/s) | 4.5 -> 4.9 | 6.4 -> 6.4 | 8.2 -> 7.3 | 9.8 -> 7.5 | 13.0 -> 9.9 |
+
+One case. The first 12 h are worse than the background: the increment is
+unbalanced (z changes by ~15 m rms at every level, nearly half of its
+variance beyond zonal wavenumber 20, while T changes by ~0.1 K).
+
+`jc_z_weight` is meant to control that, as in the NeuralGCM runs. It penalizes
+the change over the first solver step, so `config_test_jcm.yml` sets
+`jcm_step_hours: 1` (default 6). z is on the 13 pressure levels that
+`decode_state` derives from the layers: on the terrain-following layers z
+hardly responds to ps near the ground.
+
+Same case and settings with the 1 h step and `jc_z_weight: 20` (20 epochs, 59
+min on a GH200), global z500 rms, background -> analysis: 17.8 -> 17.7 m at
+0 h, 21.9 -> 21.5 at 12 h, 26.5 -> 24.2 at 24 h, 35.9 -> 27.8 at 48 h and
+64.7 -> 42.2 at 120 h, so the early damage is gone. u250 at 0 h is still worse
+(4.55 -> 4.83 m/s). The state scales are not settled: `log_surface_pressure` 30
+was a first guess to stop the cost from diverging at learn_rate 1e-3 with
+`jc_ps_weight: 32`.
+
+### 4-day window with radiosondes: learning rate (2026-12-31, prototype)
+
+Settings of `configs/config_test_jcm_4d_raobs.yml`: surface pressure and
+radiosondes, 30-min model step, `jc_z_weight: 20` over the first hour, 50
+iterations, state scales ps 30 and temperature 0.2, `jcm_radiation_h2o_hold:
+1.0e-8`. Run on a GH200 (about 47 min) with an experimental dinosaur
+(branch `jcm-experimental` of github.com/jswhit/dinosaur at 72c9e20: the open
+neuralgcm/dinosaur PRs 161, 163, 164, 166, 167 and 168 and one further commit;
+point `DINOSAUR_ROOT` in `run_jcm.sh` at a checkout), not the released one. One case, window start 2015-01-01T00,
+background a 48 h forecast from ERA5.
+
+Global rms against ERA5. The learning rate is constant after the 10-iteration
+warmup, or falls to a tenth by iteration 50 ("falling", `end_factor: 0.1`):
+
+| | background | 1e-4 | 5e-4 | 1e-3 | 2e-3 | falling 1e-3 | falling 2e-3 |
+|---|---|---|---|---|---|---|---|
+| z500, 0 h (m) | 22.9 | 22.4 | 20.9 | 20.5 | 20.5 | 20.9 | 20.6 |
+| z500, 48 h | 38.0 | 27.1 | 21.7 | 20.2 | 18.3 | 21.5 | 19.6 |
+| z500, 96 h | 60.5 | 36.1 | 27.0 | 24.7 | 22.7 | 27.1 | 24.3 |
+| u250, 0 h (m/s) | 4.94 | 5.02 | 4.98 | 5.08 | 5.43 | 5.03 | 5.29 |
+| u250, 96 h | 11.9 | 8.3 | 6.8 | 6.5 | 6.2 | 6.8 | 6.4 |
+
+Forecasts continued past the window (z500 in m, mean of 4 repeats; the last
+column starts from ERA5 at day 4):
+
+| day | background | 1e-3 | 2e-3 | falling 1e-3 | falling 2e-3 | ERA5 at day 4 |
+|---|---|---|---|---|---|---|
+| 5 | 79.1 | 33.0 | 29.9 | 34.2 | 32.0 | 12.3 |
+| 7 | 86.6 | 54.7 | 52.0 | 55.8 | 55.5 | 30.4 |
+| 10 | 95.3 | 79.5 | 79.7 | 85.7 | 79.1 | 58.3 |
+
+- The config uses the falling 2e-3: its cost decreases steadily, where the
+  constant rates from 1e-3 up jump between iterations. Constant 2e-3 scores
+  2-3 m better on days 5 to 7.
+- u250 at 0 h is worse than the background's in every run shown, and
+  the surface pressure of the analysis still changes by 1.7 hPa rms in the
+  second hour (background 0.4). The start of the window is not balanced yet.
+- Runs do not repeat exactly on a GPU: backgrounds of identical runs differ by
+  about 4 m rms in z500 at 96 h. Repeated forecasts from one analysis score
+  within 0.5 m of each other to day 7, and within 1-2 m at days 9 and 10.
+- SST and sea ice are ERA5's through the window and the forecast.

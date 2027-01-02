@@ -1,0 +1,54 @@
+# jcm 4D-Var, 4-day window with surface pressure and radiosondes: the settings of the learning-rate table in
+# docs/integrate_jax_backend.md (one window; for 6-h cycling set cycle: True and n_init). They follow the NeuralGCM GRL
+# runs (3-hourly obs, jc_z_weight 20, 1 h solver step). The table's runs used an experimental dinosaur (DINOSAUR_ROOT).
+exp:
+  model_backend: jcm
+  jcm_step_hours: 1
+  jcm_time_step_minutes: 30   # prototyping and tuning; 12 is the default
+  jcm_checkpoint_model_steps: False   # as the runs had it; True needs less memory at the same speed
+  jcm_radiation_h2o_hold: 1.0e-8
+  jcm_state_scales: {vorticity: 6857., divergence: 6857., log_surface_pressure: 30., hybrid_specific_humidity: 1.0e5, air_temperature: 0.2}
+
+  nhrs_back: 48
+  restart: False
+  rpath: './output/test_jcm_4d_raobs/'
+  observations:
+    psobs:
+      path: '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/lw4dvar-torch-dev/prepbufr_to_parquet/data/prepbufr_parquet'
+      nobs_max: 15000
+      use_source_error: True
+    raobs:
+      enabled: True
+      variables: [temperature, u_component_of_wind, v_component_of_wind, specific_humidity]
+  ic_suffix: '96h_50it'
+  sdate: '2015-01-01T00'
+  n_init: 1
+  dt_init: 6
+  save_levs: [1000, 850, 500, 250, 50]
+  cycle: False
+  exp_name: 'test_jcm_4d_raobs'
+  jcm_era5_levels: '/scratch4/BMC/gsienkf/Sergey.Frolov/era5_o96_37lev/chunks/era5-o96-37lev-1979-01-01T00-2023-12-31T18-s4.zarr'
+  jcm_era5_surface: '/scratch4/BMC/gsienkf/Bo.Huang/expCodes/ML/aifs-single-mse-2.0-1deg/data/training/era5-o96-1979-2023-6h-v8.zarr'
+  device: 'cuda'
+  path_output: './output/'
+  ic_cache: './ic_cache_jcm/'
+  print_every: 10
+  oberrstart: -1.0
+  oberrdeltaperday: 0.0
+  jc_z_weight: 20.
+
+windows:
+  '4':
+    n_verif: 32
+    dt_verif: 3
+    dt_obs: 3
+    learn_rate: 2.0e-3
+    weight_decay: 1.0e-4
+    max_epoch: 50
+    warmup_steps: 10
+    start_factor: 0.1
+    end_factor: 0.1
+    bg_check: 4.
+    zthresh: 500.
+    zconst: 0.003
+    suffix: ''
