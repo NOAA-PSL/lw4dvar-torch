@@ -438,8 +438,9 @@ Keys: `jcm_era5_levels`, `jcm_era5_surface` (ERA5 on O96: ICs, SST, sea ice,
 z500 truth; read locally, no prefetch), optional `jcm_ic_dir` (ICs already on
 the model layers), `jcm_state_scales`, `jcm_step_hours` (solver step, 1, 2,
 3 or 6; default 6), `jcm_radiation_h2o_hold`, `jcm_time_step_minutes`,
-`jcm_checkpoint_model_steps`, `jcm_sponge_levels`, `jcm_sponge_timescale_h` and
-`jcm_increment_fade_hpa` (below). Launcher `slurm/run_jcm.sh`, env
+`jcm_checkpoint_model_steps`, `jcm_sponge_levels`, `jcm_sponge_timescale_h`,
+`jcm_top_relaxation`, `jcm_increment_fade_hpa`, `jcm_truncation`,
+`jcm_tendency_filter` and `jcm_overrides` (below). Launcher `slurm/run_jcm.sh`, env
 `jcm-torch`; test config `configs/config_test_jcm.yml`.
 
 ### Version
@@ -582,7 +583,7 @@ timings and memory figures in this section are without it.
   orography, all 3-D fields interpolated to the layer pressures of the
   adjusted ps; no clouds, cold-start physics carry.
 
-### Model top: sponge and increment fade (2027-01-01)
+### Model top: sponge, increment fade, relaxation and drag (2027-01-02)
 
 6-h cycling with the 30-min step stopped after nine days: forecasts from its
 analyses went non-finite, starting at 0.04 to 0.11 hPa. The solver does not say
@@ -614,8 +615,58 @@ the others from the last analyses of that cycling:
 
 A stronger sponge does not repair an analysis that already has the drift (the
 10-day survivors reach 320 to 900 m/s). With 5 levels at 3 h the z500 error
-against ERA5 over days 2 to 5 changes by at most 0.4 m (2 %). Cycling with 5
-levels at 3 h and a fade of [10, 1] is being tested.
+against ERA5 over days 2 to 5 changes by at most 0.4 m (2 %).
+
+Cycling at T63 with 5 levels at 3 h and a fade of [10, 1] stopped at
+2015-01-16T06, 18 cycles after its start on 01-11T18: the increments above 1 hPa
+were zero, but the background's wind reached 750 to 830 m/s in the top layers by
+the end of the window. The wind that runs away is mostly the zonal mean (614 of
+636 m/s in one case), which the sponge never damps.
+
+- `jcm_top_relaxation: {temperature_h, wind_h, levels}`: jcm's
+  `UpperTemperatureRelaxation`. Temperature relaxes to the US Standard
+  Atmosphere, in `temperature_h` hours at the top level and 2.5 times longer
+  per level down, over `levels` (default 8) levels; the full wind, zonal mean
+  included, relaxes to rest in `wind_h` hours at the top, half as strongly at
+  the 4th level and fading below it. Default: off.
+
+From the analysis of 2015-01-16T00 (T63, 30 min, with the 5-level sponge): without
+it the forecast is non-finite on day 6; with the temperature part alone (6 h) the
+wind still reaches 1200 m/s by day 15; with 24 h for the wind as well it stays below
+70 m/s after day 5. At TL95 (below) with `jcm_sponge_levels: 0`, 60-day
+forecasts from ERA5 on 2015-01-01 and 2015-07-10 stay finite with both timescales
+at 6, 12, 24 or 48 h; the strongest wind of the top 5 levels from day 10 on
+(5-day snapshots) is at most 49, 72, 92 and 114 m/s. Without the relaxation,
+every July forecast we ran, T63 or TL95, failed between days 43 and 53.
+
+### TL95 on the T63 grid, and the gradient filter (2027-01-02)
+
+- `jcm_truncation: 95`: a linear grid, the dynamics at T95 on the configuration's
+  192 x 96 points. Physics, its resolution-dependent parameters, terrain and
+  forcing stay those of T63, and the hyperdiffusion follows jcm's rule for the new
+  truncation. Same cost per step.
+- `jcm_overrides: {key: value}`: further jcm configuration keys, e.g.
+  `{sl_off_centering: 0.05}` (the configuration has 0.2).
+- `jcm_tendency_filter: [n0, power]`: in the backward pass only, the derivative of
+  the physics' wind, temperature and ln(ps) tendencies is multiplied by
+  exp(-(n / n0)^power), n the total wavenumber. The forecast is unchanged.
+
+Without the filter the 4-day gradient at TL95 is useless on some dates, although the
+forecast is stable: physics tendencies at scales finer than T63 feed back on the
+state, and the linearization of that feedback grows. Gradient norm at window start
+(off-centering 0.05), and the change of the cost for a small step along the
+gradient's sign, actual / predicted:
+
+| start | no filter | filter [65, 16] | step with the filter |
+|---|---|---|---|
+| 2015-01-01 | 2e8 | 77 | -9.4 / -11.2 % |
+| 2015-04-11 | 9e3 | 71 | -9.6 / -10.7 % |
+| 2015-07-10 | 6e14 | 86 | -10.2 / -12.2 % |
+
+It also holds on 06-15, 08-01 and 08-20. Lowering jcm's own
+`CloudParameters.state_derivative_scale` from its default 0.5 to 0.25 or 0 is no
+substitute: all three dates above still fail. At T63 one of the five summer dates
+tested (07-10) fails without a filter, and [55, 16] passes on all five.
 
 ### Validation (`backends/jcm/smoke_test_jcm.py`)
 

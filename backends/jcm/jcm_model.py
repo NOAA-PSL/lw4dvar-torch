@@ -51,6 +51,7 @@ SST and sea ice are read from ERA5 every 6 h (00, 06, 12, 18 UTC) and held
 in between. Other boundary conditions are the configuration's climatologies.
 """
 
+import contextlib
 import datetime
 import sys
 
@@ -175,12 +176,16 @@ class JCMModel(forecast_model.LatentForecastModel):
         configuration: str = CONFIGURATION,
         step_hours: int = 6,
         radiation_h2o_hold: "float | None" = None,
+        tendency_filter: "tuple[float, float] | None" = None,
         time_step_minutes: "float | None" = None,
         checkpoint_model_steps: bool = True,
         checkpoint_levels: bool = True,
         sponge_levels: "int | None" = None,
         sponge_timescale_h: "float | None" = None,
+        top_relaxation: "dict | None" = None,
         increment_fade_hpa: "tuple[float, float] | None" = None,
+        truncation: "int | None" = None,
+        overrides: "dict | None" = None,
     ):
         import jcm
         from jcm import configurations
@@ -191,7 +196,7 @@ class JCMModel(forecast_model.LatentForecastModel):
 
         self._ic, self._DateData, self._to_datetime, self._p0 = jcm_ic, DateData, to_datetime, float(p0)
         self._device = torch.device(device)
-        overrides = {"run.start_time": "2000-01-01"}
+        extra, overrides = dict(overrides or {}), {"run.start_time": "2000-01-01"}
         if time_step_minutes is not None:   # default: the configuration's 12 min
             overrides["run.time_step"] = time_step_minutes
         # jcm's upper sponge (damps zonal anomalies of u, v, T); default: the configuration's, top level only at 3 h
@@ -200,8 +205,15 @@ class JCMModel(forecast_model.LatentForecastModel):
         if sponge_timescale_h is not None:
             overrides["run.sponge.timescale_h"] = float(sponge_timescale_h)
         checkpoint_level_loops(checkpoint_levels)   # before anything traces the physics: jax keeps those traces
-        experiment = configurations.load(configuration, **overrides)
-        model = self._model = experiment.model
+        overrides.update(extra)   # further jcm configuration keys, e.g. diffusion.scale, sl_off_centering
+        with self._top_relaxation(top_relaxation):
+            experiment = configurations.load(configuration, **overrides)
+            model = experiment.model
+            if truncation is not None:
+                model = self._with_truncation(experiment.config, int(truncation))
+        self._model = model
+        if tendency_filter is not None:
+            self._filter_tendency_derivative(model.dycore, *(float(x) for x in tendency_filter))
         if radiation_h2o_hold is None:
             self._ignore_radiation_humidity(model)
         else:
@@ -226,6 +238,14 @@ class JCMModel(forecast_model.LatentForecastModel):
             self._ckpt_id += f":dt{self._dt}"
         if sponge_levels is not None or sponge_timescale_h is not None:
             self._ckpt_id += f":sponge{sponge_levels}x{sponge_timescale_h}h"
+        if top_relaxation is not None:
+            self._ckpt_id += ":top" + ",".join(f"{k}={v}" for k, v in sorted(top_relaxation.items()))
+        if truncation is not None:
+            self._ckpt_id += f":T{truncation}"
+        if tendency_filter is not None:
+            self._ckpt_id += f":tendency{tendency_filter[0]:g}e{tendency_filter[1]:g}"
+        for k, v in sorted(extra.items()):
+            self._ckpt_id += f":{k}={v}"
         # orography as the dycore sees it (truncated), m
         orography = np.asarray(horizontal.to_nodal(model.dycore._truncated_orography), "f8")
         self._phi_sfc = torch.as_tensor((GRAV * orography).T.reshape(-1).astype("f4"), device=self._device)
@@ -262,6 +282,69 @@ class JCMModel(forecast_model.LatentForecastModel):
             self._levels_by_base[k] = [(int(p), None) for p in self._plevs]
         self._single_by_base = {"sp": None, "z500": None, **{k: None for k in LOWEST_LEVEL_KEYS}}
         self._build_functions()
+
+    @staticmethod
+    def _with_truncation(config: dict, truncation: int):
+        """The configuration's model with another spectral truncation on the SAME grid points (jcm ties the two).
+
+        Only the dynamics changes: physics, its resolution-dependent parameters, terrain and forcing stay those of
+        the configuration's grid. The hyperdiffusion is jcm's own rule for the new truncation."""
+        import copy
+        import dataclasses
+
+        import jcm.dycore.dinosaur.dycore as dycore_module
+        from jcm import runners
+        from omegaconf import OmegaConf
+
+        high = copy.deepcopy(config)
+        high["grid"]["spectral_truncation"] = truncation
+        diffusion = runners.build_diffusion(OmegaConf.create(high))
+        dycore_class = dycore_module.DinosaurDycore
+
+        def dycore(coords, **kwargs):
+            grid = coords.horizontal
+            if truncation > grid.longitude_nodes // 2 - 1:
+                raise ValueError(f"truncation {truncation} needs more than {grid.longitude_nodes} longitudes")
+            grid = dataclasses.replace(grid, longitude_wavenumbers=truncation + 1, total_wavenumbers=truncation + 2)
+            kwargs["diffusion"] = diffusion
+            return dycore_class(coords=dataclasses.replace(coords, horizontal=grid), **kwargs)
+
+        dycore_module.DinosaurDycore = dycore
+        try:
+            return runners.build_model(OmegaConf.create(config))
+        finally:
+            dycore_module.DinosaurDycore = dycore_class
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _top_relaxation(settings: "dict | None"):
+        """Models built inside get jcm's UpperTemperatureRelaxation after the sponge: the top `levels` temperatures
+        relax to the US Standard Atmosphere in `temperature_h` hours at the top level (2.5 times longer per level
+        down), and winds to rest in `wind_h` hours at the top (half strength at the 4th level, fading below).
+        jcm's sponge damps zonal anomalies only, so nothing else limits the zonal-mean wind near the model top."""
+        if settings is None:
+            yield
+            return
+        unknown = set(settings) - {"levels", "temperature_h", "wind_h"}
+        if unknown or not {"temperature_h", "wind_h"} <= set(settings):
+            raise ValueError(f"top_relaxation needs temperature_h and wind_h, optionally levels; got {dict(settings)}")
+        from jcm import runners
+        from jcm.physics.dissipation.upper_temperature_relaxation import UpperTemperatureRelaxation
+
+        add_sponge = runners.maybe_add_sponge
+
+        def add_both(physics, cfg):
+            vertical = runners.build_coords(cfg).vertical
+            return add_sponge(physics, cfg) + UpperTemperatureRelaxation.from_ussa(
+                np.asarray(vertical.a_boundaries), np.asarray(vertical.b_boundaries),
+                n_levels=int(settings.get("levels", 8)), timescale_s=float(settings["temperature_h"]) * 3600.0,
+                wind_timescale_s=float(settings["wind_h"]) * 3600.0)
+
+        runners.maybe_add_sponge = add_both
+        try:
+            yield
+        finally:
+            runners.maybe_add_sponge = add_sponge
 
     @staticmethod
     def _increment_fade(vertical, full_hpa: float, zero_hpa: float) -> np.ndarray:
@@ -391,6 +474,8 @@ class JCMModel(forecast_model.LatentForecastModel):
         for k in self._channels:
             x = self._field(state, k)
             if x.shape[1:] != (self._nlon, self._nlat):
+                # a linear grid has one more total wavenumber than latitudes; dinosaur keeps that last one at zero
+                x = x[:, :, :self._nlat]
                 x = jnp.pad(x, ((0, 0), (0, self._nlon - x.shape[1]), (0, self._nlat - x.shape[2])))
             parts.append(x)
         leaves = jax.tree.leaves(carry)
@@ -401,6 +486,7 @@ class JCMModel(forecast_model.LatentForecastModel):
 
     def _unpack_state(self, packed: jax.Array):
         x = {k: packed[c[0]:c[-1] + 1, :self._shapes[k][1], :self._shapes[k][2]] for k, c in self._channels.items()}
+        x = {k: jnp.pad(v, ((0, 0), (0, 0), (0, self._shapes[k][2] - v.shape[2]))) for k, v in x.items()}
         tracers = {k: x.pop(k) for k in (HUMIDITY, *CLOUD_TRACERS)}
         time = self._state_template.sim_time   # elapsed-time counter; every step is given its date instead
         return self._state_template.replace(
@@ -413,6 +499,25 @@ class JCMModel(forecast_model.LatentForecastModel):
             x = packed[c:c + n].reshape(-1)[:int(np.prod(shape, dtype=int))].reshape(shape)
             leaves[i] = x if dtype == jnp.float32 else jnp.round(x).astype(dtype)
         return jax.tree_util.tree_unflatten(self._carry_tree, leaves)
+
+    @staticmethod
+    def _filter_tendency_derivative(core, n0: float, power: float) -> None:
+        """Backward pass only: the derivative of the physics' wind, temperature and ln(ps) tendencies times
+        exp(-(n / n0)^power), n total wavenumber. Forward values and the (nodal) tracers are unchanged."""
+        n = np.asarray(core.coords.horizontal.modal_axes[1])
+        keep = jnp.asarray(np.exp(-(n / n0) ** power), jnp.float32)
+        add = core._apply_physics_tendency
+
+        def smooth(old, new):
+            y = keep * new + (1 - keep) * old
+            return y + jax.lax.stop_gradient(new - y)
+
+        def add_tendency(state, tendency):
+            new = add(state, tendency)
+            return new.replace(**{k: smooth(getattr(state, k), getattr(new, k)) for k in (
+                "vorticity", "divergence", "temperature_variation", "log_surface_pressure")})
+
+        core._apply_physics_tendency = add_tendency
 
     @staticmethod
     def _ignore_clouds(state):

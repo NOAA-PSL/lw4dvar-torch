@@ -638,6 +638,15 @@ exp:
   # top level only at 3 h): jcm's upper sponge. jcm_increment_fade_hpa
   # (default: unset, no fade), [full, zero] e.g. [10., 1.]: the increment is
   # whole below the first pressure and zero above the second. For cycling.
+  # jcm_top_relaxation (default: unset, off), e.g. {temperature_h: 24.,
+  # wind_h: 24.}: near the model top, temperature relaxes to the US Standard
+  # Atmosphere and wind to rest, in these times at the top level; without it
+  # the zonal-mean wind there can run away. With it jcm_sponge_levels can be 0.
+  # jcm_truncation (default: the configuration's 63): 95 is a linear grid on
+  # the same 192 x 96 points; use it with jcm_tendency_filter: [65., 16.]
+  # (default: unset), which multiplies the derivative of the physics tendencies
+  # by exp(-(n/65)^16) in the backward pass only. jcm_overrides: further jcm
+  # configuration keys, e.g. {sl_off_centering: 0.05}.
   # Official NeuralGCM (JAX, run_ngcm.sh, model_backend: neuralgcm;
   # integrate_jax_backend.md): a PressureLevelModel pickle and the per-time
   # ERA5 input netCDFs (ICs, forcings, verification); ps_operator must be

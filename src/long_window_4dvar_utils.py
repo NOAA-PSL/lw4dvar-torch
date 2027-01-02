@@ -1505,7 +1505,11 @@ def get_model(exp):
             checkpoint_levels=bool(exp.get('jcm_checkpoint_levels', True)),
             sponge_levels=exp.get('jcm_sponge_levels'),
             sponge_timescale_h=exp.get('jcm_sponge_timescale_h'),
+            top_relaxation=exp.get('jcm_top_relaxation'),
             increment_fade_hpa=exp.get('jcm_increment_fade_hpa'),
+            truncation=exp.get('jcm_truncation'),
+            overrides=exp.get('jcm_overrides'),
+            tendency_filter=exp.get('jcm_tendency_filter'),
         )
     raise ValueError(f"unknown model_backend {backend!r} (expected 'aifs', 'fcn3', 'aurora', 'ace2', 'sfno', 'ngcm', 'neuralgcm', 'graphcast', or 'jcm')")
 
