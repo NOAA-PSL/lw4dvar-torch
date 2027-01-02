@@ -58,6 +58,7 @@ from datetime import datetime
 import numpy as np
 import torch
 
+import amv_obs
 import long_window_4dvar_utils as utils
 import radiance_bias
 import radiance_obs
@@ -246,6 +247,9 @@ for k in range(exp_config['n_init']):
         # aircraft (AIRCAR/AIRCFT) temperature/wind/humidity -- None unless
         # observations.aircraft.enabled (see get_aircraft).
         aircraft_traj = utils.get_aircraft(exp_config, model, logger, grid_interp, psobs_traj)
+        # satellite winds (AMVs, src/amv_obs.py) -- None unless
+        # observations.amv.enabled
+        amv_traj = amv_obs.get_amv(exp_config, model, logger, grid_interp, psobs_traj, input_encoded)
         # satellite radiances (ATMS, AMSU-A, IASI; docs/radiances.md) -- None
         # unless an observations.<sensor> block is enabled
         rad_trajs = radiance_obs.get_radobs(exp_config, model, logger, grid_interp, psobs_traj)
@@ -253,7 +257,7 @@ for k in range(exp_config['n_init']):
         # call the optimization routine
         analysis_state, lsave = utils.compute_optimal(
             exp_config, model, input_encoded, verif_ic, psobs_traj, grid_interp, logger, raobs_traj,
-            aircraft_traj=aircraft_traj, rad_trajs=rad_trajs,
+            aircraft_traj=aircraft_traj, rad_trajs=rad_trajs, amv_traj=amv_traj,
         )
         # optional hydrostatic reset of the analysis before it is saved and
         # seeds the next cycle: z rebuilt from T and q, and/or sp diagnosed
@@ -266,7 +270,7 @@ for k in range(exp_config['n_init']):
         utils.save_trajectory_diagnostics(
             exp_config, model, input_encoded, analysis_state, verif_ic, psobs_traj,
             exp_config['save_levs'], grid_interp, logger, raobs_traj=raobs_traj, aircraft_traj=aircraft_traj,
-            rad_trajs=rad_trajs,
+            rad_trajs=rad_trajs, amv_traj=amv_traj,
         )
         # print z500 error before and after optimization. The latent
         # analysis_state is always valid at window_start + dt_verif, not

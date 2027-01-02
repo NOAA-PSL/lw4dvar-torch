@@ -485,6 +485,23 @@ exp:
       #  rate_scale_ms: 10.               # optimizer-internal rescaling only (results unchanged)
       #  learn_rate: 0.01                 # AdamW rate for the scaled beta (~max change per epoch)
       #  init_file: null                  # coefficient JSON to start from (default: zeros)
+    # Satellite winds (AMVs) from the amv_parquet archive (src/amv_parquet.py,
+    # src/amv_obs.py; docs/integrate_multiple_parquetobs.md, "Satellite
+    # winds"): ObsTypes 240-260 with GDASApp's retrieval_amv QC, errors and
+    # thinning. Needs pressure-level u and v (the raobs backends).
+    amv:
+      enabled: False
+      # path (required when enabled): <path>/year=YYYY/month=MM/day=DD/gdas.*.satwnd.parquet
+      path: './amv_parquet'
+      #thinning: gdasapp            # gdasapp: the types GDASApp thins; all: thin every type; none
+      #time_tolerance_hours: null   # null: dt_obs / 2 (slots tile the window, no wind used twice)
+      #error_std: null              # {ObsType: m/s, or {hPa: m/s}} over the GDASApp values
+      #exclude_obs_types: []        # e.g. [255]
+      #exclude_satellite_ids: []    # WMO ids, e.g. [226] (NOAA-21, monitored only in GSI)
+      #cgross: null                 # {ObsType: factor} over amv_obs.CGROSS (gross check)
+      #lnvd_obs_types: [244, 257, 258, 259, 260]   # add 247 for GSI's list
+      #frozen_qc: False             # True: checks against the model once, at the background (as UFO's outer loop)
+      #save_obs: False              # also write every wind (~12 million per 5-day window)
     # Satellite radiances through radianced's two-head decoders
     # (src/radiance_obs.py, docs/radiances.md): one block per sensor, atms,
     # amsua and iasi, all with the keys documented under atms. AIFS only
